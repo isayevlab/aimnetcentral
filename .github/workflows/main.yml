@@ -102,7 +102,7 @@ jobs:
             - uses: actions/setup-python@v7.1.0
               with:
                   python-version: "3.11"
-            - uses: astral-sh/setup-uv@v10.3.3
+            - uses: astral-sh/setup-uv@v10.4.0
             - name: Build distributable wheel from sdist
               run: uv build
             - name: Install wheel with the minimum supported Torch on CPU
