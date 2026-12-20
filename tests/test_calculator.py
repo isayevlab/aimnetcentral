@@ -2940,3 +2940,59 @@ def test_scalar_charge_batched_cuda_mode1(compile_model):
     explicit = calc({"coord": coord, "numbers": numbers, "charge": [0.0, 0.0]}, forces=True)
     torch.testing.assert_close(shared["energy"], explicit["energy"], atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(shared["forces"], explicit["forces"], atol=1e-5, rtol=1e-5)
+
+
+def test_padded_batch_flatten_matches_single_cpu():
+    calc = AIMNet2Calculator("aimnet2", device="cpu")
+    water = [[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]]
+    oh = [[0.0, 0.0, 0.0], [0.97, 0.0, 0.0]]
+    single_oh = {"coord": torch.tensor(oh), "numbers": torch.tensor([8, 1]), "charge": torch.tensor([-1.0])}
+    ref = calc.eval(single_oh, forces=True)
+    for pad in ([5.0, 5.0, 5.0], [0.0, 0.0, 0.0]):
+        batch = {
+            "coord": torch.tensor([water, [*oh, pad]]),
+            "numbers": torch.tensor([[8, 1, 1], [8, 1, 0]]),
+            "charge": torch.tensor([0.0, -1.0]),
+        }
+        out = calc.eval(batch, forces=True)
+        torch.testing.assert_close(out["energy"][1], ref["energy"][0], rtol=1e-5, atol=1e-4)
+        torch.testing.assert_close(out["charges"][1, :2], ref["charges"], rtol=1e-5, atol=1e-4)
+        torch.testing.assert_close(out["forces"][1, :2], ref["forces"], rtol=1e-5, atol=1e-4)
+        assert torch.count_nonzero(out["charges"][1, 2:]) == 0
+        assert torch.count_nonzero(out["forces"][1, 2:]) == 0
+
+    cell = torch.eye(3) * 18.0
+    ref_pbc = calc.eval({**single_oh, "cell": cell}, forces=True, stress=True)
+    out_pbc = calc.eval(
+        {
+            "coord": torch.tensor([water, [*oh, [0.0, 0.0, 0.0]]]),
+            "numbers": torch.tensor([[8, 1, 1], [8, 1, 0]]),
+            "charge": torch.tensor([0.0, -1.0]),
+            "cell": cell,
+        },
+        forces=True,
+        stress=True,
+    )
+    torch.testing.assert_close(out_pbc["energy"][1], ref_pbc["energy"][0], rtol=1e-5, atol=1e-4)
+    torch.testing.assert_close(out_pbc["stress"][1], ref_pbc["stress"], rtol=1e-5, atol=1e-4)
+
+    ref_h = calc.eval(single_oh, hessian=True)["hessian"]
+    out_h = calc.eval(
+        {
+            "coord": torch.tensor([water, [*oh, [0.0, 0.0, 0.0]]]),
+            "numbers": torch.tensor([[8, 1, 1], [8, 1, 0]]),
+            "charge": torch.tensor([0.0, -1.0]),
+        },
+        hessian=True,
+    )
+    assert out_h["hessian"].shape == (2, 3, 3, 3, 3)
+    torch.testing.assert_close(out_h["hessian"][1, :2, :, :2, :], ref_h, rtol=1e-4, atol=1e-4)
+    assert torch.count_nonzero(out_h["hessian"][1, 2, :, :, :]) == 0
+    assert torch.count_nonzero(out_h["hessian"][1, :, :, 2, :]) == 0
+
+
+def test_padded_batch_all_zero_system_raises():
+    calc = AIMNet2Calculator("aimnet2", device="cpu")
+    coord, _ = _water_batch(2)
+    with pytest.raises(ValueError, match="real atom"):
+        calc.eval({"coord": coord, "numbers": torch.tensor([[8, 1, 1], [0, 0, 0]]), "charge": [0.0, 0.0]})

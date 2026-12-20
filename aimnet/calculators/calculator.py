@@ -442,6 +442,7 @@ class AIMNet2Calculator:
 
         # indicator if input was flattened
         self._batch: int | None = None
+        self._pad_restore: tuple[torch.Size, tuple[Tensor, ...]] | None = None
         self._max_mol_size: int = 0
         self._static_input_cache_key: tuple[Any, ...] | None = None
         self._static_input_cache_refs: tuple[Any, Any] | None = None
@@ -1702,6 +1703,7 @@ class AIMNet2Calculator:
             or caller_had_mol_idx
             or caller_had_nbmat
             or self._batch is not None
+            or self._pad_restore is not None
             or data.get("cell") is not None
             or data["coord"].ndim != 2
             or torch.device(self.device).type != "cuda"
@@ -1992,6 +1994,7 @@ class AIMNet2Calculator:
         """Snapshot mutable calculator state touched by nested eval-style calls."""
         shallow_attrs = (
             "_batch",
+            "_pad_restore",
             "_max_mol_size",
             "_static_input_cache_key",
             "_static_input_cache_refs",
@@ -2166,6 +2169,7 @@ class AIMNet2Calculator:
         """Flatten the input data for multiple molecules.
         Will not flatten for batched input and molecule size below threshold.
         """
+        self._pad_restore = None
         ndim = data["coord"].ndim
         explicit_mode2 = data.get("nbmat") is not None and data["nbmat"].ndim == 3
         if explicit_mode2:
@@ -2185,6 +2189,20 @@ class AIMNet2Calculator:
             else:
                 self._max_mol_size = data["mol_idx"].unique(return_counts=True)[1].max().item()
                 n_systems = int(data["mol_idx"].max().item()) + 1
+            if "nbmat" not in data and bool(data["numbers"].eq(0).any()):
+                mask = data["numbers"] != 0
+                real_per_system = torch.zeros(n_systems, dtype=torch.long, device=self.device).index_add_(
+                    0, data["mol_idx"], mask.long()
+                )
+                if not bool((real_per_system[data["mol_idx"].unique()] > 0).all()):
+                    raise ValueError("Each input structure must contain at least one real atom")
+                real = mask.nonzero(as_tuple=True)
+                self._pad_restore = (mask.shape, real)
+                data["mol_idx"] = data["mol_idx"][real]
+                for k, v in data.items():
+                    if k in self.atom_feature_keys:
+                        data[k] = v[real]
+                self._max_mol_size = int(real_per_system.max().item())
             self._broadcast_per_system(data, n_systems)
             self._broadcast_cell(data, n_systems)
 
@@ -2194,20 +2212,47 @@ class AIMNet2Calculator:
             if hessian and B != 1:
                 raise NotImplementedError("Hessian calculation is not supported for batched inputs with B > 1")
             if self._flattens_batch(N, periodic=data.get("cell") is not None, hessian=hessian):
-                self._batch = B
                 self._broadcast_cell(data, B)
-                data["mol_idx"] = torch.repeat_interleave(
-                    torch.arange(0, B, device=self.device), torch.full((B,), N, device=self.device)
-                )
-                for k, v in data.items():
-                    if k in self.atom_feature_keys:
-                        data[k] = v.flatten(0, 1)
+                if "nbmat" not in data and bool(data["numbers"].eq(0).any()):
+                    mask = data["numbers"] != 0
+                    if not bool(mask.any(dim=-1).all()):
+                        raise ValueError("Each input structure must contain at least one real atom")
+                    real = mask.nonzero(as_tuple=True)
+                    self._batch = None
+                    self._pad_restore = (mask.shape, real)
+                    data["mol_idx"] = real[0]
+                    for k, v in data.items():
+                        if k in self.atom_feature_keys:
+                            data[k] = v[real]
+                    self._max_mol_size = int(mask.sum(dim=-1).max().item())
+                else:
+                    self._batch = B
+                    data["mol_idx"] = torch.repeat_interleave(
+                        torch.arange(0, B, device=self.device), torch.full((B,), N, device=self.device)
+                    )
+                    for k, v in data.items():
+                        if k in self.atom_feature_keys:
+                            data[k] = v.flatten(0, 1)
+                    self._max_mol_size = N
             else:
                 self._batch = None
-            self._max_mol_size = N
+                self._max_mol_size = N
         return data
 
     def mol_unflatten(self, data: dict[str, Tensor], batch=None) -> dict[str, Tensor]:
+        if batch is None and self._pad_restore is not None:
+            orig_shape, real = self._pad_restore
+            for k, v in data.items():
+                if k in self.atom_feature_keys:
+                    data[k] = v.new_zeros((*orig_shape, *v.shape[1:])).index_put(real, v)
+            if "hessian" in data:
+                n_atoms = orig_shape[-1]
+                atom_idx = real[-1]
+                h = data["hessian"]
+                out_h = h.new_zeros((n_atoms, n_atoms, 3, 3))
+                out_h[atom_idx[:, None], atom_idx[None, :]] = h.permute(0, 2, 1, 3)
+                data["hessian"] = out_h.permute(0, 2, 1, 3)
+            return data
         batch = batch if batch is not None else self._batch
         if batch is not None:
             for k, v in data.items():
