@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import warnings
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Literal
 
 import torch
@@ -350,6 +350,8 @@ def validate_state_dict_keys(
         # quadrupole heads even when those heads are absent from model_yaml.
         "outputs.dipole.mass",
         "outputs.quadrupole.mass",
+        # Legacy typo buffer; species are already captured in metadata.
+        "impemented_species",
     }
 
     def is_expected_missing(k: str) -> bool:
@@ -361,6 +363,32 @@ def validate_state_dict_keys(
     real_missing = [k for k in missing_keys if not is_expected_missing(k)]
     real_unexpected = [k for k in unexpected_keys if not is_expected_unexpected(k)]
     return real_missing, real_unexpected
+
+
+def _remap_indexed_output_keys(
+    state_dict: Mapping[str, Tensor],
+    output_names: Sequence[str],
+) -> dict[str, Tensor]:
+    """Remap legacy ModuleList ``outputs.<i>.*`` keys to named YAML outputs by position."""
+    if not output_names:
+        return dict(state_dict)
+    remapped: dict[str, Tensor] = {}
+    for k, v in state_dict.items():
+        if k.startswith("outputs."):
+            parts = k.split(".", 2)
+            if len(parts) == 3 and parts[1].isascii() and parts[1].isdigit():
+                idx = int(parts[1])
+                if idx >= len(output_names):
+                    raise RuntimeError(
+                        f"Legacy output key {k!r} has index {idx}, but YAML defines only {len(output_names)} outputs"
+                    )
+                new_key = f"outputs.{output_names[idx]}.{parts[2]}"
+                if new_key in state_dict:
+                    raise RuntimeError(f"Duplicate state_dict key after remapping {k!r} -> {new_key!r}")
+                remapped[new_key] = v
+                continue
+        remapped[k] = v
+    return remapped
 
 
 def load_state_dict_checked(
@@ -783,17 +811,12 @@ def load_v1_model(
         if verbose:
             print("  Atomic shift cast to float64 before load_state_dict")
 
-    # Load weights from JIT model
-    jit_sd = jit_model.state_dict()
-    load_result = core_model.load_state_dict(jit_sd, strict=False)
-
-    # Validate keys
-    real_missing, real_unexpected = validate_state_dict_keys(load_result.missing_keys, load_result.unexpected_keys)
-    if real_missing:
-        print(f"WARNING: Unexpected missing keys: {real_missing}")
-    if real_unexpected:
-        print(f"WARNING: Unexpected extra keys: {real_unexpected}")
-    if not real_missing and not real_unexpected and verbose:
+    # Load weights from JIT model. `outputs` preserves the original unstripped
+    # YAML order so legacy ModuleList indices line up before LR filtering.
+    output_names = list(outputs) if isinstance(outputs, Mapping) else ()
+    jit_sd = _remap_indexed_output_keys(jit_model.state_dict(), output_names)
+    load_state_dict_checked(core_model, jit_sd, source=jpt_path, unexpected="error")
+    if verbose:
         print("Loaded weights successfully")
 
     core_model.eval()

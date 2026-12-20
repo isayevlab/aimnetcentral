@@ -807,3 +807,138 @@ def test_global_mode2_model_revalidates_a_reused_dict():
     out["nbmat"][0, 0, 0] = 4  # system 0 pointing into system 1
     with pytest.raises(ValueError, match="batch interval"):
         AIMNet2Base().prepare_input(out)
+
+
+def test_validate_state_dict_keys_ignores_legacy_species_buffer():
+    from aimnet.models.utils import validate_state_dict_keys
+
+    real_missing, real_unexpected = validate_state_dict_keys([], ["impemented_species"])
+    assert real_missing == []
+    assert real_unexpected == []
+
+
+def test_load_v1_model_fails_on_mismatched_keys_and_remaps_modulelist(tmp_path):
+    from unittest.mock import patch
+
+    import yaml
+
+    from aimnet.models.utils import load_v1_model
+    from aimnet.modules import AtomicShift, AtomicSum
+
+    class _LegacyHead(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = nn.Sequential(nn.Linear(4, 1))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.mlp(x)
+
+    class _LegacyShift(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.shifts = nn.Embedding(10, 1)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    class _LegacyNoop(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    class _LegacyIndexedOutputs(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.cutoff = 5.0
+            self.afv = nn.Embedding(10, 4, padding_idx=0)
+            self.register_buffer("impemented_species", torch.tensor([1, 6, 8]))
+            self.outputs = nn.ModuleList([_LegacyHead(), _LegacyShift(), _LegacyNoop()])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    class _NamedTarget(nn.Module):
+        def __init__(self, outputs: dict):
+            super().__init__()
+            self.afv = nn.Embedding(10, 4, padding_idx=0)
+            self.outputs = nn.ModuleDict(outputs)
+
+    jpt_path = tmp_path / "legacy.jpt"
+    legacy = _LegacyIndexedOutputs()
+    with torch.no_grad():
+        legacy.outputs[0].mlp[0].weight.fill_(0.25)
+        legacy.outputs[1].shifts.weight.fill_(1.5)
+    torch.jit.save(torch.jit.script(legacy), str(jpt_path))
+
+    # 1. Matching ModuleList order remaps cleanly and loads exact weights.
+    good_yaml = tmp_path / "good.yaml"
+    good_cfg = {
+        "class": "aimnet.models.AIMNet2",
+        "kwargs": {
+            "outputs": {
+                "energy_mlp": {"class": "aimnet.modules.Output", "kwargs": {}},
+                "atomic_shift": {
+                    "class": "aimnet.modules.AtomicShift",
+                    "kwargs": {"key_in": "energy", "key_out": "energy"},
+                },
+                "atomic_sum": {
+                    "class": "aimnet.modules.AtomicSum",
+                    "kwargs": {"key_in": "energy", "key_out": "energy"},
+                },
+            }
+        },
+    }
+    good_yaml.write_text(yaml.safe_dump(good_cfg, sort_keys=False))
+    out_good = tmp_path / "converted.pt"
+
+    def _build_target(cfg):
+        outs = {}
+        for name in cfg["kwargs"]["outputs"]:
+            if name in ("energy_mlp", "extra_head"):
+                outs[name] = _LegacyHead()
+            elif name == "atomic_shift":
+                outs[name] = AtomicShift("energy", "energy", num_types=10)
+            elif name == "atomic_sum":
+                outs[name] = AtomicSum("energy", "energy")
+        return _NamedTarget(outs)
+
+    with patch("aimnet.config.build_module", side_effect=_build_target):
+        model, _ = load_v1_model(str(jpt_path), str(good_yaml), str(out_good), verbose=False)
+    assert out_good.exists()
+    torch.testing.assert_close(model.outputs["energy_mlp"].mlp[0].weight, legacy.outputs[0].mlp[0].weight)
+    torch.testing.assert_close(
+        model.outputs["atomic_shift"].shifts.weight, legacy.outputs[1].shifts.weight.double()
+    )
+
+    # 2. Mismatched YAML (missing keys) raises RuntimeError and never writes output.
+    bad_yaml = tmp_path / "bad.yaml"
+    bad_cfg = {
+        "class": "aimnet.models.AIMNet2",
+        "kwargs": {
+            "outputs": {
+                "energy_mlp": good_cfg["kwargs"]["outputs"]["energy_mlp"],
+                "atomic_shift": good_cfg["kwargs"]["outputs"]["atomic_shift"],
+                "atomic_sum": good_cfg["kwargs"]["outputs"]["atomic_sum"],
+                "extra_head": good_cfg["kwargs"]["outputs"]["energy_mlp"],
+            }
+        },
+    }
+    bad_yaml.write_text(yaml.safe_dump(bad_cfg, sort_keys=False))
+    out_bad = tmp_path / "should_not_exist.pt"
+    with patch("aimnet.config.build_module", side_effect=_build_target), pytest.raises(RuntimeError, match="Missing"):
+        load_v1_model(str(jpt_path), str(bad_yaml), str(out_bad), verbose=False)
+    assert not out_bad.exists()
+
+    # 3. Out-of-range legacy index raises RuntimeError and never writes output.
+    short_yaml = tmp_path / "short.yaml"
+    short_cfg = {
+        "class": "aimnet.models.AIMNet2",
+        "kwargs": {"outputs": {"energy_mlp": good_cfg["kwargs"]["outputs"]["energy_mlp"]}},
+    }
+    short_yaml.write_text(yaml.safe_dump(short_cfg, sort_keys=False))
+    out_short = tmp_path / "should_not_exist_2.pt"
+    with (
+        patch("aimnet.config.build_module", side_effect=_build_target),
+        pytest.raises(RuntimeError, match="index 1"),
+    ):
+        load_v1_model(str(jpt_path), str(short_yaml), str(out_short), verbose=False)
+    assert not out_short.exists()
