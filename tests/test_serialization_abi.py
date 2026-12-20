@@ -71,6 +71,8 @@ _FROZEN_CLASS_PATHS = (
     "aimnet.modules.AtomicShift",
     "aimnet.modules.AtomicSum",
     "aimnet.modules.SRCoulomb",
+    "aimnet.modules.SRRep",
+    "aimnet.modules.core.SRRep",
     "aimnet.modules.Dipole",
     "aimnet.modules.Quadrupole",
     # Referenced by the shipped model definition YAMLs (aimnet/models/*.yaml)
@@ -227,6 +229,8 @@ def test_allowed_model_import_paths_are_shared_and_immutable():
         "aimnet.modules.Output",
         "aimnet.modules.Quadrupole",
         "aimnet.modules.SRCoulomb",
+        "aimnet.modules.SRRep",
+        "aimnet.modules.core.SRRep",
         # Embedded-dispersion modules referenced by first-party solvation
         # artifacts. D3TS was already in _FROZEN_CLASS_PATHS above --
         # the serialization ABI knew released checkpoints reference it while
@@ -251,6 +255,14 @@ def test_allowed_model_import_paths_are_shared_and_immutable():
 def test_allowed_model_import_paths_cover_exact_torch_paths():
     validate_model_yaml("activation_fn: torch.nn.GELU")
     validate_model_yaml("weight_init_fn: torch.nn.init.xavier_normal_")
+
+
+def test_allowed_model_import_paths_cover_srrep():
+    from aimnet.modules import SRRep
+
+    for path in ("aimnet.modules.SRRep", "aimnet.modules.core.SRRep"):
+        validate_model_yaml(f"class: {path}\nkwargs:\n  key_out: energy\n  rc: 5.2\n")
+        assert isinstance(config.build_module({"class": path, "kwargs": {"key_out": "energy", "rc": 5.2}}), SRRep)
 
 
 def test_registry_allowlist_is_role_specific():
