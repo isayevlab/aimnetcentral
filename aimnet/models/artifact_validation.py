@@ -52,6 +52,8 @@ _DEFAULT_CLASS_IMPORT_PATHS = frozenset({
     "aimnet.modules.Output",
     "aimnet.modules.Quadrupole",
     "aimnet.modules.SRCoulomb",
+    "aimnet.modules.SRRep",
+    "aimnet.modules.core.SRRep",
     # Embedded-dispersion modules. Both are first-party nn.Modules in
     # aimnet/modules/lr.py and both are referenced by first-party solvation
     # artifacts with embedded dispersion, which cannot load without them.
