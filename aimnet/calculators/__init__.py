@@ -1,8 +1,9 @@
 import importlib.util
 
 from .calculator import AIMNet2Calculator
+from .ensemble import AIMNet2EnsembleCalculator
 
-__all__ = ["AIMNet2Calculator"]
+__all__ = ["AIMNet2Calculator", "AIMNet2EnsembleCalculator"]
 
 if importlib.util.find_spec("ase") is not None:
     __all__.append("AIMNet2ASE")
