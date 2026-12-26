@@ -942,3 +942,33 @@ def test_load_v1_model_fails_on_mismatched_keys_and_remaps_modulelist(tmp_path):
     ):
         load_v1_model(str(jpt_path), str(short_yaml), str(out_short), verbose=False)
     assert not out_short.exists()
+
+
+def test_strip_lr_modules_detects_indexed_modulelist_coulomb():
+    from aimnet.models.utils import strip_lr_modules_from_yaml
+
+    class _DummyLRC(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.rc = 4.6
+
+    class _IndexedModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.outputs = nn.ModuleList([nn.Identity(), _DummyLRC()])
+
+    cfg = {
+        "class": "aimnet.models.AIMNet2",
+        "kwargs": {
+            "outputs": {
+                "energy_mlp": {"class": "aimnet.modules.MLP"},
+                "lrcoulomb": {"class": "aimnet.modules.LRCoulomb", "kwargs": {"rc": 4.6}},
+            }
+        },
+    }
+    core_cfg, coulomb_mode, needs_disp, d3_params, rc, env, _ = strip_lr_modules_from_yaml(cfg, _IndexedModel())
+    assert coulomb_mode == "sr_embedded"
+    assert rc == 4.6
+    assert needs_disp is False
+    assert "srcoulomb" in core_cfg["kwargs"]["outputs"]
+    assert "lrcoulomb" not in core_cfg["kwargs"]["outputs"]

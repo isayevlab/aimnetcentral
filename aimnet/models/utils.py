@@ -365,6 +365,29 @@ def validate_state_dict_keys(
     return real_missing, real_unexpected
 
 
+def _named_output_children(
+    source_model: nn.Module,
+    outputs: Mapping[str, object] | object,
+) -> list[tuple[str, nn.Module]]:
+    """Yield ``(name, module)`` pairs for ``source_model.outputs``, resolving legacy ModuleList indices via YAML order."""
+    output_names = list(outputs) if isinstance(outputs, Mapping) else ()
+    outputs_mod = getattr(source_model, "outputs", None)
+    if outputs_mod is None or not output_names:
+        return list(named_children_rec(source_model))
+    resolved: list[tuple[str, nn.Module]] = []
+    for child_name, child_mod in outputs_mod.named_children():
+        if child_name.isascii() and child_name.isdigit():
+            idx = int(child_name)
+            if idx >= len(output_names):
+                raise RuntimeError(
+                    f"Legacy output child {child_name!r} has index {idx}, but YAML defines only {len(output_names)} outputs"
+                )
+            resolved.append((output_names[idx], child_mod))
+        else:
+            resolved.append((child_name, child_mod))
+    return resolved
+
+
 def _remap_indexed_output_keys(
     state_dict: Mapping[str, Tensor],
     output_names: Sequence[str],
@@ -482,8 +505,20 @@ def strip_lr_modules_from_yaml(
 
     # --- Detect Coulomb ---
     if source_model is not None:
-        has_coulomb = has_lrcoulomb(source_model)
-        coulomb_sr_rc = extract_coulomb_rc(source_model) if has_coulomb else None
+        resolved_outputs = _named_output_children(source_model, outputs)
+        lrc_mod = next((mod for name, mod in resolved_outputs if name == "lrcoulomb"), None)
+        has_coulomb = lrc_mod is not None or has_lrcoulomb(source_model)
+        if lrc_mod is not None:
+            rc = getattr(lrc_mod, "rc", None)
+            if rc is not None:
+                coulomb_sr_rc = float(rc.item()) if hasattr(rc, "item") else float(rc)
+            elif "lrcoulomb" in outputs and isinstance(outputs["lrcoulomb"], Mapping):
+                rc_val = outputs["lrcoulomb"].get("kwargs", {}).get("rc")
+                coulomb_sr_rc = float(rc_val) if rc_val is not None else None
+            else:
+                coulomb_sr_rc = None
+        else:
+            coulomb_sr_rc = extract_coulomb_rc(source_model) if has_coulomb else None
         # Legacy models always used exp envelope
         coulomb_sr_envelope = "exp"
     else:
@@ -516,8 +551,11 @@ def strip_lr_modules_from_yaml(
 
     # --- Detect Dispersion ---
     if source_model is not None:
-        # Check if model has dftd3/d3bj modules
-        has_d3_module = any(name in ("dftd3", "d3bj") for name, _ in named_children_rec(source_model))
+        # Check if model has dftd3/d3bj modules (including legacy indexed ModuleList outputs)
+        d3_mod = next((mod for name, mod in resolved_outputs if name in ("dftd3", "d3bj")), None)
+        has_d3_module = d3_mod is not None or any(
+            name in ("dftd3", "d3bj") for name, _ in named_children_rec(source_model)
+        )
 
         # Check YAML to determine if it's D3TS (not externalizable)
         # D3TS uses NN-predicted C6/alpha and must stay embedded
@@ -534,8 +572,16 @@ def strip_lr_modules_from_yaml(
         needs_dispersion = has_d3_module and not is_d3ts
 
         if needs_dispersion:
-            # Try to extract from JIT model first
-            d3_params = extract_d3_params(source_model)
+            # Try to extract from resolved/JIT model first
+            if d3_mod is not None:
+                d3_params = {
+                    "s8": get_jit_attr(d3_mod, "s8", 0.0),
+                    "a1": get_jit_attr(d3_mod, "a1", 0.0),
+                    "a2": get_jit_attr(d3_mod, "a2", 0.0),
+                    "s6": get_jit_attr(d3_mod, "s6", 1.0),
+                }
+            else:
+                d3_params = extract_d3_params(source_model)
             # If extraction failed or returned zeros, try YAML config
             if d3_params is None or (
                 d3_params.get("s8") == 0.0 and d3_params.get("a1") == 0.0 and d3_params.get("a2") == 0.0
@@ -579,7 +625,11 @@ def strip_lr_modules_from_yaml(
                 break
 
     # Validate: D3TS + DFTD3/D3BJ is invalid (would cause double dispersion)
-    has_d3ts_model = has_d3ts(source_model) if source_model is not None else False
+    has_d3ts_model = (
+        any(name == "d3ts" for name, _ in resolved_outputs) or has_d3ts(source_model)
+        if source_model is not None
+        else False
+    )
     if needs_dispersion and (has_d3ts_model or has_d3ts_in_config(config)):
         raise ValueError(
             "Model has both D3TS (learned) and DFTD3/D3BJ (tabulated) dispersion. "
