@@ -2189,7 +2189,7 @@ class AIMNet2Calculator:
             else:
                 self._max_mol_size = data["mol_idx"].unique(return_counts=True)[1].max().item()
                 n_systems = int(data["mol_idx"].max().item()) + 1
-            if "nbmat" not in data and bool(data["numbers"].eq(0).any()):
+            if data.get("nbmat") is None and bool(data["numbers"].eq(0).any()):
                 mask = data["numbers"] != 0
                 real_per_system = torch.zeros(n_systems, dtype=torch.long, device=self.device).index_add_(
                     0, data["mol_idx"], mask.long()
@@ -2213,7 +2213,7 @@ class AIMNet2Calculator:
                 raise NotImplementedError("Hessian calculation is not supported for batched inputs with B > 1")
             if self._flattens_batch(N, periodic=data.get("cell") is not None, hessian=hessian):
                 self._broadcast_cell(data, B)
-                if "nbmat" not in data and bool(data["numbers"].eq(0).any()):
+                if data.get("nbmat") is None and bool(data["numbers"].eq(0).any()):
                     mask = data["numbers"] != 0
                     if not bool(mask.any(dim=-1).all()):
                         raise ValueError("Each input structure must contain at least one real atom")
@@ -2245,13 +2245,6 @@ class AIMNet2Calculator:
             for k, v in data.items():
                 if k in self.atom_feature_keys:
                     data[k] = v.new_zeros((*orig_shape, *v.shape[1:])).index_put(real, v)
-            if "hessian" in data:
-                n_atoms = orig_shape[-1]
-                atom_idx = real[-1]
-                h = data["hessian"]
-                out_h = h.new_zeros((n_atoms, n_atoms, 3, 3))
-                out_h[atom_idx[:, None], atom_idx[None, :]] = h.permute(0, 2, 1, 3)
-                data["hessian"] = out_h.permute(0, 2, 1, 3)
             return data
         batch = batch if batch is not None else self._batch
         if batch is not None:

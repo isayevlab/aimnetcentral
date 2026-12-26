@@ -2977,18 +2977,26 @@ def test_padded_batch_flatten_matches_single_cpu():
     torch.testing.assert_close(out_pbc["stress"][1], ref_pbc["stress"], rtol=1e-5, atol=1e-4)
 
     ref_h = calc.eval(single_oh, hessian=True)["hessian"]
-    out_h = calc.eval(
+    padded_oh = {"coord": torch.tensor([*oh, [0.0, 0.0, 0.0]]), "numbers": torch.tensor([8, 1, 0]), "charge": torch.tensor([-1.0])}
+    out_h_single = calc.eval(padded_oh, hessian=True)["hessian"]
+    assert out_h_single.shape == ref_h.shape
+    torch.testing.assert_close(out_h_single, ref_h, rtol=1e-4, atol=1e-4)
+    vec = torch.tensor([[1.0, -0.5, 0.25], [-0.25, 0.75, -0.5]])
+    hvp = calc.hessian_vector_product(padded_oh, vec)
+    torch.testing.assert_close(hvp.reshape(-1), out_h_single.reshape(6, 6) @ vec.reshape(-1), rtol=1e-4, atol=1e-4)
+
+    out_h_batch = calc.eval(
         {
             "coord": torch.tensor([water, [*oh, [0.0, 0.0, 0.0]]]),
             "numbers": torch.tensor([[8, 1, 1], [8, 1, 0]]),
             "charge": torch.tensor([0.0, -1.0]),
         },
         hessian=True,
-    )
-    assert out_h["hessian"].shape == (2, 3, 3, 3, 3)
-    torch.testing.assert_close(out_h["hessian"][1, :2, :, :2, :], ref_h, rtol=1e-4, atol=1e-4)
-    assert torch.count_nonzero(out_h["hessian"][1, 2, :, :, :]) == 0
-    assert torch.count_nonzero(out_h["hessian"][1, :, :, 2, :]) == 0
+    )["hessian"]
+    assert isinstance(out_h_batch, list) and len(out_h_batch) == 2
+    assert out_h_batch[0].shape == (3, 3, 3, 3)
+    assert out_h_batch[1].shape == (2, 3, 2, 3)
+    torch.testing.assert_close(out_h_batch[1], ref_h, rtol=1e-4, atol=1e-4)
 
 
 def test_padded_batch_all_zero_system_raises():
