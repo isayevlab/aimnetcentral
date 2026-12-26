@@ -97,6 +97,7 @@ def test_registry_family_members(monkeypatch: pytest.MonkeyPatch, model: str):
 def test_explicit_members(monkeypatch: pytest.MonkeyPatch, tmp_path):
     constructor = Mock()
     monkeypatch.setattr(ensemble, "AIMNet2Calculator", constructor)
+    monkeypatch.setattr(ensemble, "_pin_hf_revision", lambda repo_id, kw: kw)
     hf_dir = tmp_path / "hf_ensemble"
     hf_dir.mkdir()
 
@@ -137,8 +138,10 @@ def test_invalid_ensemble(monkeypatch: pytest.MonkeyPatch, tmp_path):
         AIMNet2EnsembleCalculator("aimnet2", members=[])
     with pytest.raises(ValueError, match="out of range"):
         AIMNet2EnsembleCalculator("aimnet2", members=[99])
-    with pytest.raises(ValueError, match="out of range"):
+    with pytest.raises(ValueError, match="must be an integer"):
         AIMNet2EnsembleCalculator("aimnet2", members=[True])
+    with pytest.raises(ValueError, match="duplicate member index"):
+        AIMNet2EnsembleCalculator("aimnet2", members=[0, 0])
     with pytest.raises(ValueError, match="members is only supported"):
         AIMNet2EnsembleCalculator([_calculator(energy=torch.tensor(1.0))], members=[0])
     with pytest.raises(ValueError, match="No ensemble members found"):
@@ -147,3 +150,54 @@ def test_invalid_ensemble(monkeypatch: pytest.MonkeyPatch, tmp_path):
         AIMNet2EnsembleCalculator("checkpoints/model.pt", members=[0, 1])
     with pytest.raises(ValueError, match="No ensemble members found"):
         AIMNet2EnsembleCalculator("unknown-model")
+
+
+def test_ensemble_validation_and_finite_grad():
+    from types import MappingProxyType
+
+    # Reject incompatible model families (including read-only MappingProxyType metadata)
+    m_wb = _calculator(energy=torch.tensor(1.0))
+    m_wb.metadata = MappingProxyType({"family": "wb97m-d3"})
+    m_b97 = _calculator(energy=torch.tensor(1.0))
+    m_b97.metadata = MappingProxyType({"family": "b973c"})
+    with pytest.raises(ValueError, match="incompatible families"):
+        AIMNet2EnsembleCalculator([m_wb, m_b97])
+
+    # Accept cpu/cpu:0 and cuda/cuda:0 aliases; reject genuinely mismatched devices
+    assert ensemble._normalize_device("cpu") == ensemble._normalize_device("cpu:0")
+    assert ensemble._normalize_device("cuda") == ensemble._normalize_device("cuda:0")
+    m_cpu = _calculator(energy=torch.tensor(1.0))
+    m_cpu.device = "cpu"
+    m_cuda = _calculator(energy=torch.tensor(1.0))
+    m_cuda.device = "cuda:0"
+    with pytest.raises(ValueError, match="same device"):
+        AIMNet2EnsembleCalculator([m_cpu, m_cuda])
+
+    # Missing requested output raises instead of silently dropping
+    calc_missing = AIMNet2EnsembleCalculator([
+        _calculator(energy=torch.tensor(1.0), stress=torch.eye(3)),
+        _calculator(energy=torch.tensor(2.0)),
+    ])
+    with pytest.raises(ValueError, match="stress"):
+        calc_missing({}, stress=True)
+
+    # Non-floating tensors (e.g. numbers) are skipped without crashing mean()
+    calc_int = AIMNet2EnsembleCalculator([
+        _calculator(energy=torch.tensor(1.0), numbers=torch.tensor([8, 1, 1])),
+        _calculator(energy=torch.tensor(3.0), numbers=torch.tensor([8, 1, 1])),
+    ])
+    out_int = calc_int({})
+    assert "numbers" not in out_int
+    torch.testing.assert_close(out_int["energy"], torch.tensor(2.0))
+
+    # Finite gradient through forces_std at exact agreement (zero variance), including float16
+    for dtype in (torch.float32, torch.float16):
+        f = torch.ones(2, 3, dtype=dtype, requires_grad=True)
+        stats = ensemble._ensemble_stats("forces", [f, f])
+        stats["forces_std"].sum().backward()
+        assert f.grad is not None and torch.isfinite(f.grad).all()
+
+    # NaN forces must propagate as NaN rather than reporting zero disagreement
+    f_nan = torch.tensor([[float("nan"), 0.0, 0.0], [0.0, 0.0, 0.0]])
+    nan_stats = ensemble._ensemble_stats("forces", [f_nan, torch.zeros_like(f_nan)])
+    assert torch.isnan(nan_stats["forces_std"][0])
