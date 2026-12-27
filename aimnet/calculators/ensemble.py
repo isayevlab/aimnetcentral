@@ -679,7 +679,9 @@ def _equal(a: Any, b: Any) -> bool:
     """Equality that ignores the float32 rounding of values stored in model files."""
     if isinstance(a, tuple) and isinstance(b, tuple):
         return len(a) == len(b) and all(map(_equal, a, b))
-    if isinstance(a, float) and isinstance(b, (int, float)):
+    if isinstance(a, int) and isinstance(b, int):
+        return a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
         return math.isclose(a, b, rel_tol=1e-6)
     return bool(a == b)
 

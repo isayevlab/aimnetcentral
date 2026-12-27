@@ -188,6 +188,44 @@ def test_padded_batch_matches_separate_structures(ensemble):
                 assert torch.count_nonzero(out[key][row, n_atoms:]) == 0
 
 
+def test_padded_batch_with_inner_padding_and_an_empty_structure(ensemble):
+    batch = _padded()
+    oxygen, hydrogen = _single(1)["coord"]
+    batch["numbers"][1] = torch.tensor([8, 0, 1, 0, 0, 0])
+    batch["coord"][1, :4] = torch.stack([oxygen, oxygen, hydrogen, hydrogen / 2])  # padding on top of a real atom
+    batch["numbers"][2] = 0  # padding only, with the coordinates of formaldehyde
+    for request in ({"forces": True}, {"forces": True, "hessian": True}):
+        out = ensemble(batch, **request)
+        for row, real in ((0, [0, 1, 2]), (1, [0, 2])):
+            for key, value in _reference(ensemble, _single(row)).items():
+                if key in ("energy", "energy_std", "max_force_std"):
+                    _close(out[key][row].reshape(1), value, atol=1e-4)
+                else:
+                    _close(out[key][row, real], value, atol=1e-4)
+                    assert torch.count_nonzero(out[key][row]) == torch.count_nonzero(out[key][row, real])
+        assert out["max_force_std"].shape == out["energy_std"].shape == out["energy"].shape
+        for key, value in out.items():
+            assert torch.count_nonzero(value[2]) == 0, key
+
+
+@pytest.mark.parametrize("convert", ["scalar charge", "lists", "numpy"])
+def test_plain_python_and_numpy_inputs(ensemble, convert):
+    for data in (_single(1), _flat()):
+        if convert == "lists":
+            plain = {key: value.tolist() for key, value in data.items()}
+        elif convert == "numpy":
+            plain = {key: value.numpy() for key, value in data.items()}
+            plain["coord"] = plain["coord"].astype(np.float64)
+        else:
+            charge = data["charge"][0].item()
+            data["charge"] = torch.full_like(data["charge"], charge)
+            plain = {**data, "charge": charge}
+        expected, out = ensemble(data, forces=True), ensemble(plain, forces=True)
+        assert out.keys() == expected.keys()
+        for key, value in expected.items():
+            assert torch.equal(out[key], value), key
+
+
 @pytest.mark.parametrize("as_list", [False, True])
 def test_flat_mol_idx_reports_disagreement_per_structure(ensemble, as_list):
     data = _flat()
@@ -233,7 +271,19 @@ def test_flat_input_with_explicit_nbmat(ensemble, with_padding_row):
         _close(out["max_force_std"][i], _reference(ensemble, {**water, "coord": coord})["max_force_std"][0])
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=[
+                pytest.mark.gpu,
+                pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available"),
+            ],
+        ),
+    ],
+)
 def test_nan_forces_of_one_structure_stay_visible(monkeypatch, device):
     ensemble = AIMNet2EnsembleCalculator([_model(1), _model(2)], device=device)
 
@@ -273,6 +323,20 @@ def test_hessian_layouts_follow_the_single_calculator(ensemble, layout):
         largest = out["max_force_std"].flatten()
     rows = [0, 0] if layout == "batch" else range(len(largest))
     _close(largest, torch.cat([_reference(ensemble, _single(i))["max_force_std"] for i in rows]), atol=1e-4)
+
+
+@pytest.mark.parametrize("layout", ["single", "padded", "flat"])
+def test_hessian_request_alone_reports_the_disagreement_of_the_forces(ensemble, layout):
+    # A single calculator returns the forces with every Hessian, so the ensemble adds their disagreement as well.
+    data = {"single": _single(0), "padded": _padded(), "flat": _flat()}[layout]
+    keys = ensemble.calculators[0](data, hessian=True).keys()
+    assert keys == {"energy", "charges", "forces", "hessian"}
+    out = ensemble(data, hessian=True)
+    assert out.keys() == keys | {"energy_std", "charges_std", "forces_std", "max_force_std"}
+    both = ensemble(data, forces=True, hessian=True)
+    for key in ("forces_std", "max_force_std"):
+        torch.testing.assert_close(out[key], both[key])
+    assert min(value.min() for value in out["max_force_std"]) > 1e-3
 
 
 def test_ragged_hessian_with_a_system_without_atoms(ensemble):
@@ -959,6 +1023,31 @@ def test_different_settings_raise(make, setting):
         models[1].cutoff = 4.5
     with pytest.raises(ValueError, match=rf"but .*{setting}.* is .* for member 0 .* for member 1"):
         AIMNet2EnsembleCalculator(models)
+
+
+@pytest.mark.parametrize("key", ["s6", "s8", "a1", "a2"])
+@pytest.mark.parametrize("float32_first", [False, True])
+def test_float32_rounding_of_a_dispersion_parameter_is_ignored(key, float32_first):
+    params = {**D3_PARAMS, "s6": 0.64}  # 1.0 has no rounding
+    rounded = float(np.float32(params[key]))
+    calcs = [_dispersion(1, **params), _dispersion(2, **{**params, key: rounded})]
+    first, second = (getattr(calc.external_dftd3, key) for calc in calcs)
+    assert 0 < abs(first - second) < 1e-6 * abs(first)
+    AIMNet2EnsembleCalculator(calcs[::-1] if float32_first else calcs)
+    calcs[1] = _dispersion(2, **{**params, key: params[key] * (1 + 1e-5)})
+    with pytest.raises(ValueError, match="DFT-D3 parameters"):
+        AIMNet2EnsembleCalculator(calcs)
+
+
+@pytest.mark.parametrize("cutoffs", [(15, 15.000001), (15.000001, 15), (15, 15.0), (15.0, 15)])
+def test_integer_and_float_settings_compare_in_both_orders(cutoffs):
+    calcs = [_calc(1), _calc(2)]
+    for calc, cutoff in zip(calcs, cutoffs, strict=True):
+        calc.set_lr_cutoff(cutoff)
+    AIMNet2EnsembleCalculator(calcs)
+    calcs[1].set_lr_cutoff(cutoffs[1] + 0.001)
+    with pytest.raises(ValueError, match="but coulomb_cutoff is"):
+        AIMNet2EnsembleCalculator(calcs)
 
 
 @pytest.mark.parametrize(
