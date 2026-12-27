@@ -1,5 +1,6 @@
 """Mean prediction and disagreement of several AIMNet2 models on the same input."""
 
+import dataclasses
 import math
 import operator
 import os
@@ -11,7 +12,7 @@ import torch
 from torch import Tensor, nn
 
 from .calculator import AIMNet2Calculator
-from .model_registry import get_cache_dir, get_family_policy, load_model_registry
+from .model_registry import FamilyPolicy, get_cache_dir, get_family_policy, load_model_registry
 from .resolve import ModelSource, classify_model_source
 
 _REQUIRES_TWO = "An ensemble needs at least two members to measure disagreement"
@@ -175,10 +176,7 @@ class AIMNet2EnsembleCalculator:
         self._check_no_cuda_graphs()
         # Also catches a calculator listed next to the module it wraps.
         _check_distinct(labels, [(id(calc.model),) for calc in self._calculators])
-        families = [
-            (calc.metadata or {}).get("family") or spec.family
-            for calc, spec in zip(self._calculators, specs, strict=True)
-        ]
+        families = [_built_family(calc, spec) for calc, spec in zip(self._calculators, specs, strict=True)]
         _check_families(labels, families, allow_unknown=allow_unknown_family)
         self._species = self._common_species(allow_unknown=allow_unknown_family)
         self._check_same(_fixed_settings)
@@ -542,6 +540,24 @@ def _check_families(labels: list[str], families: list[str | None], *, allow_unkn
             "Record 'family' in the model metadata, or pass allow_unknown_family=True if you know that all members "
             "were trained on the same reference data."
         )
+
+
+def _built_family(calc: AIMNet2Calculator, spec: _Member) -> str | None:
+    """Family of a built member, after checking that the member follows the rules of that family."""
+    recorded = (calc.metadata or {}).get("family") or None
+    if spec.identity[0] == "hf" and get_family_policy(recorded).family is None:
+        recorded = None  # a tag that only this repository uses says nothing about the energy scale
+    if recorded is not None or spec.family is None:
+        return recorded
+    # Inferred from names in the repository, so the calculator was built without the family's defaults.
+    if dataclasses.replace(get_family_policy(spec.family), family=None, members=()) != FamilyPolicy():
+        raise ValueError(
+            f"config.json for {spec.label} names models of the family '{spec.family}' but does not record the rules "
+            "of that family (dispersion correction, charge support), so its results would be wrong. "
+            f"Pass models='{spec.family}' to load the family from the registry, or use a revision of the repository "
+            "whose config.json records 'family'."
+        )
+    return spec.family
 
 
 def _fixed_settings(calc: AIMNet2Calculator) -> dict[str, Any]:

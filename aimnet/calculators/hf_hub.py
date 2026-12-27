@@ -420,9 +420,11 @@ class HFEnsembleInfo:
     n_members : int | None
         Declared number of members, or None if the config does not say.
     family : str | None
-        Family shared by all members: the ``family`` field, else the registry
-        family of the ``member_names``, else ``family_name``. None when nothing
-        is declared, or when only some of the names are in the registry.
+        Registry family shared by all members: the ``family`` field, else the
+        family of the ``member_names``, else the one that ``family_name``
+        names by tag or alias. None when nothing is declared, when the
+        declared family is not in the registry, or when only some of the
+        names are in the registry.
     """
 
     revision: str | None
@@ -463,24 +465,37 @@ def read_hf_ensemble_info(
     )
 
 
+def _string_field(config: Mapping[str, Any], field: str) -> str | None:
+    value = config.get(field)
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"config.json field '{field}' must be a string or null.")
+    return value
+
+
+def _named_family(name: str) -> str | None:
+    """Registry family that ``name`` stands for: a tag, an alias, or ``aimnet2-<tag>``."""
+    if try_resolve_registry_model_name(name) is not None:
+        return get_registry_model_family(name)
+    return get_family_policy(name).family or get_family_policy(name.removeprefix("aimnet2-")).family
+
+
 def _declared_family(config: Mapping[str, Any], member_names: list[str] | None, source: str) -> str | None:
+    explicit, family_name = _string_field(config, "family"), _string_field(config, "family_name")
     by_member = [
         get_registry_model_family(name) if try_resolve_registry_model_name(name) is not None else None
         for name in member_names or ()
     ]
-    explicit = config.get("family")
     found = {family for family in (*by_member, explicit) if family is not None}
     if len(found) > 1:
         raise ValueError(
             f"config.json in '{source}' mixes model families {sorted(found)}; their energy scales are not comparable."
         )
     if explicit is not None:
-        return explicit
+        return get_family_policy(explicit).family  # None for a tag that is not in the registry
     if found:
         # Registry members listed next to unknown ones say nothing about the latter.
         return found.pop() if None not in by_member else None
-    family_name = config.get("family_name")
-    return family_name if isinstance(family_name, str) and family_name else None
+    return _named_family(family_name) if family_name is not None else None
 
 
 def _snapshot_revision(local_dir: Path, requested_revision: str | None) -> str | None:
