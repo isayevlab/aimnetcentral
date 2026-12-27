@@ -214,6 +214,17 @@ def test_failed_capture_falls_back_and_leaves_no_capture_open(graph, regular, mo
     _assert_close(result, regular(_water(2), forces=True))
 
 
+def test_kernel_stream_for_a_device_without_an_index():
+    """``torch.device("cuda")`` names the current device; Warp needs the index, which the stream has."""
+    from aimnet.kernels.conv_sv_2d_sp_wp import _get_stream
+
+    assert _get_stream(torch.device("cuda")).cuda_stream == torch.cuda.current_stream().cuda_stream
+    side = torch.cuda.Stream()
+    with torch.cuda.stream(side), wp.ScopedStream(wp.stream_from_torch(side), sync_enter=False):
+        # Warp's current stream is reused while it is PyTorch's current one
+        assert _get_stream(torch.device("cuda")) is wp.get_stream("cuda")
+
+
 def _caffeine_batch(rows, shift):
     molecule = load_mol(CAFFEINE_FILE)
     coord = torch.as_tensor(molecule["coord"], dtype=torch.float32, device="cuda")

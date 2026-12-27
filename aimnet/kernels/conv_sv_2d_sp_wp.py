@@ -82,7 +82,7 @@ def _get_stream(device: torch.device):
     would, when released, make Warp forget the stream, and with it a CUDA-graph capture in progress on it."""
     if device.type == "cuda":
         torch_stream = torch.cuda.current_stream(device)
-        current = wp.get_stream(wp.device_from_torch(device))
+        current = wp.get_stream(wp.device_from_torch(torch_stream.device))  # an index, which `device` may lack
         if current.cuda_stream == torch_stream.cuda_stream:
             return current
         return wp.stream_from_torch(torch_stream)
