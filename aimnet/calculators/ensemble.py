@@ -115,6 +115,10 @@ class AIMNet2EnsembleCalculator:
     Calculators built separately from the same model are not recognized as
     duplicates, and they lower the disagreement.
 
+    **CUDA graphs.** CUDA-graph replay is not supported for ensembles yet.
+    A member with replay enabled raises ``ValueError``; build the members with
+    ``cuda_graph=False``, which is the default.
+
     **Cost.** ``M`` members take ``M`` evaluations, one after another, and
     ``M`` models stay in memory.
 
@@ -168,6 +172,7 @@ class AIMNet2EnsembleCalculator:
             for spec in specs
         )
 
+        self._check_no_cuda_graphs()
         # Also catches a calculator listed next to the module it wraps.
         _check_distinct(labels, [(id(calc.model),) for calc in self._calculators])
         families = [
@@ -322,6 +327,7 @@ class AIMNet2EnsembleCalculator:
         The results are detached: they carry no autograd graph, also when an
         input requires gradients or the members were built with ``train=True``.
         """
+        self._check_no_cuda_graphs()
         self._check_same(_adjustable_settings)
         results = [
             _run_member(calc, data, forces=forces, stress=stress, hessian=hessian, validate_species=validate_species)
@@ -342,6 +348,23 @@ class AIMNet2EnsembleCalculator:
         if "forces_std" in spread:
             spread["max_force_std"] = _max_per_structure(spread["forces_std"], out["energy"], data.get("mol_idx"))
         return {**out, **spread}
+
+    def _check_no_cuda_graphs(self) -> None:
+        """Raise when a member replays CUDA graphs.
+
+        Clearing or evicting the graphs of one calculator can stop the process
+        with a fatal CUDA error while another calculator holds graphs too.
+        """
+        enabled = [
+            label
+            for label, calc in zip(self._labels, self._calculators, strict=True)
+            if getattr(calc, "_cuda_graph", None) is not None
+        ]
+        if enabled:
+            raise ValueError(
+                f"CUDA-graph replay is not supported for ensembles yet, but it is enabled for {', '.join(enabled)}. "
+                "Build the members with cuda_graph=False."
+            )
 
     def _check_outputs(self, results: list[dict[str, Any]], requested: list[str]) -> None:
         for key in dict.fromkeys([*requested, *(key for result in results for key in result)]):

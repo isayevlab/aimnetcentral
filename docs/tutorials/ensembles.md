@@ -205,6 +205,7 @@ Charges, dipole moment, stress, periodic cells and `get_hessian` work as with a 
 - Members that differ in device, elements, spin treatment, cutoffs, `nb_threshold`, Coulomb or dispersion settings. Their spread would mix model disagreement with different settings.
 - A Hugging Face repository inside a list. Pass the repository as the only argument with `members=[...]`, or list calculators built with `ensemble_member=<index>`. Calculators from the released repositories do not record a family, so such a list needs `allow_unknown_family=True`. Give all of them the same `revision`.
 - `device` or other calculator options together with calculators that are already built.
+- Members with [CUDA-graph replay](../cuda_graph.md), because it is not supported for ensembles yet. Build them with `cuda_graph=False`, which is the default.
 
 **What is not detected**
 

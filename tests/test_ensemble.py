@@ -909,6 +909,26 @@ def test_embedded_settings_of_torchscript_modules_must_match():
     AIMNet2EnsembleCalculator([calc(1, 0.2), calc(2, 0.2)])
 
 
+def test_members_with_cuda_graph_replay_raise(monkeypatch):
+    # Any object stands for the graph cache, which needs CUDA; no member is evaluated with it.
+    calcs = [_calc(1), _calc(2)]
+    ensemble = AIMNet2EnsembleCalculator(calcs)
+    monkeypatch.setattr(calcs[1], "_cuda_graph", object())  # one member is enough
+    message = r"CUDA-graph replay is not supported .* enabled for member 1 .*cuda_graph=False"
+    with pytest.raises(ValueError, match=message):
+        ensemble(_single(0))
+    with pytest.raises(ValueError, match=message):
+        AIMNet2EnsembleCalculator(calcs)
+
+
+def test_cuda_graph_request_without_effect_is_accepted(monkeypatch):
+    monkeypatch.setenv("AIMNET_CUDA_GRAPH", "1")  # read only with cuda_graph=None
+    AIMNet2EnsembleCalculator([_model(1), _model(2)], device="cpu")
+    with pytest.warns(UserWarning, match="CUDA-graph replay is not used"):
+        ensemble = AIMNet2EnsembleCalculator([_model(1), _model(2)], device="cpu", cuda_graph=True)
+    assert torch.isfinite(ensemble(_single(0))["energy_std"]).all()
+
+
 # --- passthrough ----------------------------------------------------------------------------------------------------
 
 
@@ -1142,6 +1162,32 @@ def test_ase_ensemble_on_cuda_matches_cpu(cell):
         np.testing.assert_allclose(cuda.calc.results[key], value, atol=2e-5, rtol=1e-4, err_msg=key)
     if cell is None:
         np.testing.assert_allclose(cuda.calc.get_hessian(cpu), cpu.calc.get_hessian(cpu), atol=1e-3)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.parametrize("path", ["keyword", "calculators", "one calculator", "environment"])
+def test_cuda_graph_replay_on_cuda_raises(monkeypatch, path):
+    # Construction only: evaluating several members with graphs can stop the process.
+    # Replay supports these models only without the short-range part of the external Coulomb module.
+    models, options = [_model(1, needs_coulomb=False), _model(2, needs_coulomb=False)], {"device": "cuda"}
+    if path == "keyword":
+        options["cuda_graph"] = True
+    elif path == "environment":
+        monkeypatch.setenv("AIMNET_CUDA_GRAPH", "1")
+        options["cuda_graph"] = None
+    else:
+        graphs = (False, True) if path == "one calculator" else (True, True)
+        models = [
+            AIMNet2Calculator(model, device="cuda", cuda_graph=on) for model, on in zip(models, graphs, strict=True)
+        ]
+        assert [calc._cuda_graph is not None for calc in models] == list(graphs)
+        options = {}
+    with pytest.raises(ValueError, match=r"CUDA-graph replay is not supported .*cuda_graph=False"):
+        AIMNet2EnsembleCalculator(models, **options)
+    if path == "environment":  # the variable alone changes nothing
+        del options["cuda_graph"]
+        assert torch.isfinite(AIMNet2EnsembleCalculator(models, **options)(_single(0))["energy_std"]).all()
 
 
 # --- released models ------------------------------------------------------------------------------------------------
