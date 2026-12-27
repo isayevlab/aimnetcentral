@@ -8,6 +8,7 @@ plus the family-policy reconciliation applied to the resolved metadata.
 import os
 import re
 from collections.abc import Collection, Mapping
+from dataclasses import dataclass
 from typing import Any, Literal, cast
 
 from torch import nn
@@ -31,6 +32,76 @@ from .model_registry import (
 # This avoids importing optional HF deps for ordinary file paths containing slashes.
 _HF_ID_RE = re.compile(r"^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$")
 _load_registry_model = load_registry_model
+
+
+@dataclass(frozen=True)
+class ModelSource:
+    """What a model string refers to; see :func:`classify_model_source`.
+
+    Attributes
+    ----------
+    name : str
+        The string as given.
+    kind : str
+        One of the kinds listed in :func:`classify_model_source`.
+    registry_name : str | None
+        The key under ``models:`` that a single calculator loads for ``name``,
+        or None when ``name`` is not a registry name or alias.
+    family : str | None
+        The registry family tag, for registry sources only.
+    """
+
+    name: str
+    kind: Literal["registry_family", "registry_member", "local_directory", "local_file", "hf_repo", "unknown"]
+    registry_name: str | None = None
+    family: str | None = None
+
+
+def _names_one_member(name: str, registry_name: str) -> bool:
+    """Whether a registry name or alias carries the member index of the entry it resolves to."""
+    index = re.search(r"_\d+$", registry_name)
+    return name == registry_name or (index is not None and name.endswith(index.group()))
+
+
+def classify_model_source(name: str) -> ModelSource:
+    """Decide what a model string refers to, without loading or downloading anything.
+
+    The kinds, in order of precedence:
+
+    1. An explicit path (absolute, or starting with ``./`` or ``../``) is a
+       ``local_directory`` if it is a directory and a ``local_file`` otherwise,
+       whether or not it exists.
+    2. A key under ``models:`` in the registry, or an alias ending in the same
+       ``_<index>`` as the key it points to (``aimnet2_wb97m_d3_2``), is a
+       ``registry_member``. Any other alias (``aimnet2``, ``aimnet2_2025``) is
+       a ``registry_family``; a single calculator loads the member named by
+       ``registry_name`` for it. Registry names win over local files and
+       directories of the same name.
+    3. An existing directory is a ``local_directory`` and an existing file a
+       ``local_file``.
+    4. A bare family tag under ``families:`` (``wb97m-d3``) is a
+       ``registry_family`` with ``registry_name=None``: it names no single
+       model, so a single calculator does not accept it.
+    5. A string of the form ``org/name`` is an ``hf_repo``.
+    6. Anything else is ``unknown``.
+    """
+    if is_explicit_local_path(name):
+        return ModelSource(name, "local_directory" if os.path.isdir(name) else "local_file")
+    registry_name = try_resolve_registry_model_name(name)
+    if registry_name is not None:
+        kind: Literal["registry_member", "registry_family"] = (
+            "registry_member" if _names_one_member(name, registry_name) else "registry_family"
+        )
+        return ModelSource(name, kind, registry_name, get_registry_model_family(registry_name))
+    if os.path.isdir(name):
+        return ModelSource(name, "local_directory")
+    if os.path.isfile(name):
+        return ModelSource(name, "local_file")
+    if get_family_policy(name).members:
+        return ModelSource(name, "registry_family", family=name)
+    if _HF_ID_RE.match(name):
+        return ModelSource(name, "hf_repo")
+    return ModelSource(name, "unknown")
 
 
 def _apply_family_defaults(metadata: Mapping[str, Any], registry_family: str | None) -> dict[str, Any]:
@@ -111,63 +182,41 @@ def resolve_model(
     if isinstance(model, str):
         if is_legacy_jit_path(model) and customized:
             raise ValueError("Import settings are not supported for .jpt sources.")
-        explicit_local = is_explicit_local_path(model)
-        registry_name = None if explicit_local else try_resolve_registry_model_name(model)
-        if registry_name is not None:
+        source = classify_model_source(model)
+        if source.registry_name is not None:
             if customized:
                 raise ValueError("Custom import settings are forbidden for registry models.")
-            registry_family = get_registry_model_family(registry_name)
-            p = get_model_path(registry_name)
+            registry_family = source.family
+            p = get_model_path(source.registry_name)
             module, metadata = _load_registry_model(p, device=device)
-            cutoff = metadata["cutoff"]
+        elif source.kind in ("hf_repo", "local_directory"):
+            # Lazy import keeps the Hugging Face dependencies optional.
+            try:
+                from aimnet.calculators.hf_hub import load_from_hf_repo
+            except ImportError:
+                raise ImportError(
+                    f"Loading from HF repo '{model}' requires huggingface_hub and safetensors. "
+                    "Install with: pip install 'aimnet[hf]' — or on conda: conda install -c conda-forge huggingface_hub safetensors"
+                ) from None
+            module, metadata = load_from_hf_repo(
+                model,
+                ensemble_member=ensemble_member,
+                device=device,
+                revision=revision,
+                token=token,
+                model_import_paths=model_import_paths,
+                model_import_mode=model_import_mode,
+            )
         else:
-            _is_hf_dir = os.path.isdir(model)
-            if explicit_local and not _is_hf_dir:
-                module, metadata = load_model(
-                    model,
-                    device=device,
-                    model_import_paths=model_import_paths,
-                    model_import_mode=model_import_mode,
-                )
-                cutoff = metadata["cutoff"]
-            elif (not explicit_local and bool(_HF_ID_RE.match(model))) or _is_hf_dir:
-                # Check for HF repo ID or local HF-style directory.
-                # (lazy import to keep optional HF dependencies optional)
-                try:
-                    from aimnet.calculators.hf_hub import is_hf_repo_id, load_from_hf_repo
-                except ImportError:
-                    raise ImportError(
-                        f"Loading from HF repo '{model}' requires huggingface_hub and safetensors. "
-                        "Install with: pip install 'aimnet[hf]' — or on conda: conda install -c conda-forge huggingface_hub safetensors"
-                    ) from None
-                if is_hf_repo_id(model) or _is_hf_dir:
-                    module, metadata = load_from_hf_repo(
-                        model,
-                        ensemble_member=ensemble_member,
-                        device=device,
-                        revision=revision,
-                        token=token,
-                        model_import_paths=model_import_paths,
-                        model_import_mode=model_import_mode,
-                    )
-                    cutoff = metadata["cutoff"]
-                else:
-                    module, metadata = load_model(
-                        model,
-                        device=device,
-                        model_import_paths=model_import_paths,
-                        model_import_mode=model_import_mode,
-                    )
-                    cutoff = metadata["cutoff"]
-            else:
-                p = get_model_path(model)
-                module, metadata = load_model(
-                    p,
-                    device=device,
-                    model_import_paths=model_import_paths,
-                    model_import_mode=model_import_mode,
-                )
-                cutoff = metadata["cutoff"]
+            # get_model_path raises for a string that is neither a registry name nor a file.
+            p = model if is_explicit_local_path(model) else get_model_path(model)
+            module, metadata = load_model(
+                p,
+                device=device,
+                model_import_paths=model_import_paths,
+                model_import_mode=model_import_mode,
+            )
+        cutoff = metadata["cutoff"]
     elif isinstance(model, nn.Module):
         if customized:
             raise ValueError("Import settings are not supported for raw nn.Module sources.")

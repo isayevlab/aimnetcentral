@@ -14,6 +14,7 @@ import json
 import re
 import warnings
 from collections.abc import Collection, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -30,7 +31,12 @@ try:
 except ImportError:  # pragma: no cover - exercised through optional-dependency tests
     _load_safetensors_file = None
 
-from aimnet.calculators.model_registry import get_family_policy, get_registry_model_path
+from aimnet.calculators.model_registry import (
+    get_family_policy,
+    get_registry_model_family,
+    get_registry_model_path,
+    try_resolve_registry_model_name,
+)
 from aimnet.models.artifact_validation import (
     REGISTRY_IMPORT_POLICY,
     resolve_model_import_policy,
@@ -316,14 +322,7 @@ def load_from_hf_repo(
     customized = not uses_default_model_import_settings(model_import_paths, model_import_mode)
     local_dir = _resolve_repo(repo_id_or_path, ensemble_member, revision, token, include_weights=False)
 
-    # Load config.json
-    config_path = local_dir / "config.json"
-    if not config_path.exists():
-        raise FileNotFoundError(f"config.json not found in {local_dir}")
-    config = json.loads(config_path.read_text())
-    if not isinstance(config, Mapping):
-        raise TypeError("config.json root must be a mapping.")
-    config = dict(config)
+    config = _read_config(local_dir)
     validate_model_metadata(config)
     _validated_member_names(config, ensemble_member)
 
@@ -396,6 +395,92 @@ def load_from_hf_repo(
     )
     attached_metadata: ModelMetadata = model.__dict__["_metadata"]
     return model, attached_metadata
+
+
+def _read_config(local_dir: Path) -> dict[str, Any]:
+    config_path = local_dir / "config.json"
+    if not config_path.exists():
+        raise FileNotFoundError(f"config.json not found in {local_dir}")
+    config = json.loads(config_path.read_text())
+    if not isinstance(config, Mapping):
+        raise TypeError("config.json root must be a mapping.")
+    return dict(config)
+
+
+@dataclass(frozen=True)
+class HFEnsembleInfo:
+    """What the ``config.json`` of a repository or directory says about its ensemble.
+
+    Attributes
+    ----------
+    revision : str | None
+        Commit hash that ``config.json`` was read from. Passing it as
+        ``revision`` for every member keeps them on one revision. For a local
+        directory this is the caller's ``revision``, which is not used there.
+    n_members : int | None
+        Declared number of members, or None if the config does not say.
+    family : str | None
+        Family shared by all members: the ``family`` field, else the registry
+        family of the ``member_names``, else ``family_name``. None when nothing
+        is declared, or when only some of the names are in the registry.
+    """
+
+    revision: str | None
+    n_members: int | None
+    family: str | None
+
+
+def read_hf_ensemble_info(
+    repo_id_or_path: str, *, revision: str | None = None, token: str | None = None
+) -> HFEnsembleInfo:
+    """Read the ensemble declared by a Hugging Face repo or HF-format directory, without its weights.
+
+    The repository is resolved once. Raises ``ValueError`` when the config
+    contradicts itself, or when the commit of a remote repository cannot be
+    determined, because separately resolved members could then come from
+    different revisions.
+    """
+    local_dir = _resolve_repo(repo_id_or_path, 0, revision, token, include_weights=False)
+    commit = _snapshot_revision(local_dir, None)
+    if commit is None and not Path(repo_id_or_path).is_dir():
+        raise ValueError(
+            f"Could not determine the commit of Hugging Face repo '{repo_id_or_path}', so its members might come "
+            "from different revisions. Download the repo and pass the local directory instead."
+        )
+    config = _read_config(local_dir)
+    names = _validated_member_names(config, 0)
+    size = config.get("ensemble_size")
+    if size is not None and (type(size) is not int or size < 1):
+        raise ValueError("config.json field 'ensemble_size' must be a positive integer.")
+    if names is not None and size is not None and len(names) != size:
+        raise ValueError(
+            f"config.json in '{repo_id_or_path}' declares ensemble_size {size} but lists {len(names)} member_names."
+        )
+    return HFEnsembleInfo(
+        revision=commit or revision,
+        n_members=len(names) if names is not None else size,
+        family=_declared_family(config, names, repo_id_or_path),
+    )
+
+
+def _declared_family(config: Mapping[str, Any], member_names: list[str] | None, source: str) -> str | None:
+    by_member = [
+        get_registry_model_family(name) if try_resolve_registry_model_name(name) is not None else None
+        for name in member_names or ()
+    ]
+    explicit = config.get("family")
+    found = {family for family in (*by_member, explicit) if family is not None}
+    if len(found) > 1:
+        raise ValueError(
+            f"config.json in '{source}' mixes model families {sorted(found)}; their energy scales are not comparable."
+        )
+    if explicit is not None:
+        return explicit
+    if found:
+        # Registry members listed next to unknown ones say nothing about the latter.
+        return found.pop() if None not in by_member else None
+    family_name = config.get("family_name")
+    return family_name if isinstance(family_name, str) and family_name else None
 
 
 def _snapshot_revision(local_dir: Path, requested_revision: str | None) -> str | None:
