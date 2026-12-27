@@ -913,8 +913,7 @@ Their synthesized runtime metadata remains format version 1 and records `has_emb
 | Missing required input key | `KeyError` |
 | `hessian_vector_product` with more than one structure (`B > 1` or a multi-system `mol_idx`) | `NotImplementedError` (`eval(..., hessian=True)` accepts both and evaluates each structure in turn) |
 | PME with nvalchemi-toolkit-ops < 0.4.1 | `RuntimeError` |
-| PBC with multiple molecules in a dense 3D batch | `NotImplementedError` (supported in global mode 2) |
-| Negative, unsorted, or wrong-length `mol_idx` | `ValueError` |
+| Negative, unsorted, or wrong-length `mol_idx` (without a caller-supplied `nbmat`) | `ValueError` |
 | `charge`, `mult`, `cell`, or `pbc` with neither one entry nor one per system | `ValueError` |
 | Invalid Coulomb method | `ValueError` |
 | `needs_dispersion=True` without `d3_params` | `ValueError` |

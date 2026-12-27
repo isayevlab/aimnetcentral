@@ -63,7 +63,7 @@ print(f"Forces shape: {result['forces'].shape}")
 
 !!! warning "charge shape must match number of molecules"
 
-    When using `mol_idx`, the `charge` tensor must have shape `(num_molecules,)` with one charge value per molecule. A scalar charge only works for single-molecule calculations.
+    When using `mol_idx`, the `charge` tensor must have shape `(num_molecules,)` with one charge value per molecule, or be a single value that is applied to every molecule.
 
 ## Step 2: Processing a Multi-Frame XYZ File
 
