@@ -395,6 +395,13 @@ def convert_atomic_shifts_to_float64(model: nn.Module) -> None:
 
 # --- YAML config manipulation ---
 
+_DOUBLE_DISPERSION_MESSAGE = (
+    "Model has both D3TS (learned) and DFTD3/D3BJ (tabulated) dispersion. "
+    "D3TS uses learned parameters and must stay embedded, while DFTD3/D3BJ "
+    "would be externalized. This configuration leads to double dispersion "
+    "correction. Remove either D3TS or DFTD3/D3BJ from the model."
+)
+
 
 def strip_lr_modules_from_yaml(
     config: dict,
@@ -554,12 +561,7 @@ def strip_lr_modules_from_yaml(
     # Validate: D3TS + DFTD3/D3BJ is invalid (would cause double dispersion)
     has_d3ts_model = has_d3ts(source_model) if source_model is not None else False
     if needs_dispersion and (has_d3ts_model or has_d3ts_in_config(config)):
-        raise ValueError(
-            "Model has both D3TS (learned) and DFTD3/D3BJ (tabulated) dispersion. "
-            "D3TS uses learned parameters and must stay embedded, while DFTD3/D3BJ "
-            "would be externalized. This configuration leads to double dispersion "
-            "correction. Remove either D3TS or DFTD3/D3BJ from the model."
-        )
+        raise ValueError(_DOUBLE_DISPERSION_MESSAGE)
 
     # --- Rebuild outputs dict ---
     new_outputs = {}
@@ -660,7 +662,8 @@ def _resolve_indexed_outputs(jit_model: nn.Module, config: dict) -> dict[str, tu
     ValueError
         If the number of outputs differs, or if the class, ``key_in`` or
         ``key_out`` at any position differs, or if a name reserved for a
-        long-range module does not go with its class.
+        long-range module does not go with its class. If the archive has both
+        tabulated and learned dispersion.
     TypeError
         If the YAML outputs are not named either.
     """
@@ -676,6 +679,9 @@ def _resolve_indexed_outputs(jit_model: nn.Module, config: dict) -> dict[str, tu
 
     children = list(archive_outputs.named_children())
     archive_classes = [_output_class_name(str(child.original_name)) for _, child in children]
+    # By class: D3TS may be named `d3bj` or `dftd3`, where the later check does not see it.
+    if {"DFTD3", "D3TS"} <= set(archive_classes):
+        raise ValueError(_DOUBLE_DISPERSION_MESSAGE)
     if len(children) != len(yaml_outputs):
         raise ValueError(
             f"The archive has {len(children)} unnamed outputs {archive_classes}, "

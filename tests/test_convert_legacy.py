@@ -308,6 +308,18 @@ def test_indexed_archive_that_does_not_match_yaml_raises(tmp_path, archive_outpu
     assert not (tmp_path / "converted.pt").exists()
 
 
+@pytest.mark.parametrize(
+    ("tabulated", "learned", "class_names"),
+    [("dftd3", "d3bj", None), ("d3bj", "dftd3", None), ("dftd3", "d3ts", None), ("dftd3", "d3bj", {"dftd3": "D3BJ"})],
+)
+def test_indexed_archive_with_tabulated_and_learned_dispersion_raises(tmp_path, tabulated, learned, class_names):
+    outputs = {**BASE, tabulated: DFTD3, learned: D3TS}
+    archive, _ = _write_archive(tmp_path, outputs, indexed=True, class_names=class_names)
+    with pytest.raises(ValueError, match="leads to double dispersion correction"):
+        _convert(tmp_path, archive, outputs)
+    assert not (tmp_path / "converted.pt").exists()
+
+
 def test_indexed_archive_needs_named_yaml_outputs(tmp_path):
     archive, _ = _write_archive(tmp_path, BASE, indexed=True)
     with pytest.raises(TypeError, match="mapping of names"):
