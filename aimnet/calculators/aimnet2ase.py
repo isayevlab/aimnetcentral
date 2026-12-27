@@ -1,5 +1,5 @@
 import warnings
-from typing import ClassVar
+from typing import ClassVar, cast
 
 import numpy as np
 import torch
@@ -96,7 +96,11 @@ class AIMNet2ASE(Calculator):
         self.charge = charge
         self.mult = mult
         self.update_tensors()
-        species = self.base_calc.implemented_species
+        if hasattr(self.base_calc, "implemented_species"):
+            species = self.base_calc.implemented_species
+        else:  # a wrapper with the attributes of a calculator but without this property
+            metadata = getattr(cast(AIMNet2Calculator, self.base_calc).model, "_metadata", None)
+            species = (metadata or {}).get("implemented_species") or None
         self.implemented_species = None if species is None else np.array(species, dtype=np.int64)
 
     def reset(self):

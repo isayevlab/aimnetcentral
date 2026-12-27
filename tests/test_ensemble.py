@@ -1227,6 +1227,29 @@ def test_ase_single_calculator_has_no_disagreement(cell):
 
 
 @pytest.mark.ase
+@pytest.mark.parametrize("species", [SPECIES, []])
+def test_ase_wrapper_without_implemented_species(species):
+    calc = _calc(1, implemented_species=species)
+
+    class Wrapper:  # only what AIMNet2ASE needs, and no access to other attributes
+        model, device, is_nse, keys_in = calc.model, calc.device, calc.is_nse, calc.keys_in
+
+        def __call__(self, *args, **kwargs):
+            return calc(*args, **kwargs)
+
+    wrapped, direct = _ase_atoms(Wrapper()), _ase_atoms(calc)
+    assert wrapped.get_potential_energy() == direct.get_potential_energy()
+    np.testing.assert_array_equal(wrapped.get_forces(), direct.get_forces())
+    if not species:
+        assert wrapped.calc.implemented_species is direct.calc.implemented_species is None
+        return
+    assert wrapped.calc.implemented_species.tolist() == direct.calc.implemented_species.tolist() == SPECIES
+    wrapped.numbers[0] = 9
+    with pytest.raises(ValueError, match="species are not implemented"):
+        wrapped.calc.set_atoms(wrapped)
+
+
+@pytest.mark.ase
 def test_ase_string_still_means_one_model(loaded):
     pytest.importorskip("ase", reason="ASE not installed")
     from aimnet.calculators import AIMNet2ASE
