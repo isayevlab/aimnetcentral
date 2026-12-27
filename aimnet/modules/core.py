@@ -193,12 +193,38 @@ class Quadrupole(Dipole):
 
 
 class SRRep(nn.Module):
-    """GFN1-stype short range repulsion function"""
+    """GFN1-style short-range pair repulsion.
+
+    Adds ``sum_j exp(-alpha_ij * r_ij**1.5) * Zeff_ij / r_ij`` over the listed
+    neighbors of each atom, with the GFN1-xTB element parameters.
+
+    Parameters
+    ----------
+    key_out : str
+        Key the repulsion energy is written to. It is added to an existing
+        value, so use the model's energy key (for example ``"energy"``) to
+        include the term in the total energy. The default ``"e_rep"`` keeps it
+        separate.
+    cutoff_fn : str
+        Switching function applied to each pair: ``"none"`` (no switching),
+        ``"exp_cutoff"`` or ``"cosine_cutoff"``. Any other value raises
+        ``ValueError``.
+    rc : float
+        Cutoff radius in Angstrom used by the switching function.
+    reduce_sum : bool
+        If True, sum the per-atom energies over each molecule. Place the
+        module after the atomic sum in that case, so the molecular total is
+        not added to every atom.
+    """
+
+    _CUTOFF_FNS = ("none", "exp_cutoff", "cosine_cutoff")
 
     def __init__(self, key_out="e_rep", cutoff_fn="none", rc=5.2, reduce_sum=True):
         super().__init__()
         from aimnet.constants import get_gfn1_rep
 
+        if cutoff_fn not in self._CUTOFF_FNS:
+            raise ValueError(f"Unknown cutoff_fn {cutoff_fn!r} for SRRep; expected one of {self._CUTOFF_FNS}.")
         self.key_out = key_out
         self.cutoff_fn = cutoff_fn
         self.reduce_sum = reduce_sum
