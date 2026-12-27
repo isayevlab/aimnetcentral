@@ -938,6 +938,10 @@ def load_v1_model(
     --------
     UserWarning
         If D3 parameter extraction produces zero values.
+        If the archive's own species list differs from the one derived from
+        `afv.weight` and `implemented_species` is not given.
+        If the archive has unnamed outputs and does not expose a setting that
+        the YAML gives them.
 
     Raises
     ------
@@ -1048,8 +1052,18 @@ def load_v1_model(
     # Load weights from JIT model
     jit_sd = jit_model.state_dict()
     # Species list written by some legacy exports (misspelled there). Species are
-    # read from afv.weight instead.
-    jit_sd.pop("impemented_species", None)
+    # read from afv.weight, so this one only serves as a cross-check.
+    archive_species = jit_sd.pop("impemented_species", None)
+    if archive_species is not None and _species_kwarg is None:
+        listed_species = sorted(set(archive_species.flatten().tolist()))
+        if listed_species != implemented_species_list:
+            warnings.warn(
+                f"The archive lists the species {listed_species}, but its afv.weight has parameters for "
+                f"{implemented_species_list}. The converted model declares the latter; pass `implemented_species` "
+                "to load_v1_model to restrict it.",
+                UserWarning,
+                stacklevel=2,
+            )
     if indexed_outputs is not None:
         # The YAML chose the names here, so the shift may not be `atomic_shift`.
         convert_atomic_shifts_to_float64(core_model)

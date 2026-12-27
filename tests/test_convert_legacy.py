@@ -106,7 +106,10 @@ def _mirror(module: nn.Module, class_name: str | None = None, hidden=()) -> nn.M
     return node
 
 
-def _write_archive(tmp_path, outputs, *, indexed, class_names=None, hidden=None, edit=None):
+SPECIES = [1, 6]
+
+
+def _write_archive(tmp_path, outputs, *, indexed, class_names=None, hidden=None, edit=None, listed_species=SPECIES):
     """Write a legacy archive for ``outputs``; return its path and its weights by output name.
 
     ``class_names`` and ``hidden`` give, by output name, the class name to
@@ -114,6 +117,8 @@ def _write_archive(tmp_path, outputs, *, indexed, class_names=None, hidden=None,
     """
     torch.manual_seed(7)
     model = build_module(_config(outputs))
+    with torch.no_grad():  # rows of species that a model does not support are NaN
+        model.afv.weight[[z for z in range(1, len(model.afv.weight)) if z not in SPECIES]] = float("nan")
     if edit is not None:
         edit(model)
     root = _mirror(model)
@@ -124,7 +129,7 @@ def _write_archive(tmp_path, outputs, *, indexed, class_names=None, hidden=None,
     }
     root.outputs = nn.ModuleList(children.values()) if indexed else nn.ModuleDict(children)
     root.cutoff = 5.0
-    root.register_buffer("impemented_species", torch.tensor([1, 6]))
+    root.register_buffer("impemented_species", torch.tensor(listed_species))
     path = tmp_path / "legacy.jpt"
     torch.jit.script(root).save(str(path))
     return path, {key: value.clone() for key, value in model.state_dict().items()}
@@ -156,7 +161,8 @@ def _assert_weights(out: Path, expected: dict[str, Tensor], *, added=()):
     saved = torch.load(out, weights_only=True)["state_dict"]
     assert set(saved) == set(expected) | set(added)
     for key, value in expected.items():
-        assert torch.equal(saved[key], value.to(saved[key].dtype)), key
+        value = value.to(saved[key].dtype)
+        assert torch.allclose(saved[key], value, rtol=0, atol=0, equal_nan=True), key
 
 
 def _without_lr(state_dict):
@@ -179,6 +185,8 @@ def test_indexed_archive_converts_with_exact_weights_and_archive_lr_parameters(t
         model, metadata, out = _convert(tmp_path, archive, outputs)
 
     assert _unchecked_settings(caught) == []
+    assert metadata["cutoff"] == 5.0
+    assert metadata["implemented_species"] == SPECIES
     _assert_weights(out, _without_lr(weights), added=["outputs.srcoulomb.rc"])
     assert metadata["needs_coulomb"] is True
     assert metadata["coulomb_mode"] == "sr_embedded"
@@ -206,7 +214,7 @@ def test_indexed_d3bj_class_is_accepted_as_dftd3(tmp_path):
     assert metadata["d3_params"]["s8"] == pytest.approx(0.25)
 
 
-@pytest.mark.parametrize("name", ["d3bj", "d3ts"])
+@pytest.mark.parametrize("name", ["dftd3", "d3bj", "d3ts"])
 def test_indexed_d3ts_stays_embedded(tmp_path, name):
     outputs = {**BASE, "disp_mlp": {**_output("disp_param")}, "c6_alpha": DISP_PARAM, name: D3TS}
     archive, weights = _write_archive(tmp_path, outputs, indexed=True)
@@ -259,7 +267,27 @@ INDEXED_MISMATCHES = {
         {**BASE, "dipole": _module("Dipole", key_in="other")},
         r"key_in is 'charges' in the archive but 'other'",
     ),
+    "key_in_of_stripped_module": (
+        {**BASE, "lrcoulomb": LRCOULOMB},
+        {**BASE, "lrcoulomb": _with_kwargs(LRCOULOMB, key_in="other")},
+        r"output 3 .*key_in is 'charges' in the archive but 'other'",
+    ),
+    "similar_class_name": (
+        {**BASE, "srcoulomb": _module("SRCoulomb", rc=4.1)},
+        {**BASE, "lrcoulomb": LRCOULOMB},
+        r"class is SRCoulomb in the archive but LRCoulomb in the YAML",
+    ),
     # Names that the converter acts on must hold the class they stand for.
+    "srcoulomb_name_for_other_class": (
+        {**BASE, "srrep": SRREP},
+        {**BASE, "srcoulomb": SRREP},
+        r"reserved for SRCoulomb, not SRRep",
+    ),
+    "d3ts_name_for_tabulated_class": (
+        {**BASE, "dftd3": DFTD3},
+        {**BASE, "d3ts": DFTD3},
+        r"reserved for D3TS, not DFTD3",
+    ),
     "lr_name_for_other_class": (
         {**BASE, "srrep": SRREP},
         {**BASE, "lrcoulomb": SRREP},
@@ -453,6 +481,25 @@ def test_misspelled_species_buffer_is_ignored_only_by_the_converter(tmp_path):
     assert validate_state_dict_keys([], ["impemented_species"]) == ([], ["impemented_species"])
 
 
+def test_species_list_of_the_archive_is_compared_with_the_weights(tmp_path):
+    def species_warnings(archive, **kwargs):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            _, metadata, _ = _convert(tmp_path, archive, BASE, **kwargs)
+        return metadata["implemented_species"], [str(w.message) for w in caught if "species" in str(w.message)]
+
+    archive, _ = _write_archive(tmp_path, BASE, indexed=False)
+    assert species_warnings(archive) == ([1, 6], [])
+
+    archive, _ = _write_archive(tmp_path, BASE, indexed=False, listed_species=[6, 1, 8])
+    species, messages = species_warnings(archive)
+    assert species == [1, 6]
+    assert len(messages) == 1
+    assert "lists the species [1, 6, 8], but its afv.weight has parameters for [1, 6]" in messages[0]
+
+    assert species_warnings(archive, implemented_species=[6]) == ([6], [])
+
+
 def test_yaml_may_add_dipole_and_quadrupole_heads(tmp_path):
     archive, weights = _write_archive(tmp_path, BASE, indexed=False)
     outputs = {**BASE, "dipole": _module("Dipole"), "quadrupole": _module("Quadrupole")}
@@ -469,6 +516,22 @@ def test_yaml_may_not_add_other_constant_heads(tmp_path):
         _convert(tmp_path, archive, {**BASE, "srrep": SRREP})
     with pytest.raises(RuntimeError, match=r"outputs\.moment\.mass"):
         _convert(tmp_path, archive, {**BASE, "moment": _module("Dipole")})
+
+
+class HeadWithMass(nn.Module):
+    """A head whose ``mass`` is a weight, unlike the constant table of ``Dipole``."""
+
+    def __init__(self):
+        super().__init__()
+        self.mass = nn.Parameter(torch.randn(3))
+
+
+@pytest.mark.parametrize("name", ["dipole", "quadrupole"])
+def test_missing_mass_of_another_class_is_not_tolerated(tmp_path, name):
+    archive, _ = _write_archive(tmp_path, BASE, indexed=False)
+    with pytest.raises(RuntimeError, match=rf"Missing from the archive: \['outputs\.{name}\.mass'\]"):
+        _convert(tmp_path, archive, {**BASE, name: {"class": f"{__name__}.HeadWithMass"}})
+    assert not (tmp_path / "converted.pt").exists()
 
 
 def test_convert_command_fails_without_writing_a_file(tmp_path):
