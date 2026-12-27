@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import warnings
 
 import torch
 
@@ -49,18 +50,27 @@ def warm_up(fn, x: torch.Tensor, warmup: int) -> torch.cuda.Stream:
 
 
 def _end_warp_capture(wp, wp_stream, stream: torch.cuda.Stream):
-    """``wp.capture_end``, which never leaves Warp believing that a capture is still in progress.
+    """``wp.capture_end``, which tries not to leave Warp believing that a capture is still in progress.
 
     Warp forgets a stream as soon as any wrapper of it is released, and then cannot end the capture started on it. It
     would postpone every later release of its memory and kernel modules until the process exits. Announcing the same
-    capture again lets it end; its record of the launches is lost either way, so the error is still raised."""
+    capture again lets it end; its record of the launches is lost either way, so the error is still raised. If the
+    capture itself is no longer valid, Warp refuses the second announcement too, and a warning says what that costs."""
     try:
         return wp.capture_end(stream=wp_stream)
     except Exception:
-        with contextlib.suppress(Exception):
+        try:
             again = wp.stream_from_torch(stream)
             wp.capture_begin(stream=again, external=True, capture_mode=wp.CaptureMode.GLOBAL)
             wp.capture_end(stream=again)
+        except Exception:
+            warnings.warn(
+                "Warp could not close its record of a failed CUDA-graph capture. Until this process exits, Warp "
+                "keeps the device memory and kernel modules that it would otherwise release. Results are not "
+                "affected.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         raise
 
 

@@ -269,3 +269,43 @@ def test_every_cuda_graph_is_captured_through_the_shared_helper():
         if isinstance(node, ast.Call) and ast.unparse(node.func) in bare
     }
     assert users == {helper}
+
+
+class _WarpThatLostTheStream:
+    """Stands in for Warp after it forgot the capture stream: the first ``capture_end`` fails."""
+
+    class CaptureMode:
+        GLOBAL = "global"
+
+    def __init__(self, capture_still_valid):
+        self.capture_still_valid = capture_still_valid
+        self.ended = 0
+
+    def stream_from_torch(self, stream):
+        return stream
+
+    def capture_begin(self, **kwargs):
+        if not self.capture_still_valid:
+            raise RuntimeError("stream is not capturing")
+
+    def capture_end(self, stream=None):
+        self.ended += 1
+        if self.ended == 1:
+            raise RuntimeError("unknown capture stream")
+
+
+@pytest.mark.parametrize("capture_still_valid", [True, False])
+def test_a_warp_capture_that_cannot_be_closed_is_reported(capture_still_valid, recwarn):
+    """The capture fails either way. When Warp also refuses to close its record, it holds memory until exit: say so."""
+    from aimnet.calculators.cuda_graph import _capture
+
+    fake = _WarpThatLostTheStream(capture_still_valid)
+    with pytest.raises(RuntimeError, match="unknown capture stream"):
+        _capture._end_warp_capture(fake, "stream", "stream")
+    reported = [str(w.message) for w in recwarn if issubclass(w.category, RuntimeWarning)]
+    if capture_still_valid:
+        assert fake.ended == 2
+        assert not reported
+    else:
+        assert len(reported) == 1
+        assert "Until this process exits" in reported[0]
