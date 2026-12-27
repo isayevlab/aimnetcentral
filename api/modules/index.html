@@ -1850,6 +1850,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="SRRep">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#aimnet.modules.core.SRRep--parameters" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Parameters
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
         
           <li class="md-nav__item">
@@ -2560,6 +2577,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="SRRep">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#aimnet.modules.core.SRRep--parameters" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Parameters
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
         
           <li class="md-nav__item">
@@ -3212,7 +3246,25 @@
 
 
 
-        <p>GFN1-stype short range repulsion function</p>
+        <p>GFN1-style short-range pair repulsion.</p>
+<p>Adds <code>sum_j exp(-alpha_ij * r_ij**1.5) * Zeff_ij / r_ij</code> over the listed
+neighbors of each atom, with the GFN1-xTB element parameters.</p>
+<h5 id="aimnet.modules.core.SRRep--parameters">Parameters<a class="headerlink" href="#aimnet.modules.core.SRRep--parameters" title="Permanent link">&para;</a></h5>
+<p>key_out : str
+    Key the repulsion energy is written to. It is added to an existing
+    value, so use the model's energy key (for example <code>"energy"</code>) to
+    include the term in the total energy. The default <code>"e_rep"</code> keeps it
+    separate.
+cutoff_fn : str
+    Switching function applied to each pair: <code>"none"</code> (no switching),
+    <code>"exp_cutoff"</code> or <code>"cosine_cutoff"</code>. Any other value raises
+    <code>ValueError</code>.
+rc : float
+    Cutoff radius in Angstrom used by the switching function.
+reduce_sum : bool
+    If True, sum the per-atom energies over each molecule. Place the
+    module after the atomic sum in that case, so the molecular total is
+    not added to every atom.</p>
 
 
 
@@ -3223,23 +3275,27 @@
 
                   <details class="mkdocstrings-source">
                     <summary>Source code in <code>aimnet/modules/core.py</code></summary>
-                    <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">198</span>
-<span class="normal">199</span>
-<span class="normal">200</span>
-<span class="normal">201</span>
-<span class="normal">202</span>
-<span class="normal">203</span>
-<span class="normal">204</span>
-<span class="normal">205</span>
-<span class="normal">206</span>
-<span class="normal">207</span>
-<span class="normal">208</span>
-<span class="normal">209</span>
-<span class="normal">210</span>
-<span class="normal">211</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">key_out</span><span class="o">=</span><span class="s2">&quot;e_rep&quot;</span><span class="p">,</span> <span class="n">cutoff_fn</span><span class="o">=</span><span class="s2">&quot;none&quot;</span><span class="p">,</span> <span class="n">rc</span><span class="o">=</span><span class="mf">5.2</span><span class="p">,</span> <span class="n">reduce_sum</span><span class="o">=</span><span class="kc">True</span><span class="p">):</span>
+                    <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">222</span>
+<span class="normal">223</span>
+<span class="normal">224</span>
+<span class="normal">225</span>
+<span class="normal">226</span>
+<span class="normal">227</span>
+<span class="normal">228</span>
+<span class="normal">229</span>
+<span class="normal">230</span>
+<span class="normal">231</span>
+<span class="normal">232</span>
+<span class="normal">233</span>
+<span class="normal">234</span>
+<span class="normal">235</span>
+<span class="normal">236</span>
+<span class="normal">237</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">key_out</span><span class="o">=</span><span class="s2">&quot;e_rep&quot;</span><span class="p">,</span> <span class="n">cutoff_fn</span><span class="o">=</span><span class="s2">&quot;none&quot;</span><span class="p">,</span> <span class="n">rc</span><span class="o">=</span><span class="mf">5.2</span><span class="p">,</span> <span class="n">reduce_sum</span><span class="o">=</span><span class="kc">True</span><span class="p">):</span>
     <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
     <span class="kn">from</span><span class="w"> </span><span class="nn">aimnet.constants</span><span class="w"> </span><span class="kn">import</span> <span class="n">get_gfn1_rep</span>
 
+    <span class="k">if</span> <span class="n">cutoff_fn</span> <span class="ow">not</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_CUTOFF_FNS</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Unknown cutoff_fn </span><span class="si">{</span><span class="n">cutoff_fn</span><span class="si">!r}</span><span class="s2"> for SRRep; expected one of </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">_CUTOFF_FNS</span><span class="si">}</span><span class="s2">.&quot;</span><span class="p">)</span>
     <span class="bp">self</span><span class="o">.</span><span class="n">key_out</span> <span class="o">=</span> <span class="n">key_out</span>
     <span class="bp">self</span><span class="o">.</span><span class="n">cutoff_fn</span> <span class="o">=</span> <span class="n">cutoff_fn</span>
     <span class="bp">self</span><span class="o">.</span><span class="n">reduce_sum</span> <span class="o">=</span> <span class="n">reduce_sum</span>
