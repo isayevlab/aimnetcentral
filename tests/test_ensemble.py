@@ -5,6 +5,7 @@ import inspect
 import json
 import weakref
 
+import numpy as np
 import pytest
 import torch
 import yaml
@@ -823,7 +824,7 @@ def test_attributes_and_signatures_match_the_single_calculator(ensemble):
     for name in (
         *("device", "is_nse", "cutoff", "cutoff_lr", "nb_threshold", "coulomb_method", "coulomb_cutoff"),
         *("dftd3_cutoff", "has_external_coulomb", "has_external_dftd3"),
-        *("keys_in", "keys_in_optional", "keys_out", "atom_feature_keys"),
+        *("keys_in", "keys_in_optional", "keys_out", "atom_feature_keys", "implemented_species"),
     ):
         assert getattr(ensemble, name) == getattr(calc, name), name
     assert ensemble.implemented_species == tuple(SPECIES)
@@ -841,6 +842,156 @@ def test_species_validation_follows_the_single_calculator(ensemble):
     with pytest.raises(ValueError, match="implemented_species"):
         ensemble(data)
     assert torch.isfinite(ensemble(data, validate_species=False)["energy"]).all()
+
+
+# --- ASE ------------------------------------------------------------------------------------------------------------
+
+DISAGREEMENT = ("energy_std", "forces_std", "max_force_std")
+
+
+def _ase_atoms(base_calc, index: int = 2, cell: float | None = None, **options):
+    ase = pytest.importorskip("ase", reason="ASE not installed")
+    from aimnet.calculators import AIMNet2ASE
+
+    coord, numbers, charge = SYSTEMS[index]
+    atoms = ase.Atoms(numbers=numbers, positions=coord, cell=[cell] * 3 if cell else None, pbc=cell is not None)
+    atoms.calc = AIMNet2ASE(base_calc, charge=charge, **options)
+    return atoms
+
+
+def _ase_input(atoms, charge: float = 0.0, mult: float = 1.0) -> dict:
+    """The input that AIMNet2ASE builds for ``atoms``."""
+    coord = torch.tensor(atoms.positions, dtype=torch.float32)
+    numbers = torch.tensor(atoms.numbers)
+    if atoms.pbc.any():
+        extra = {"cell": atoms.cell.array, "pbc": atoms.pbc}
+        return {"coord": coord, "numbers": numbers, "charge": torch.tensor(charge), "mult": torch.tensor(mult), **extra}
+    batch = {"coord": coord[None], "numbers": numbers[None]}
+    return {**batch, "charge": torch.tensor([charge]), "mult": torch.tensor([mult])}
+
+
+def _check_ase_disagreement(results, expected, n_atoms: int) -> None:
+    assert type(results["energy_std"]) is type(results["max_force_std"]) is float
+    assert results["energy_std"] == expected["energy_std"].item() > 0
+    assert results["max_force_std"] == expected["max_force_std"].item() == results["forces_std"].max() > 0
+    assert isinstance(results["forces_std"], np.ndarray)
+    assert results["forces_std"].shape == (n_atoms,)
+    np.testing.assert_array_equal(results["forces_std"], expected["forces_std"].reshape(-1))
+
+
+@pytest.mark.ase
+def test_ase_returns_the_ensemble_results(ensemble):
+    atoms = _ase_atoms(ensemble)
+    expected = ensemble(_ase_input(atoms), forces=True)
+    assert atoms.get_potential_energy() == expected["energy"].item()
+    np.testing.assert_array_equal(atoms.get_forces(), expected["forces"][0])
+    np.testing.assert_array_equal(atoms.get_charges(), expected["charges"][0])
+    np.testing.assert_allclose(atoms.get_dipole_moment(), expected["charges"][0].numpy() @ atoms.positions, rtol=1e-6)
+    _check_ase_disagreement(atoms.calc.results, expected, 4)
+
+
+@pytest.mark.ase
+@pytest.mark.parametrize("name", ["energy", *DISAGREEMENT])
+def test_ase_disagreement_is_complete_after_any_request(ensemble, name):
+    atoms = _ase_atoms(ensemble)
+    value = atoms.calc.get_property(name, atoms)
+    _check_ase_disagreement(atoms.calc.results, ensemble(_ase_input(atoms), forces=True), 4)
+    np.testing.assert_array_equal(value, atoms.calc.results[name])
+
+
+@pytest.mark.ase
+def test_ase_disagreement_follows_moved_atoms(ensemble):
+    atoms = _ase_atoms(ensemble)
+    atoms.get_forces()
+    before = dict(atoms.calc.results)
+    atoms.positions[1] += [0.0, 0.0, 0.1]
+    atoms.get_potential_energy()
+    expected = ensemble(_ase_input(atoms), forces=True)
+    _check_ase_disagreement(atoms.calc.results, expected, 4)
+    for name in DISAGREEMENT:
+        assert not np.array_equal(atoms.calc.results[name], before[name]), name
+    # Without get_property, which clears the results when atoms move.
+    atoms.positions[1] -= [0.0, 0.0, 0.1]
+    atoms.calc.calculate(atoms, ["energy"])
+    for name in DISAGREEMENT:
+        np.testing.assert_array_equal(atoms.calc.results[name], before[name])
+
+
+@pytest.mark.ase
+def test_ase_periodic_ensemble():
+    ensemble = AIMNet2EnsembleCalculator([_calc(1), _calc(2)])
+    atoms = _ase_atoms(ensemble, cell=9.0)
+    expected = ensemble(_ase_input(atoms), forces=True, stress=True)
+    np.testing.assert_allclose(atoms.get_stress(voigt=False), expected["stress"], atol=1e-7)
+    np.testing.assert_allclose(atoms.get_forces(), expected["forces"], atol=1e-6)
+    results = atoms.calc.results
+    assert results["energy"] == pytest.approx(expected["energy"].item(), abs=1e-5)
+    assert results["energy_std"] == pytest.approx(expected["energy_std"].item(), abs=1e-5)
+    np.testing.assert_allclose(results["forces_std"], expected["forces_std"], atol=1e-6)
+    assert results["max_force_std"] == results["forces_std"].max() > 0
+    molecule = _ase_atoms(ensemble)
+    assert molecule.get_potential_energy() != results["energy"]
+
+
+@pytest.mark.ase
+def test_ase_hessian_of_an_ensemble(ensemble):
+    atoms = _ase_atoms(ensemble)
+    members = [_ase_atoms(calc).calc.get_hessian(atoms) for calc in ensemble.calculators]
+    hessian = atoms.calc.get_hessian(atoms)
+    assert hessian.shape == (12, 12)
+    np.testing.assert_allclose(hessian, np.mean(members, axis=0), atol=1e-4)
+
+
+@pytest.mark.ase
+def test_ase_spin_polarized_ensemble():
+    ensemble = AIMNet2EnsembleCalculator([_model(1, channels=2), _model(2, channels=2)], device="cpu")
+    atoms = _ase_atoms(ensemble, index=0)
+    assert atoms.calc.implemented_properties[-4:] == ["spin_charges", *DISAGREEMENT]
+    for charge, mult in ((0.0, 1.0), (1.0, 2.0)):
+        atoms.info.update(charge=charge, mult=mult)
+        expected = ensemble(_ase_input(atoms, charge, mult), forces=True)
+        assert atoms.get_potential_energy() == expected["energy"].item()
+        np.testing.assert_array_equal(atoms.calc.get_spin_charges(), expected["spin_charges"][0])
+        _check_ase_disagreement(atoms.calc.results, expected, 3)
+
+
+@pytest.mark.ase
+def test_ase_species_check_uses_the_common_species():
+    # The first member declares no species, so only the ensemble knows them.
+    models = [_model(1), _model(2, implemented_species=[8, 7, 6, 1])]
+    del models[0]._metadata
+    ensemble = AIMNet2EnsembleCalculator(models, device="cpu", needs_coulomb=False, allow_unknown_family=True)
+    atoms = _ase_atoms(ensemble)
+    assert atoms.calc.implemented_species.tolist() == SPECIES
+    atoms.numbers[0] = 9
+    with pytest.raises(ValueError, match="species are not implemented"):
+        atoms.calc.set_atoms(atoms)
+
+
+@pytest.mark.ase
+@pytest.mark.parametrize("cell", [None, 9.0])
+def test_ase_single_calculator_has_no_disagreement(cell):
+    calc = _calc(1)
+    atoms = _ase_atoms(calc, cell=cell)
+    expected = calc(_ase_input(atoms))
+    assert atoms.get_potential_energy() == expected["energy"].item()
+    assert atoms.calc.results.keys() == {"energy", "charges", "dipole_moment"}
+    expected = calc(_ase_input(atoms), forces=True)
+    np.testing.assert_array_equal(atoms.get_forces(), expected["forces"].detach().reshape(-1, 3))
+    np.testing.assert_array_equal(atoms.get_charges(), expected["charges"].detach().reshape(-1))
+    assert atoms.calc.results.keys() == {"energy", "charges", "dipole_moment", "forces"}
+    assert atoms.calc.implemented_properties == type(atoms.calc).implemented_properties
+    assert not set(DISAGREEMENT) & set(type(atoms.calc).implemented_properties)
+    assert atoms.calc.implemented_species.tolist() == SPECIES
+
+
+@pytest.mark.ase
+def test_ase_string_still_means_one_model(loaded):
+    pytest.importorskip("ase", reason="ASE not installed")
+    from aimnet.calculators import AIMNet2ASE
+
+    assert isinstance(AIMNet2ASE("aimnet2").base_calc, AIMNet2Calculator)
+    assert loaded == ["aimnet2-wb97m-d3_0"]
 
 
 # --- CUDA -----------------------------------------------------------------------------------------------------------
@@ -866,6 +1017,24 @@ def test_cuda_matches_cpu(ensemble):
             torch.testing.assert_close(value.cpu(), expected[key], atol=2e-5, rtol=1e-4)
     out = cuda(_flat(), forces=True, hessian=True)
     assert all(tensor.device.type == "cuda" for value in out.values() for tensor in value)
+
+
+@pytest.mark.gpu
+@pytest.mark.ase
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.parametrize("cell", [None, 9.0])
+def test_ase_ensemble_on_cuda_matches_cpu(cell):
+    cpu, cuda = (
+        _ase_atoms(AIMNet2EnsembleCalculator([_model(1), _model(2)], device=device), cell=cell)
+        for device in ("cpu", "cuda")
+    )
+    for atoms in (cpu, cuda):
+        atoms.get_forces()
+    assert cuda.calc.results.keys() == cpu.calc.results.keys() >= set(DISAGREEMENT)
+    for key, value in cpu.calc.results.items():
+        np.testing.assert_allclose(cuda.calc.results[key], value, atol=2e-5, rtol=1e-4, err_msg=key)
+    if cell is None:
+        np.testing.assert_allclose(cuda.calc.get_hessian(cpu), cpu.calc.get_hessian(cpu), atol=1e-3)
 
 
 # --- released models ------------------------------------------------------------------------------------------------

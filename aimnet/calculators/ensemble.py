@@ -361,10 +361,7 @@ class AIMNet2EnsembleCalculator:
                     )
 
     def _common_species(self, *, allow_unknown: bool) -> tuple[int, ...] | None:
-        declared: list[tuple[int, ...] | None] = []
-        for calc in self._calculators:
-            species = (calc.metadata or {}).get("implemented_species")
-            declared.append(tuple(sorted({int(number) for number in species})) if species else None)
+        declared = [calc.implemented_species for calc in self._calculators]
         known = [species for species in declared if species is not None]
         if not known:
             return None

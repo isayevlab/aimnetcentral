@@ -632,6 +632,12 @@ class AIMNet2Calculator:
         metadata = getattr(self.model, "_metadata", None)
         return MappingProxyType(metadata) if metadata is not None else None
 
+    @property
+    def implemented_species(self) -> tuple[int, ...] | None:
+        """Atomic numbers the model supports, ascending, or None if its metadata does not list them."""
+        species = (self.metadata or {}).get("implemented_species")
+        return tuple(sorted({int(number) for number in species})) if species else None
+
     def _maybe_warn_family_mix(self, family: str | None) -> None:
         """If multiple distinct families have been constructed in this process,
         emit a one-time UserWarning about energy-scale incompatibility.

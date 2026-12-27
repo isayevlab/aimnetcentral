@@ -30,9 +30,36 @@ else:
     _ASE_IMPORT_ERROR = None
 
 from .calculator import AIMNet2Calculator
+from .ensemble import AIMNet2EnsembleCalculator
 
 
 class AIMNet2ASE(Calculator):
+    """ASE calculator for AIMNet2 models.
+
+    Parameters
+    ----------
+    base_calc : AIMNet2Calculator | AIMNet2EnsembleCalculator | str
+        The calculator to wrap. A string is passed to
+        :class:`AIMNet2Calculator` and always means a single model. For the
+        mean and the disagreement of several models, pass an
+        :class:`AIMNet2EnsembleCalculator`.
+    charge : float
+        Net charge, unless ``atoms.info["charge"]`` is set.
+    mult : float
+        Spin multiplicity, unless ``atoms.info["mult"]`` or
+        ``atoms.info["spin"]`` is set. Used by spin-polarized models only.
+    validate_species : bool
+        Check elements and net charge against the model metadata.
+
+    Notes
+    -----
+    With an ensemble, every calculation also computes forces and stores the
+    disagreement of the members in ``results``: ``energy_std`` (float, eV),
+    ``forces_std`` (``(N,)`` array, eV/Angstrom) and ``max_force_std`` (float,
+    eV/Angstrom). ``get_property`` accepts these names too. See
+    :meth:`AIMNet2EnsembleCalculator.eval` for their definition.
+    """
+
     implemented_properties: ClassVar[list[str]] = [
         "energy",
         "forces",
@@ -44,7 +71,7 @@ class AIMNet2ASE(Calculator):
 
     def __init__(
         self,
-        base_calc: AIMNet2Calculator | str = "aimnet2",
+        base_calc: AIMNet2Calculator | AIMNet2EnsembleCalculator | str = "aimnet2",
         charge=0,
         mult=1,
         validate_species: bool = True,
@@ -59,16 +86,18 @@ class AIMNet2ASE(Calculator):
             base_calc = AIMNet2Calculator(base_calc)
         self.base_calc = base_calc
         self.validate_species = validate_species
-        if self.base_calc.is_nse:
-            self.__dict__["implemented_properties"] = [*self.__class__.implemented_properties, "spin_charges"]
+        self._is_ensemble = isinstance(base_calc, AIMNet2EnsembleCalculator)
+        extra = ["spin_charges"] if self.base_calc.is_nse else []
+        if self._is_ensemble:
+            extra += ["energy_std", "forces_std", "max_force_std"]
+        if extra:
+            self.__dict__["implemented_properties"] = [*self.__class__.implemented_properties, *extra]
         self.reset()
         self.charge = charge
         self.mult = mult
         self.update_tensors()
-        # list of implemented species — read from model metadata
-        _meta = getattr(base_calc.model, "_metadata", None)
-        _species = _meta.get("implemented_species") if _meta is not None else None
-        self.implemented_species = np.array(_species, dtype=np.int64) if _species else None
+        species = self.base_calc.implemented_species
+        self.implemented_species = None if species is None else np.array(species, dtype=np.int64)
 
     def reset(self):
         super().reset()
@@ -251,9 +280,11 @@ class AIMNet2ASE(Calculator):
                 _in[k] = v.unsqueeze(0)
             _unsqueezed = True
 
+        # The force disagreement is part of every ensemble result, so an ensemble always computes forces.
+        forces = "forces" in properties or self._is_ensemble
         results = self.base_calc(
             _in,
-            forces="forces" in properties,
+            forces=forces,
             stress="stress" in properties,
             validate_species=self.validate_species,
         )
@@ -267,9 +298,13 @@ class AIMNet2ASE(Calculator):
         self.results["charges"] = results["charges"]
         self.results["dipole_moment"] = self.get_dipole_moment(self.atoms)
 
-        if "forces" in properties:
+        if forces:
             self.results["forces"] = results["forces"]
         if "stress" in properties:
             self.results["stress"] = results["stress"]
         if "spin_charges" in results:
             self.results["spin_charges"] = results["spin_charges"]
+        if self._is_ensemble:
+            self.results["energy_std"] = results["energy_std"].item()
+            self.results["forces_std"] = results["forces_std"]
+            self.results["max_force_std"] = results["max_force_std"].item()
