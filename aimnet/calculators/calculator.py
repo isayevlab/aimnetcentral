@@ -2492,7 +2492,12 @@ class AIMNet2Calculator:
                     data[k] = layout.expand_atoms(v[:n_real])
                 elif quantity == "hessian":
                     data[k] = layout.expand_hessian(v)
-                elif quantity in self.keys_out and layout.occupied is not None and len(v) == len(layout.occupied):
+                elif (
+                    quantity in self.keys_out
+                    and layout.occupied is not None
+                    and v.ndim > 0  # a scalar output has no system axis
+                    and len(v) == len(layout.occupied)
+                ):
                     data[k] = layout.expand_systems(v)
             return data
         batch = batch if batch is not None else self._batch

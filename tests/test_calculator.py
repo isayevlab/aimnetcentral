@@ -3618,3 +3618,35 @@ def test_padded_packed_request_warns_and_skips_cuda_graph(pad_calc_cuda):
     assert calc._cuda_graph.captures == 0
     for key in ref:
         torch.testing.assert_close(out[key], ref[key], atol=2e-5, rtol=1e-8)
+
+
+class _WithScalarOutput(torch.nn.Module):
+    """Adds a custom zero-dimensional output, which has no system axis to restore."""
+
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, data):
+        data = self.model(data)
+        data["scale"] = data["energy"].new_tensor(2.5)
+        return data
+
+
+def test_scalar_output_passes_through_with_an_all_pad_structure(monkeypatch):
+    calc = AIMNet2Calculator("aimnet2", device="cpu")
+    monkeypatch.setattr(calc, "model", _WithScalarOutput(calc.model))
+    monkeypatch.setattr(calc, "keys_out", [*calc.keys_out, "scale"], raising=False)
+    coord, numbers, _ = _PAD_SYSTEMS[0]
+    data = {
+        "coord": torch.zeros(2, 3, 3),
+        "numbers": torch.zeros(2, 3, dtype=torch.long),
+        "charge": torch.zeros(2),
+    }
+    data["coord"][0] = torch.tensor(coord)
+    data["numbers"][0] = torch.tensor(numbers)
+    out = calc(data)
+    assert out["scale"].ndim == 0
+    assert out["scale"].item() == 2.5
+    assert out["energy"].shape == (2,)
+    assert out["energy"][1] == 0
