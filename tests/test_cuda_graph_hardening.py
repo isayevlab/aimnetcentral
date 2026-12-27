@@ -425,6 +425,7 @@ def test_custom_forward_uses_regular_path(pair_factory, kind, when):
 
 
 _WARP_REBUILD_CHILD = """
+import gc
 import json
 import sys
 import warnings
@@ -493,17 +494,32 @@ def evaluate():
     }
 
 
+def replaced_kernel_code():
+    # Of the Warp kernel code that the graph retains, how much its module no longer lists as loaded: [replaced, all].
+    runner = next(iter(graphed._cuda_graph._engines.values())).runner
+    graph = getattr(getattr(runner, "graph", runner), "warp_graph", None)
+    if graph is None:
+        return None
+    modules = [m for m in gc.get_objects() if type(m).__name__ == "Module" and type(m).__module__.startswith("warp")]
+    loaded = {id(code) for module in modules for code in module.execs.values()}
+    return [sum(id(code) not in loaded for code in graph.module_execs), len(graph.module_execs)]
+
+
 with warnings.catch_warnings(record=True) as record:
     warnings.simplefilter("always")
     for _ in range(3):
         before = evaluate()
+    replaced_before = replaced_kernel_code()
     regular(later, forces=True)  # another calculator, periodic input: rebuilds the neighbor-list module
+    replaced_after = replaced_kernel_code()
     after = [evaluate() for _ in range(2)]
 print(
     json.dumps({
         "aimnet": aimnet.__file__,
         "before": before,
         "after": after,
+        "replaced_before": replaced_before,
+        "replaced_after": replaced_after,
         "captures": graphed._cuda_graph.captures,
         "engines": len(graphed._cuda_graph._engines),
         "graph_warnings": [str(w.message) for w in record if "CUDA-graph" in str(w.message)],
@@ -543,6 +559,10 @@ def test_replay_is_unaffected_by_a_warp_module_rebuild(engine):
         assert all(result["errors"][key] <= limits[key] for key in limits), report
     assert (report["captures"], report["engines"]) == (1, 1), report
     assert not report["graph_warnings"]
+    # The test means nothing unless the periodic call replaced code that the graph still runs. If a dependency starts
+    # to register these kernels earlier, find another call that rebuilds the module instead of dropping this check.
+    assert report["replaced_before"][0] == 0, report
+    assert report["replaced_after"][0] > 0, report
 
 
 _NO_WARP_KERNEL_CHILD = """
