@@ -16,6 +16,8 @@ from .model_registry import FamilyPolicy, get_cache_dir, get_family_policy, load
 from .resolve import ModelSource, classify_model_source
 
 _REQUIRES_TWO = "An ensemble needs at least two members to measure disagreement"
+# Outputs that have the same meaning in every member. Learned features, such as "aim", do not.
+_AVERAGED = ("energy", "charges", "spin_charges", "forces", "hessian", "stress")
 # Outputs whose disagreement is the sample standard deviation of each element.
 _ELEMENTWISE_STD = ("energy", "charges", "spin_charges")
 _EMBEDDED_LR_CLASSES = frozenset({"LRCoulomb", "SRCoulomb", "DFTD3", "D3TS"})
@@ -93,9 +95,14 @@ class AIMNet2EnsembleCalculator:
 
     Notes
     -----
-    **Outputs.** Every floating-point output of a single calculator is
-    returned as the mean over the members, in the same layout. In addition,
-    for ``B`` structures with ``N`` atoms:
+    **Outputs.** The energy, charges, spin charges, forces, stress, and
+    Hessian are returned as the mean over the members, in the layout of a
+    single calculator. Other floating-point outputs, which a member returns
+    only if its ``keys_out`` was extended, raise ``ValueError``: the
+    calculator cannot tell whether their mean has a meaning, and for learned
+    features such as ``"aim"`` it has none, because each member has its own
+    feature space. Read them from each entry of ``calculators``. In addition
+    to the means, for ``B`` structures with ``N`` atoms:
 
     - ``energy_std``: ``(B,)``, eV.
     - ``charges_std``, and ``spin_charges_std`` for spin-polarized models:
@@ -174,8 +181,6 @@ class AIMNet2EnsembleCalculator:
         )
 
         self._check_no_cuda_graphs()
-        # Also catches a calculator listed next to the module it wraps.
-        _check_distinct(labels, [(id(calc.model),) for calc in self._calculators])
         families = [_built_family(calc, spec) for calc, spec in zip(self._calculators, specs, strict=True)]
         _check_families(labels, families, allow_unknown=allow_unknown_family)
         self._species = self._common_species(allow_unknown=allow_unknown_family)
@@ -304,9 +309,10 @@ class AIMNet2EnsembleCalculator:
 
         The input and the layout of the outputs are those of
         ``AIMNet2Calculator.eval``, including zeros at padding atoms and
-        per-structure lists for the Hessians of a ``mol_idx`` input. Every
-        floating-point output is the mean over the members. Other outputs must
-        be equal in all members.
+        per-structure lists for the Hessians of a ``mol_idx`` input. Energy,
+        charges, spin charges, forces, stress, and Hessian are means over the
+        members. Any other floating-point output raises ``ValueError``.
+        Outputs that are not floating-point must be equal in all members.
 
         The disagreement is given as sample standard deviations (the sum of
         squared deviations is divided by ``M - 1`` for ``M`` members):
@@ -380,6 +386,12 @@ class AIMNet2EnsembleCalculator:
                 return [self._combine(key, list(entry), reduce) for entry in zip(*values, strict=True)]
         elif all(isinstance(value, Tensor) and value.shape == first.shape for value in values):
             if all(value.is_floating_point() for value in values):
+                if key not in _AVERAGED:
+                    raise ValueError(
+                        f"Output '{key}' cannot be averaged: only {', '.join(_AVERAGED)} are known to have the same "
+                        f"meaning in every member. Remove '{key}' from keys_out of the members, or evaluate each "
+                        "entry of ensemble.calculators."
+                    )
                 return reduce(values)
             if all(torch.equal(first, value) for value in values):
                 return first
@@ -419,7 +431,10 @@ class AIMNet2EnsembleCalculator:
 def _describe(model: Any, index: int) -> _Member:
     """Describe one entry of a sequence of members."""
     if isinstance(model, (nn.Module, AIMNet2Calculator)):
-        return _Member(model, f"member {index} ({type(model).__name__})", ("object", id(model)))
+        # A calculator is identified by the module it wraps, so that listing both counts as a duplicate here,
+        # before building a calculator puts the module in inference mode.
+        module = model.model if isinstance(model, AIMNet2Calculator) else model
+        return _Member(model, f"member {index} ({type(model).__name__})", ("module", id(module)))
     if not isinstance(model, str):
         raise TypeError(
             f"Member {index} is a {type(model).__name__}; expected a registry name, a model file path (str), "

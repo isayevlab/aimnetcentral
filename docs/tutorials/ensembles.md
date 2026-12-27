@@ -204,6 +204,7 @@ Charges, dipole moment, stress, periodic cells and `get_hessian` work as with a 
 - Members of different or unknown families, as described [above](#your-own-model-files).
 - Members that differ in device, elements, spin treatment, cutoffs, `nb_threshold`, Coulomb or dispersion settings. Their spread would mix model disagreement with different settings.
 - A Hugging Face repository inside a list. Pass the repository as the only argument with `members=[...]`, or list calculators built with `ensemble_member=<index>`. Calculators from most released repositories do not record a family, so such a list needs `allow_unknown_family=True`. Give all of them the same `revision`.
+- Floating-point outputs other than the energy, charges, spin charges, forces, stress and Hessian, if you added them to `keys_out` of the members. For learned features such as `aim` a mean has no meaning, because each member has its own feature space. Read them from each entry of `ensemble.calculators`.
 - `device` or other calculator options together with calculators that are already built.
 - Members with [CUDA-graph replay](../cuda_graph.md), because it is not supported for ensembles yet. Build them with `cuda_graph=False`, which is the default.
 

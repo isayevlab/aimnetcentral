@@ -389,6 +389,27 @@ def test_non_floating_outputs_must_agree(ensemble, monkeypatch):
         ensemble(_single(0))
 
 
+@pytest.mark.parametrize("key", ["aim", "a"])
+@pytest.mark.parametrize("layout", ["single", "padded", "ragged Hessian"])
+def test_learned_features_are_not_averaged(key, layout):
+    ensemble = AIMNet2EnsembleCalculator([_model(1), _model(2)], device="cpu")
+    data = {"single": _single(0), "padded": _padded(), "ragged Hessian": _flat()}[layout]
+    request = {"hessian": layout == "ragged Hessian"}
+    assert "energy_std" in ensemble(data, **request)
+    for calc in ensemble.calculators:  # as a caller would who wants the features
+        calc.keys_out = [*calc.keys_out, key]
+        calc.atom_feature_keys = [*calc.atom_feature_keys, key]
+        assert key in calc(data, **request)
+    with pytest.raises(ValueError, match=rf"Output '{key}' cannot be averaged.*ensemble\.calculators"):
+        ensemble(data, **request)
+
+
+def test_every_standard_output_is_averaged():
+    from aimnet.calculators import ensemble
+
+    assert set(ensemble._AVERAGED) == set(AIMNet2Calculator.keys_out)
+
+
 def test_different_output_shapes_raise(ensemble, monkeypatch):
     # Without the check, a (1,) result would broadcast against the others.
     _patch_result(monkeypatch, ensemble.calculators[1], lambda result: {**result, "charges": result["charges"][:1]})
@@ -548,6 +569,20 @@ def test_duplicate_members_raise(tmp_path, monkeypatch):
     for models in pairs:
         with pytest.raises(ValueError, match="Duplicate ensemble members"):
             AIMNet2EnsembleCalculator(models)
+
+
+@pytest.mark.parametrize("order", ["calculator first", "module first", "two calculators"])
+def test_refusing_a_duplicate_leaves_the_training_state(order):
+    model = _model(1)
+    calc = AIMNet2Calculator(model, device="cpu", train=True)
+    trainable = sum(parameter.requires_grad for parameter in model.parameters())
+    assert calc.model is model
+    assert trainable > 0
+    second = AIMNet2Calculator(model, device="cpu", train=True) if order == "two calculators" else model
+    with pytest.raises(ValueError, match="Duplicate ensemble members"):
+        AIMNet2EnsembleCalculator([second, calc] if order == "module first" else [calc, second])
+    assert model.training
+    assert sum(parameter.requires_grad for parameter in model.parameters()) == trainable
 
 
 @pytest.mark.parametrize("options", [{"device": "cpu"}, {"nb_threshold": 5}])
