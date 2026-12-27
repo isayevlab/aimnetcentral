@@ -277,12 +277,13 @@ aimnet convert model.jpt config.yaml model_v2.pt
 1. Load legacy JIT model and YAML config
 2. Extract `cutoff` from model attribute
 3. Extract `implemented_species` from `afv.weight` (non-NaN entries)
-4. Strip LR modules from config, add SRCoulomb if needed (requires determinable `rc`)
-5. Build core model from modified config
-6. Convert `atomic_shift` to float64 before loading weights
-7. Load weights from JIT state dict
-8. Validate keys (filter expected missing/unexpected)
-9. Save with metadata
+4. If the archive stores its outputs without names, match them to the YAML outputs (see [Unnamed Outputs](#unnamed-outputs))
+5. Strip LR modules from config, add SRCoulomb if needed (requires determinable `rc`)
+6. Build core model from modified config
+7. Convert `atomic_shift` to float64 before loading weights
+8. Load weights from JIT state dict
+9. Validate keys: apart from the expected changes below, any missing or leftover weight is an error and no file is written
+10. Save with metadata
 
 ### Key Changes During Conversion
 
@@ -292,6 +293,21 @@ aimnet convert model.jpt config.yaml model_v2.pt
 | `outputs.dftd3.*`     | Removed                     |
 | `outputs.d3bj.*`      | Removed                     |
 | (none)                | `outputs.srcoulomb.*` added |
+| `outputs.<index>.*`   | `outputs.<YAML name>.*`     |
+| `impemented_species`  | Removed (sic)               |
+
+A YAML may also add a `dipole` (`Dipole`) or `quadrupole` (`Quadrupole`) output to an archive with named outputs. Their only state is a table of atomic masses that the constructor fills in.
+
+### Unnamed Outputs
+
+Some legacy archives, such as AQuaRef, store their outputs as a list, so the weights are called `outputs.0.*`, `outputs.1.*`, and so on. The converter matches each one to the YAML output at the same position and gives it that output's name. The match has to be exact, otherwise conversion stops with an error that names the position and the difference:
+
+- The YAML lists as many outputs as the archive, in the same order.
+- The class is the same at every position. `D3BJ`, the former name of `DFTD3`, counts as `DFTD3`.
+- `key_in`, `key_out` and settings that are not stored as weights, such as the `cutoff_fn` of `SRRep`, are the same.
+- `LRCoulomb` is named `lrcoulomb`, `DFTD3` is named `dftd3` or `d3bj`, and `D3TS` is named `dftd3`, `d3bj` or `d3ts`. No other class uses these names.
+
+The Coulomb cutoff and the D3 parameters in the metadata come from the archive, as they do for named outputs.
 
 ## Loading Models
 
@@ -550,17 +566,24 @@ print(f"Cutoff LR: {model.cutoff_lr}")
 
 #### Issue: Weight Mismatch
 
-**Problem:** Conversion completes but validation shows large differences.
+**Problem:** Conversion stops with `The weights in ... do not match the model built from the YAML config` or `The YAML outputs do not match the archive`. No file is written.
 
-**Solution:** Check for module name mismatches:
+**Solution:** The YAML does not describe this archive. The error lists the weights or outputs that differ. Compare it with what the archive contains:
 
-```bash
-# Use verbose mode to see what's happening
-aimnet convert model.jpt config.yaml model_v2.pt --verbose
+```python
+import torch
 
-# Check for unexpected missing keys
-# Some modules may have been renamed
+model = torch.jit.load("model.jpt", map_location="cpu")
+for name, module in model.outputs.named_children():
+    print(name, module.original_name, getattr(module, "key_out", None))
+print(list(model.state_dict()))
 ```
+
+- For named outputs, use the archive's names in the YAML `outputs` section.
+- For outputs numbered `0`, `1`, ..., list the same classes in the same order under names of your choice, subject to the rules in [Unnamed Outputs](#unnamed-outputs).
+- A size mismatch means that an architecture setting such as `hidden`, `nfeature` or `aim_size` differs.
+
+Files converted with version 0.2.6 or earlier may contain untrained weights if the converter printed `WARNING: Unexpected missing keys`. Convert those archives again.
 
 #### Issue: Implemented Species Mismatch
 
