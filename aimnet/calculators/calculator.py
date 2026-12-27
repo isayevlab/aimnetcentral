@@ -60,6 +60,12 @@ class _PackedLayout(NamedTuple):
     n_systems: int  # systems in the caller's input, including those made only of padding
     occupied: Tensor | None  # caller indices of the systems with real atoms; None when all have some
 
+    @classmethod
+    def without_atoms(cls, device: str | torch.device) -> Self:
+        """The layout of one system without any row."""
+        none = torch.empty(0, dtype=torch.long, device=device)
+        return cls(torch.Size((0,)), none, 1, none)
+
     def expand_atoms(self, value: Tensor) -> Tensor:
         """Per-atom values in the caller's layout, zero at padding (differentiable)."""
         full = value.new_zeros((self.shape.numel(), *value.shape[1:])).index_copy(0, self.real, value)
@@ -1231,7 +1237,8 @@ class AIMNet2Calculator:
         try:
             data = self.prepare_input(data, hessian=hessian)
             if self._packed_empty:
-                return self._empty_output(data, forces=forces, stress=stress, hessian=hessian)
+                assert self._packed_layout is not None
+                return self._empty_output(data, self._packed_layout, forces=forces, stress=stress, hessian=hessian)
 
             if hessian and "mol_idx" in data and data["mol_idx"][-1] > 0:
                 raise NotImplementedError(
@@ -1896,19 +1903,28 @@ class AIMNet2Calculator:
         Recognized batched forms:
           * 3D ``coord`` of shape (B, N, 3) with B > 1, and
           * flat 2D ``coord`` with a ``mol_idx`` spanning more than one molecule.
+
+        Without a caller ``nbmat``, the input passes the same checks as a plain
+        evaluation before it is split; afterwards no subsystem could tell that,
+        for example, the batch had more cells than systems.
         """
         coord = torch.as_tensor(data["coord"])
-        if coord.ndim == 3 and coord.shape[0] > 1:
-            return self._split_batch_dim(data, int(coord.shape[0]))
-        if coord.ndim == 2 and data.get("mol_idx") is not None:
-            mol_idx = torch.as_tensor(data["mol_idx"])
-            if data.get("nbmat") is None:
-                n_systems, _ = self._read_mol_idx(self.to_input_tensors(data))
-            else:
-                n_systems = int(mol_idx.max()) + 1 if mol_idx.numel() else 0
-            if n_systems > 1:
-                return self._split_mol_idx(data, mol_idx)
-        return None
+        flat = coord.ndim == 2 and data.get("mol_idx") is not None
+        if not flat and (coord.ndim != 3 or coord.shape[0] <= 1):
+            return None
+        mol_idx = torch.as_tensor(data["mol_idx"]) if flat else None
+        if data.get("nbmat") is None:
+            tensors = self.to_input_tensors(data)  # converted for the checks only
+            n_systems = coord.shape[0] if mol_idx is None else self._read_mol_idx(tensors)[0]
+            self._broadcast_per_system(tensors, n_systems)
+            self._check_periodic_counts(tensors, n_systems)
+        elif mol_idx is None:
+            n_systems = coord.shape[0]
+        else:
+            n_systems = int(mol_idx.max()) + 1 if mol_idx.numel() else 0
+        if n_systems <= 1:
+            return None
+        return self._split_batch_dim(data, n_systems) if mol_idx is None else self._split_mol_idx(data, mol_idx)
 
     @staticmethod
     def _select_for_structure(value: Any, index: int, n_struct: int) -> Any:
@@ -2098,18 +2114,25 @@ class AIMNet2Calculator:
         key, that key is stacked along a new leading batch dim; otherwise (ragged
         or ``stack=False``) the per-subsystem values are returned as a list.
         Multi-molecule (``mol_idx``) inputs always use ``stack=False`` because the
-        molecules are independent and generally ragged.
+        molecules are independent and generally ragged. A ``mol_idx`` system
+        without any row has zero energy and empty per-atom outputs.
         """
+        request = {"forces": forces, "stress": stress, "hessian": True}
+
+        def evaluate(sub: dict[str, Any]) -> dict[str, Any]:
+            if not stack and "coord" in sub and not len(sub["coord"]):
+                return self._empty_output(
+                    self.to_input_tensors(sub), _PackedLayout.without_atoms(self.device), **request
+                )
+            return self.eval(sub, validate_species=validate_species, **request)
+
         # Recursive eval(...) mutates instance scratch state (_batch, cache
         # keys, _saved_for_grad, ...). Each inner eval scopes the simple->dsf
         # PBC auto-switch itself; snapshot and restore the rest so a batched
         # call leaves the calculator unmodified.
         eval_state = self._snapshot_eval_state()
         try:
-            results = [
-                self.eval(sub, forces=forces, stress=stress, hessian=True, validate_species=validate_species)
-                for sub in subsystems
-            ]
+            results = [evaluate(sub) for sub in subsystems]
         finally:
             self._restore_eval_state(eval_state)
         out: dict[str, Any] = {}
@@ -2248,13 +2271,24 @@ class AIMNet2Calculator:
         return high + 1, bool(padded)
 
     @staticmethod
-    def _check_cell_count(data: dict[str, Tensor], n_systems: int) -> None:
-        """Raise when per-system cells do not match the systems, before any lookup by system."""
-        cell = data.get("cell")
-        if cell is not None and cell.ndim == 3 and cell.shape[0] not in (1, n_systems):
+    def _check_periodic_counts(data: dict[str, Tensor], n_systems: int) -> None:
+        """Raise when per-system ``cell`` or ``pbc`` rows do not match the systems, before any lookup by system.
+
+        The count is the caller's, before systems made only of padding are
+        dropped. Later the rows would be assigned to the wrong systems.
+        """
+        cell, pbc = data.get("cell"), data.get("pbc")
+        if cell is None:  # pbc is ignored without a cell
+            return
+        if cell.ndim == 3 and cell.shape[0] not in (1, n_systems):
             raise ValueError(
                 f"'cell' has {cell.shape[0]} entries for {n_systems} systems; "
                 "cell must contain one matrix per system or a single shared one."
+            )
+        if pbc is not None and pbc.ndim == 2 and pbc.shape[0] not in (1, n_systems):
+            raise ValueError(
+                f"'pbc' has {pbc.shape[0]} rows for {n_systems} systems; "
+                "pbc must contain one row per system or a single shared (3,) setting."
             )
 
     @staticmethod
@@ -2274,7 +2308,8 @@ class AIMNet2Calculator:
         as a real one. Rows stay sorted by system. Systems without real atoms
         are left out, with their charge, multiplicity, cell and pbc, because
         the model sizes per-system sums from the atoms it receives; they come
-        back as zeros. Per-system inputs must already have ``n_systems`` entries.
+        back as zeros. The caller has checked that every per-system input has
+        ``n_systems`` entries or a single shared one.
         """
         numbers = data["numbers"]
         real = numbers.ne(0).flatten().nonzero().squeeze(-1)
@@ -2286,6 +2321,9 @@ class AIMNet2Calculator:
         sizes.scatter_add_(0, mol_idx, torch.ones_like(mol_idx))
         has_atoms = sizes > 0
         largest, all_occupied = torch.stack((sizes.max(), has_atoms.all())).tolist()
+        pbc = data.get("pbc")
+        if pbc is not None and pbc.ndim == 2 and pbc.shape[0] == 1:
+            data["pbc"] = pbc[0]  # shared, however many systems remain
         occupied: Tensor | None = None
         if not all_occupied:
             occupied = has_atoms.nonzero().squeeze(-1)
@@ -2314,10 +2352,10 @@ class AIMNet2Calculator:
         layout = self._packed_layout
         return layout is not None and layout.real.numel() == 0
 
-    def _empty_output(self, data: dict[str, Tensor], *, forces: bool, stress: bool, hessian: bool) -> dict[str, Tensor]:
-        """Zero outputs for an input made only of padding, with the keys and dtypes of a real evaluation."""
-        layout = self._packed_layout
-        assert layout is not None
+    def _empty_output(
+        self, data: dict[str, Tensor], layout: _PackedLayout, *, forces: bool, stress: bool, hessian: bool
+    ) -> dict[str, Tensor]:
+        """Zero outputs for an input without real atoms, with the keys and dtypes of a real evaluation."""
         coord = data["coord"]
         out = {
             "charges": coord.new_zeros(layout.shape),
@@ -2373,7 +2411,7 @@ class AIMNet2Calculator:
                 n_systems = int(data["mol_idx"].max().item()) + 1
             self._broadcast_per_system(data, n_systems)
             if builds_nbmat:
-                self._check_cell_count(data, n_systems)
+                self._check_periodic_counts(data, n_systems)
             self._broadcast_cell(data, n_systems)
             if padded:
                 self._pack_real_atoms(data, n_systems)
@@ -2386,7 +2424,7 @@ class AIMNet2Calculator:
             self._max_mol_size = N
             if self._flattens_batch(N, periodic=data.get("cell") is not None, hessian=hessian):
                 if builds_nbmat:
-                    self._check_cell_count(data, B)
+                    self._check_periodic_counts(data, B)
                 self._broadcast_cell(data, B)
                 if builds_nbmat and self._has_padding(data):
                     self._pack_real_atoms(data, B)

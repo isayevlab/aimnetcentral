@@ -3113,8 +3113,80 @@ def test_invalid_mol_idx_raises_for_unpadded_and_hessian_input(pad_calc):
         for request in ({"forces": True}, {"hessian": True}):
             with pytest.raises(ValueError, match=message):
                 pad_calc({**unpadded, "mol_idx": torch.tensor(bad)}, **request)
-    with pytest.raises(ValueError, match="'cell' has 3 entries for 2 systems"):
-        pad_calc({**data, "cell": torch.eye(3).repeat(3, 1, 1) * 9})
+
+
+@pytest.mark.parametrize("layout", ["batch", "flat"])
+@pytest.mark.parametrize("request_kwargs", [{"forces": True}, {"hessian": True}])
+@pytest.mark.parametrize(
+    ("numbers", "extra", "message"),
+    [
+        # The middle system is all padding, so two rows match the systems that remain.
+        ([[8, 1, 1], [0, 0, 0], [8, 1, 1]], {"pbc": torch.ones(2, 3, dtype=torch.bool)}, "'pbc' has 2 rows for 3"),
+        ([[8, 1, 1], [0, 0, 0], [8, 1, 1]], {"cell": torch.eye(3).repeat(2, 1, 1) * 9}, "'cell' has 2 entries for 3"),
+        ([[8, 1, 1], [0, 0, 0], [8, 1, 1]], {"charge": [0.0, 0.0]}, "'charge' has 2 entries for 3"),
+        ([[8, 1, 1], [0, 0, 0], [8, 1, 1]], {"mult": [1.0, 1.0]}, "'mult' has 2 entries for 3"),
+        ([[0, 0, 0]] * 3, {"pbc": torch.ones(2, 3, dtype=torch.bool)}, "'pbc' has 2 rows for 3"),
+        ([[8, 1, 1]] * 3, {"pbc": torch.ones(4, 3, dtype=torch.bool)}, "'pbc' has 4 rows for 3"),
+        ([[8, 1, 1]] * 3, {"cell": torch.eye(3).repeat(4, 1, 1) * 9}, "'cell' has 4 entries for 3"),
+    ],
+)
+def test_per_system_inputs_must_match_the_callers_systems(pad_calc, layout, request_kwargs, numbers, extra, message):
+    """The counts refer to the caller's systems, all-pad ones included, for every request."""
+    data = {
+        "coord": torch.tensor([_PAD_SYSTEMS[0][0]] * 3),
+        "numbers": torch.tensor(numbers),
+        "charge": 0.0,
+        "cell": torch.eye(3) * 9,
+        **extra,
+    }
+    with pytest.raises(ValueError, match=message):
+        pad_calc(_flat_input(data) if layout == "flat" else data, **request_kwargs)
+
+
+@pytest.mark.filterwarnings("ignore:Switching to DSF Coulomb")
+@pytest.mark.parametrize("per_system_cell", [True, False])
+def test_per_system_pbc_follows_its_system_past_an_all_pad_one(pad_calc, per_system_cell):
+    coord, numbers, _ = _PAD_SYSTEMS[0]
+    cell = torch.eye(3) * 3.5  # small enough for the images to matter
+    pbc = torch.tensor([[True, True, True], [True, False, True], [False, False, False]])
+    data = {
+        "coord": torch.tensor([coord] * 3),
+        "numbers": torch.tensor([numbers, [0, 0, 0], numbers]),
+        "charge": 0.0,
+        "cell": cell.repeat(3, 1, 1) if per_system_cell else cell,
+    }
+    ref = [pad_calc({**_single_input(0), "cell": cell, "pbc": row})["energy"][0] for row in pbc]
+    assert abs(ref[0] - ref[2]) > 0.01
+    energy = pad_calc({**data, "pbc": pbc})["energy"]
+    torch.testing.assert_close(energy, torch.stack([ref[0], torch.zeros_like(ref[0]), ref[2]]), atol=1e-5, rtol=0)
+    # One shared row applies to every remaining system.
+    energy = pad_calc({**data, "pbc": pbc[2:]})["energy"]
+    torch.testing.assert_close(energy, torch.stack([ref[2], torch.zeros_like(ref[2]), ref[2]]), atol=1e-5, rtol=0)
+
+
+@pytest.mark.filterwarnings("ignore:Switching to DSF Coulomb")
+@pytest.mark.parametrize("cell", [None, torch.eye(3) * 9])
+def test_hessian_of_a_skipped_system_index_is_empty(pad_calc, cell):
+    data = {
+        "coord": [*_PAD_SYSTEMS[0][0], *_PAD_SYSTEMS[1][0]],
+        "numbers": [8, 1, 1, 8, 1],
+        "charge": [0.0, 3.0, -1.0],
+        "mol_idx": [0, 0, 0, 2, 2],
+        "cell": cell,
+    }
+    out = pad_calc(data, hessian=True, stress=cell is not None)
+    plain = pad_calc(data)
+    assert {key: len(value) for key, value in out.items()} == dict.fromkeys(out, 3)
+    torch.testing.assert_close(torch.cat(out["energy"]), plain["energy"], atol=1e-5, rtol=0)
+    assert out["energy"][1].tolist() == [0.0]
+    assert out["charges"][1].shape == (0,)
+    assert out["forces"][1].shape == (0, 3)
+    assert out["hessian"][1].shape == (0, 3, 0, 3)
+    for slot, index in ((0, 0), (2, 1)):
+        ref = pad_calc({**_single_input(index), "cell": cell}, hessian=True)
+        torch.testing.assert_close(out["hessian"][slot], ref["hessian"], atol=2e-4, rtol=1e-5)
+    if cell is not None:
+        assert torch.equal(out["stress"][1], torch.zeros(3, 3))
 
 
 @pytest.mark.parametrize(
