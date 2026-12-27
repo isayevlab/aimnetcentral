@@ -282,7 +282,7 @@ aimnet convert model.jpt config.yaml model_v2.pt
 6. Build core model from modified config
 7. Convert `atomic_shift` to float64 before loading weights
 8. Load weights from JIT state dict
-9. Validate keys: apart from the expected changes below, any missing or leftover weight is an error and no file is written
+9. Validate keys: apart from the expected changes below, any missing or leftover weight is an error and no file is written; a species list in the archive that disagrees with step 3 gives a warning
 10. Save with metadata
 
 ### Key Changes During Conversion
@@ -300,14 +300,26 @@ A YAML may also add a `dipole` (`Dipole`) or `quadrupole` (`Quadrupole`) output 
 
 ### Unnamed Outputs
 
-Some legacy archives, such as AQuaRef, store their outputs as a list, so the weights are called `outputs.0.*`, `outputs.1.*`, and so on. The converter matches each one to the YAML output at the same position and gives it that output's name. The match has to be exact, otherwise conversion stops with an error that names the position and the difference:
+Some legacy archives, such as AQuaRef, store their outputs as a list, so the weights are called `outputs.0.*`, `outputs.1.*`, and so on. The converter matches each one to the YAML output at the same position and gives it that output's name. Conversion stops with an error if any of these checks fails:
 
 - The YAML lists as many outputs as the archive, in the same order.
 - The class is the same at every position. `D3BJ`, the former name of `DFTD3`, counts as `DFTD3`.
-- `key_in`, `key_out` and settings that are not stored as weights, such as the `cutoff_fn` of `SRRep`, are the same.
-- `LRCoulomb` is named `lrcoulomb`, `DFTD3` is named `dftd3` or `d3bj`, and `D3TS` is named `dftd3`, `d3bj` or `d3ts`. No other class uses these names.
+- `key_in` and `key_out`, where the YAML states them, are the same.
+- For outputs that stay in the model, the submodules, their classes and their settings are the same, for example the activation of an `Output` or the `cutoff_fn` of an `SRRep`.
+- The archive tells its outputs apart. Two outputs with the same class and weight shapes are refused if the archive does not expose their `key_in` or `key_out` and they could be exchanged unnoticed.
+- The archive does not have both tabulated (`DFTD3`) and learned (`D3TS`) dispersion.
+- The reserved names below are used for their classes, and only for them.
 
-The Coulomb cutoff and the D3 parameters in the metadata come from the archive, as they do for named outputs.
+| Reserved name   | Class             |
+| --------------- | ----------------- |
+| `lrcoulomb`     | `LRCoulomb`       |
+| `srcoulomb`     | `SRCoulomb`       |
+| `dftd3`, `d3bj` | `DFTD3` or `D3TS` |
+| `d3ts`          | `D3TS`            |
+
+Only what the archive exposes can be checked. If it does not expose a setting, the converter gives a warning that names the setting, and the value is used without a check. If the warning names a D3 parameter (`s6`, `s8`, `a1` or `a2`), check `d3_params` in the metadata, because a default may have been recorded. Settings that only the archive has are not reported, and the `envelope` of `LRCoulomb` is not checked: the converter always uses `exp`. Values stored as weights or buffers, such as the `rc` of `SRRep`, come from the archive, and so do the Coulomb cutoff and the D3 parameters in the metadata.
+
+For archives with named outputs, only the names and shapes of the weights are checked. Differences in classes and settings are not detected, so compare energies as described in [Validate Conversion](#3-validate-conversion).
 
 ## Loading Models
 
@@ -566,9 +578,17 @@ print(f"Cutoff LR: {model.cutoff_lr}")
 
 #### Issue: Weight Mismatch
 
-**Problem:** Conversion stops with `The weights in ... do not match the model built from the YAML config` or `The YAML outputs do not match the archive`. No file is written.
+**Problem:** Conversion stops with one of these errors, and no file is written:
 
-**Solution:** The YAML does not describe this archive. The error lists the weights or outputs that differ. Compare it with what the archive contains:
+| Error | Meaning |
+| --- | --- |
+| `The weights in ... do not match the model built from the YAML config` | Weights are missing from the archive or have no place in the model |
+| `size mismatch for ...` | An architecture setting such as `hidden`, `nfeature` or `aim_size` differs |
+| `The archive has ... unnamed outputs [...], but the YAML has ...` | The number of outputs differs |
+| `The YAML outputs do not match the archive` | A class, `key_in`, `key_out` or reserved name differs, or two outputs cannot be told apart |
+| `The YAML output settings do not match the archive` | A submodule or setting inside an output differs |
+
+**Solution:** The YAML does not describe this archive. The error lists what differs. Compare it with what the archive contains:
 
 ```python
 import torch
@@ -581,7 +601,6 @@ print(list(model.state_dict()))
 
 - For named outputs, use the archive's names in the YAML `outputs` section.
 - For outputs numbered `0`, `1`, ..., list the same classes in the same order under names of your choice, subject to the rules in [Unnamed Outputs](#unnamed-outputs).
-- A size mismatch means that an architecture setting such as `hidden`, `nfeature` or `aim_size` differs.
 
 Files converted with version 0.2.6 or earlier may contain untrained weights if the converter printed `WARNING: Unexpected missing keys`. Convert those archives again.
 

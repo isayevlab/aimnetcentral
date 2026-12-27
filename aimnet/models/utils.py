@@ -948,15 +948,23 @@ def load_v1_model(
     ValueError
         If the archive stores its outputs without names (``outputs.0``,
         ``outputs.1``, ...) and they do not match the YAML outputs in number,
-        order, class or settings.
+        order, class, submodules or settings, or cannot be told apart.
+        If the model has both tabulated and learned dispersion.
+    TypeError
+        If the archive stores its outputs without names and the YAML does not
+        name them either.
+    KeyError
+        If the archive has an LRCoulomb module without an ``rc`` attribute.
     RuntimeError
-        If weights are missing from the archive or have no place in the model.
-        Nothing is written to `output_path` in either case.
+        If weights are missing from the archive, have no place in the model, or
+        differ in shape.
 
     Notes
     -----
     Unnamed outputs are matched to the YAML outputs by position and take their
     names from the YAML.
+
+    Nothing is written to `output_path` if an error is raised.
     """
     import copy
 

@@ -237,7 +237,7 @@ aimnet convert INPUT CONFIG OUTPUT
 7. Generates metadata
 8. Saves as v2 format
 
-If the YAML does not describe the archive, the command exits with a nonzero status, reports the weights or outputs that differ, and writes no file. See [Weight Mismatch](model_format.md#issue-weight-mismatch) for how to correct the YAML.
+If the YAML does not describe the archive, the command exits with a nonzero status, reports the weights, outputs or settings that differ, and writes no file. See [Weight Mismatch](model_format.md#issue-weight-mismatch) for how to correct the YAML.
 
 ### Example
 
