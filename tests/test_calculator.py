@@ -3449,7 +3449,7 @@ def test_prepare_input_leaves_no_layout_for_the_next_call(pad_calc, pad_referenc
 
 
 class _WithStdOutputs(torch.nn.Module):
-    """Adds ensemble-style ``_std`` outputs, which the calculator's output filter passes on."""
+    """Adds ensemble-style ``_std`` outputs, which the output filter passes on, and a custom per-system one."""
 
     def __init__(self, model):
         super().__init__()
@@ -3459,6 +3459,7 @@ class _WithStdOutputs(torch.nn.Module):
         data = self.model(data)
         data["energy_std"] = torch.ones_like(data["energy"])
         data["charges_std"] = data["charges"].abs()
+        data["dipole"] = data["energy"].new_ones(len(data["energy"]), 3)
         return data
 
 
@@ -3468,6 +3469,7 @@ class _WithStdOutputs(torch.nn.Module):
 def test_std_outputs_follow_the_callers_layout(pad_reference, monkeypatch, layout, empty_slot, others):
     calc = AIMNet2Calculator("aimnet2", device="cpu")
     monkeypatch.setattr(calc, "model", _WithStdOutputs(calc.model))
+    monkeypatch.setattr(calc, "keys_out", [*calc.keys_out, "dipole"], raising=False)  # a custom per-system output
     coord, numbers, _ = _PAD_SYSTEMS[0]
     n_atoms = 3 if others == "full" else 5
     data = {
@@ -3483,7 +3485,9 @@ def test_std_outputs_follow_the_callers_layout(pad_reference, monkeypatch, layou
     out = calc(request)
     assert out["energy_std"].shape == (3,)
     assert out["charges_std"].shape == atom_shape
+    assert out["dipole"][:, 0].tolist() == out["energy_std"].tolist()
     hessian = calc(request, hessian=True)
+    assert [value.flatten()[0].item() for value in hessian["dipole"]] == out["energy_std"].tolist()
     if layout == "batch":
         assert hessian["energy_std"].shape == (3, 1)
         assert hessian["charges_std"].shape == atom_shape

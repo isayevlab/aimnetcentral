@@ -2135,7 +2135,7 @@ class AIMNet2Calculator:
             results = [evaluate(sub) for sub in subsystems]
         finally:
             self._restore_eval_state(eval_state)
-        self._align_std_outputs(results)
+        self._align_outputs(results)
         out: dict[str, Any] = {}
         for k in results[0]:
             vals = [r[k] for r in results]
@@ -2145,21 +2145,24 @@ class AIMNet2Calculator:
                 out[k] = vals
         return out
 
-    def _align_std_outputs(self, results: list[dict[str, Any]]) -> None:
-        """Give every structure of a Hessian batch the same ``_std`` outputs, in place.
+    def _align_outputs(self, results: list[dict[str, Any]]) -> None:
+        """Give every structure of a Hessian batch the same outputs, in place.
 
         A structure without real atoms never reaches the model, so it lacks
-        the ``_std`` keys the others may have; it gets zeros shaped like the
-        quantity itself. The dummy row that an unpadded structure keeps on its
-        per-atom ``_std`` outputs is dropped when another structure has none.
+        outputs that only some models have, such as ``energy_std``; it gets
+        zeros, shaped like the quantity itself for a ``_std`` output. The
+        dummy row that an unpadded structure keeps on its per-atom ``_std``
+        outputs is dropped when another structure has none.
         """
-        for key in dict.fromkeys(k for result in results for k in result if k.endswith("_std")):
+        for key in dict.fromkeys(k for result in results for k in result):
             quantity = key.removesuffix("_std")
             evaluated = next(result[key] for result in results if key in result)
             for result in results:
                 if key not in result:
                     result[key] = torch.zeros_like(result.get(quantity, evaluated))
-            if quantity in self.atom_feature_keys and any(len(r[key]) == len(r[quantity]) for r in results):
+            if key == quantity or quantity not in self.atom_feature_keys:
+                continue
+            if any(len(result[key]) == len(result[quantity]) for result in results):
                 for result in results:
                     result[key] = result[key][: len(result[quantity])]
 
@@ -2489,7 +2492,7 @@ class AIMNet2Calculator:
                     data[k] = layout.expand_atoms(v[:n_real])
                 elif quantity == "hessian":
                     data[k] = layout.expand_hessian(v)
-                elif quantity in self.keys_out:
+                elif quantity in self.keys_out and layout.occupied is not None and len(v) == len(layout.occupied):
                     data[k] = layout.expand_systems(v)
             return data
         batch = batch if batch is not None else self._batch
