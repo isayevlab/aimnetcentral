@@ -416,7 +416,8 @@ def _describe(model: Any, index: int) -> _Member:
     if source.kind in ("hf_repo", "local_directory"):
         raise ValueError(
             f"Member {index} is '{model}', a Hugging Face repo or directory, which can hold several models. "
-            f"Pass models='{model}' with members=[...], or list calculators built with ensemble_member=<index>."
+            f"Pass models='{model}' with members=[...], or list calculators built with ensemble_member=<index>; "
+            "these need allow_unknown_family=True when the repo does not record a family."
         )
     raise ValueError(f"Member {index}: '{model}' is neither a registry model nor an existing file.")
 

@@ -203,7 +203,7 @@ Charges, dipole moment, stress, periodic cells and `get_hessian` work as with a 
 - The same registry model, file, module or calculator listed twice, because it would lower the spread.
 - Members of different or unknown families, as described [above](#your-own-model-files).
 - Members that differ in device, elements, spin treatment, cutoffs, `nb_threshold`, Coulomb or dispersion settings. Their spread would mix model disagreement with different settings.
-- A Hugging Face repository inside a list. Pass the repository as the only argument with `members=[...]`, or list calculators built with `ensemble_member=<index>`.
+- A Hugging Face repository inside a list. Pass the repository as the only argument with `members=[...]`, or list calculators built with `ensemble_member=<index>`. Calculators from the released repositories do not record a family, so such a list needs `allow_unknown_family=True`. Give all of them the same `revision`.
 - `device` or other calculator options together with calculators that are already built.
 
 **What is not detected**

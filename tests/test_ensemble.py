@@ -502,7 +502,7 @@ def test_single_member_name_raises(loaded, name):
         (["aimnet2"], {}, ValueError, "at least two members"),
         (["aimnet2", "aimnet2-wb97m-d3_0"], {}, ValueError, "Duplicate ensemble members"),
         (["aimnet2", FAMILY], {}, ValueError, "is the family tag"),
-        (["aimnet2", "org/repo"], {}, ValueError, "Hugging Face repo or directory"),
+        (["aimnet2", "org/repo"], {}, ValueError, r"Hugging Face repo or directory.* allow_unknown_family=True when"),
         (["aimnet2", "missing"], {}, ValueError, "neither a registry model nor"),
         (["aimnet2", 3], {}, TypeError, "Member 1 is a int"),
         ({"aimnet2"}, {}, TypeError, "string or a sequence"),
