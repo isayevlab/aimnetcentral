@@ -781,6 +781,26 @@ def test_embedded_long_range_modules_must_match():
     AIMNet2EnsembleCalculator([calc(1, short_range(4.6)), calc(2, short_range(4.599999904632568))])
 
 
+def test_embedded_settings_of_torchscript_modules_must_match():
+    class LRCoulomb(torch.nn.Module):  # legacy TorchScript files keep the class name and scalar attributes
+        def __init__(self, dsf_alpha: float):
+            super().__init__()
+            self.method = "dsf"
+            self.dsf_alpha = dsf_alpha
+
+        def forward(self, data: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+            return data
+
+    def calc(seed, dsf_alpha):
+        model = _model(seed)
+        model.outputs["extra"] = torch.jit.script(LRCoulomb(dsf_alpha))
+        return AIMNet2Calculator(model, device="cpu")
+
+    with pytest.raises(ValueError, match="long-range modules inside the model"):
+        AIMNet2EnsembleCalculator([calc(1, 0.2), calc(2, 0.25)])
+    AIMNet2EnsembleCalculator([calc(1, 0.2), calc(2, 0.2)])
+
+
 # --- passthrough ----------------------------------------------------------------------------------------------------
 
 
