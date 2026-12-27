@@ -7,7 +7,12 @@ capture geometry must not be silently omitted at subsequent geometries.
 """
 
 import gc
+import json
+import os
+import subprocess
+import sys
 import types
+from pathlib import Path
 
 import pytest
 import torch
@@ -417,3 +422,153 @@ def test_custom_forward_uses_regular_path(pair_factory, kind, when):
     moved = _moved(data)
     for _ in range(3):
         _assert_same(graph(moved, forces=True), regular(moved, forces=True))
+
+
+_WARP_REBUILD_CHILD = """
+import json
+import sys
+import warnings
+
+import torch
+
+import aimnet
+from aimnet.calculators import AIMNet2Calculator
+
+METHANE = [[0.0, 0.0, 0.0], [0.63, 0.63, 0.63], [-0.63, -0.63, 0.63], [-0.63, 0.63, -0.63], [0.63, -0.63, -0.63]]
+WATER = [[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]]
+HYDROXIDE = [[0.0, 0.0, 0.0], [0.97, 0.0, 0.0]]
+FORMALDEHYDE = [[0.0, 0.0, 0.0], [0.0, 0.0, 1.21], [0.0, 0.94, -0.59], [0.0, -0.94, -0.59]]
+methane, water = (METHANE, [6, 1, 1, 1, 1], 0.0), (WATER, [8, 1, 1], 0.0)
+hydroxide, formaldehyde = (HYDROXIDE, [8, 1], -1.0), (FORMALDEHYDE, [6, 8, 1, 1], 0.0)
+
+
+def padded(systems, atoms):
+    filler = [[1.5 + 0.1 * i, 1.0, 0.5] for i in range(atoms)]
+    return {
+        "coord": torch.tensor([xyz + filler[: atoms - len(z)] for xyz, z, _ in systems], device="cuda"),
+        "numbers": torch.tensor([z + [0] * (atoms - len(z)) for _, z, _ in systems], device="cuda"),
+        "charge": torch.tensor([q for _, _, q in systems], device="cuda"),
+    }
+
+
+def periodic(systems):
+    return {
+        "coord": torch.tensor([atom for xyz, _, _ in systems for atom in xyz], device="cuda"),
+        "numbers": torch.tensor([atom for _, z, _ in systems for atom in z], device="cuda"),
+        "charge": torch.tensor([q for _, _, q in systems], device="cuda"),
+        "mol_idx": torch.tensor([i for i, (_, z, _) in enumerate(systems) for _ in z], device="cuda"),
+        "cell": 9.0 * torch.eye(3, device="cuda").repeat(len(systems), 1, 1),
+    }
+
+
+if sys.argv[1] == "sparse":  # more atoms than nb_threshold
+    threshold, batch, later = 4, padded([methane] * 3, 5), periodic([water])
+else:
+    threshold = 6
+    batch = padded([water, hydroxide, formaldehyde], 5)
+    later = periodic([water, hydroxide, methane, formaldehyde])
+
+replays = 0
+replay = torch.cuda.CUDAGraph.replay
+
+
+def counted(self):
+    global replays
+    replays += 1
+    return replay(self)
+
+
+torch.cuda.CUDAGraph.replay = counted
+graphed = AIMNet2Calculator("aimnet2", device="cuda", nb_threshold=threshold, cuda_graph=True)
+regular = AIMNet2Calculator("aimnet2", device="cuda", nb_threshold=threshold)
+reference = regular(dict(batch), forces=True)
+
+
+def evaluate():
+    before = replays
+    result = graphed(dict(batch), forces=True)
+    return {
+        "replays": replays - before,
+        "errors": {key: float((result[key] - reference[key]).abs().max()) for key in ("energy", "charges", "forces")},
+    }
+
+
+with warnings.catch_warnings(record=True) as record:
+    warnings.simplefilter("always")
+    for _ in range(3):
+        before = evaluate()
+    regular(later, forces=True)  # another calculator, periodic input: rebuilds the neighbor-list module
+    after = [evaluate() for _ in range(2)]
+print(
+    json.dumps({
+        "aimnet": aimnet.__file__,
+        "before": before,
+        "after": after,
+        "captures": graphed._cuda_graph.captures,
+        "engines": len(graphed._cuda_graph._engines),
+        "graph_warnings": [str(w.message) for w in record if "CUDA-graph" in str(w.message)],
+    })
+)
+"""
+
+
+def _run_child(script, *args):
+    """The JSON report that ``script`` prints last, run in a fresh interpreter on this checkout."""
+    root = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(root) + os.pathsep + env.get("PYTHONPATH", "")
+    child = subprocess.run(  # noqa: S603 -- fixed test source, current Python interpreter, no shell
+        [sys.executable, "-c", script, *args],
+        env=env,
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    assert child.returncode == 0, child.stderr[-3000:]
+    report = json.loads(child.stdout.splitlines()[-1])
+    assert Path(report["aimnet"]).is_relative_to(root)
+    return report
+
+
+@pytest.mark.slow  # a fresh interpreter: the rebuild happens once per process, so an earlier test would hide it
+@pytest.mark.parametrize("engine", ["sparse", "dense"])
+def test_replay_is_unaffected_by_a_warp_module_rebuild(engine):
+    """A periodic evaluation after the capture makes Warp rebuild, and unload, a module whose kernels the graph runs."""
+    report = _run_child(_WARP_REBUILD_CHILD, engine)
+    limits = {"energy": 1e-4, "charges": 1e-5, "forces": 2e-4}  # as _assert_same
+    for result in (report["before"], *report["after"]):
+        assert result["replays"] == 1, report
+        assert all(result["errors"][key] <= limits[key] for key in limits), report
+    assert (report["captures"], report["engines"]) == (1, 1), report
+    assert not report["graph_warnings"]
+
+
+_NO_WARP_KERNEL_CHILD = """
+import json
+import warnings
+
+import torch
+
+import aimnet
+from aimnet.calculators import AIMNet2Calculator
+
+warnings.simplefilter("error", RuntimeWarning)
+calc = AIMNet2Calculator("aimnet2", device="cuda", cuda_graph=True)
+calc.external_dftd3 = None  # the dense engine's only Warp kernels
+water = {
+    "coord": torch.tensor([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]], device="cuda").expand(2, 3, 3),
+    "numbers": torch.tensor([[8, 1, 1]] * 2, device="cuda"),
+    "charge": torch.zeros(2, device="cuda"),
+}
+for _ in range(2):
+    calc(dict(water), forces=True)
+print(json.dumps({"aimnet": aimnet.__file__, "engines": len(calc._cuda_graph._engines)}))
+"""
+
+
+@pytest.mark.slow  # a fresh interpreter: Warp must not have used the device yet
+def test_capture_without_warp_kernels_in_a_fresh_process():
+    """Warp allocates when it first uses a device, which a running capture forbids: that must happen before it."""
+    assert _run_child(_NO_WARP_KERNEL_CHILD)["engines"] == 1

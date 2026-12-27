@@ -4,10 +4,11 @@ import warnings
 
 import pytest
 import torch
+import warp as wp
 from conftest import CAFFEINE_FILE, load_mol
 
 from aimnet.calculators import AIMNet2Calculator
-from aimnet.calculators.cuda_graph import _capture
+from aimnet.calculators.cuda_graph import _capture, dense
 
 pytestmark = [pytest.mark.gpu, pytest.mark.weights]
 
@@ -157,6 +158,60 @@ def test_warm_up_returns_cached_blocks_but_does_not_synchronize(monkeypatch):
     stream = _capture.warm_up(lambda t: t * 2, x, 2)
     assert calls == ["empty_cache"]
     assert stream is _capture.capture_stream(x.device)
+
+
+def _warp_releases_memory():
+    """Whether Warp frees device memory now; it postpones every release while it believes a capture is in progress."""
+    device = wp.get_device("cuda")
+    wp.synchronize_device(device)
+    before = wp.get_mempool_used_mem_current(device)
+    array = wp.empty(1 << 20, dtype=wp.float32, device=device)
+    held = wp.get_mempool_used_mem_current(device)
+    del array
+    wp.synchronize_device(device)
+    return held > before and wp.get_mempool_used_mem_current(device) == before
+
+
+@pytest.mark.parametrize("fault", ["body", "warp_begin", "warp_end", "stream_forgotten"])
+def test_failed_capture_falls_back_and_leaves_no_capture_open(graph, regular, monkeypatch, fault):
+    """A graph whose Warp kernels are not retained is never used: the layout stays on the regular path, the caller's
+    streams are restored, and Warp does not keep postponing its releases."""
+    if not wp.get_device("cuda").is_mempool_enabled:
+        pytest.skip("Warp's memory pool is disabled")
+    forward = dense.StaticDenseAIMNet2.forward
+
+    def fail(*args, **kwargs):
+        raise RuntimeError(f"injected {fault}")
+
+    def faulty_forward(self, coord):
+        out = forward(self, coord)
+        if torch.cuda.is_current_stream_capturing():
+            if fault == "body":
+                fail()
+            wp.stream_from_torch(torch.cuda.current_stream())  # released at once: Warp forgets the capture stream
+        return out
+
+    if fault == "warp_begin":
+        monkeypatch.setattr(wp, "capture_begin", fail)
+    elif fault == "warp_end":
+        capture_end = wp.capture_end
+        monkeypatch.setattr(wp, "capture_end", lambda *a, **k: (capture_end(*a, **k), fail()))
+    else:
+        monkeypatch.setattr(dense.StaticDenseAIMNet2, "forward", faulty_forward)
+    streams = torch.cuda.current_stream(), wp.get_stream("cuda")
+    graph(_water(), forces=True)
+    expected = "CUDA graph capture failed" if fault == "stream_forgotten" else f"injected {fault}"
+    with pytest.warns(RuntimeWarning, match=expected):
+        result = graph(_water(), forces=True)
+    _assert_close(result, regular(_water(), forces=True))
+    assert not graph._cuda_graph._engines
+    assert (torch.cuda.current_stream(), wp.get_stream("cuda")) == streams
+    assert _warp_releases_memory()
+    monkeypatch.undo()
+    for _ in range(2):  # another layout is captured afterwards
+        result = graph(_water(2), forces=True)
+    assert len(graph._cuda_graph._engines) == 1
+    _assert_close(result, regular(_water(2), forces=True))
 
 
 def _caffeine_batch(rows, shift):

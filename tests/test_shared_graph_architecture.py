@@ -1,11 +1,14 @@
 """Shared model computation and neighbor ownership, without CUDA capture."""
 
+import ast
 import copy
+from pathlib import Path
 
 import pytest
 import torch
 from torch import nn
 
+import aimnet
 from aimnet.calculators import AIMNet2Calculator
 from aimnet.calculators.cuda_graph.cache import CUDAGraphCache
 from aimnet.calculators.cuda_graph.contracts import ModelContract
@@ -251,3 +254,18 @@ def test_cache_construction_needs_no_cuda_event(model, monkeypatch):
     cache = CUDAGraphCache(calc)
     assert cache._settings() is not None
     cache._drain()  # nothing was enqueued, so draining needs no event either
+
+
+def test_every_cuda_graph_is_captured_through_the_shared_helper():
+    """``_capture.capture`` keeps the captured Warp kernels loaded; a bare ``torch.cuda.graph`` replays freed code
+    once Warp rebuilds one of their modules."""
+    package = Path(aimnet.__file__).parent
+    helper = package / "calculators" / "cuda_graph" / "_capture.py"
+    bare = {"torch.cuda.graph", "torch.cuda.make_graphed_callables"}
+    users = {
+        path
+        for path in package.rglob("*.py")
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Call) and ast.unparse(node.func) in bare
+    }
+    assert users == {helper}
