@@ -1003,6 +1003,48 @@ def test_embedded_long_range_modules_must_match():
     AIMNet2EnsembleCalculator([calc(1, short_range(4.6)), calc(2, short_range(4.599999904632568))])
 
 
+def _calc_with_embedded_coulomb(seed: int) -> AIMNet2Calculator:
+    """A calculator whose metadata does not declare the Coulomb module inside the model."""
+    from aimnet.modules import LRCoulomb
+
+    model = _model(seed, needs_coulomb=False)
+    model.outputs["lrcoulomb"] = LRCoulomb(key_in="charges", key_out="energy")
+    return AIMNet2Calculator(model, device="cpu")
+
+
+def _method_then_cutoff(calc, method=None):
+    if method is not None:
+        calc.set_lrcoulomb_method(method)
+    calc.set_lr_cutoff(9.0)
+
+
+@pytest.mark.parametrize(
+    ("make", "method", "change"),
+    [
+        *((_calc_with_embedded_coulomb, method, _method_then_cutoff) for method in ("simple", "dsf")),
+        *(
+            (lambda seed: _calc(seed, needs_coulomb=False), method, AIMNet2Calculator.set_lrcoulomb_method)
+            for method in ("ewald", "pme")
+        ),
+    ],
+)
+def test_coulomb_method_without_external_coulomb_must_match(make, method, change):
+    # The public coulomb_method is None here, but the method still switches a periodic input to DSF or requires a cell.
+    calcs = [make(1), make(1)]
+    ensemble = AIMNet2EnsembleCalculator(calcs)
+    if change is _method_then_cutoff:
+        change(calcs[0])
+    change(calcs[1], method)
+    assert [calc.coulomb_method for calc in calcs] == [None, None]
+    message = rf"set_lrcoulomb_method\(\) is None for member 0 .* '{method}' for member 1 .*on the ensemble"
+    with pytest.raises(ValueError, match=message):
+        ensemble({**_single(0), "cell": torch.eye(3) * 4.0})
+    with pytest.raises(ValueError, match=message):
+        AIMNet2EnsembleCalculator(calcs)
+    ensemble.set_lrcoulomb_method("simple")
+    assert ensemble(_single(0))["energy_std"].item() == 0
+
+
 def test_embedded_settings_of_torchscript_modules_must_match():
     class LRCoulomb(torch.nn.Module):  # legacy TorchScript files keep the class name and scalar attributes
         def __init__(self, dsf_alpha: float):

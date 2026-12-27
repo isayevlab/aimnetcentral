@@ -594,6 +594,8 @@ def _adjustable_settings(calc: AIMNet2Calculator) -> dict[str, Any]:
         "cutoff": calc.cutoff,
         "nb_threshold": calc.nb_threshold,
         "coulomb_method": calc.coulomb_method,
+        # Without an external Coulomb module coulomb_method is None, but this one still acts on periodic input.
+        "the method of set_lrcoulomb_method()": calc._coulomb_method,
         "coulomb_cutoff": calc.coulomb_cutoff,
         "dftd3_cutoff": calc.dftd3_cutoff,
         "cutoff_lr": calc.cutoff_lr,
