@@ -720,6 +720,12 @@ def _resolve_indexed_outputs(jit_model: nn.Module, config: dict) -> dict[str, tu
     # By class: D3TS may be named `d3bj` or `dftd3`, where the later check does not see it.
     if {"DFTD3", "D3TS"} <= set(archive_classes):
         raise ValueError(_DOUBLE_DISPERSION_MESSAGE)
+    if archive_classes.count("DFTD3") > 1:
+        # Only one set of D3 parameters is recorded, so the others would be dropped without a trace.
+        raise ValueError(
+            f"The archive has {archive_classes.count('DFTD3')} tabulated dispersion (DFTD3/D3BJ) outputs, "
+            "but a converted model records the parameters of one. Remove the others from the model."
+        )
     if len(children) != len(yaml_outputs):
         raise ValueError(
             f"The archive has {len(children)} unnamed outputs {archive_classes}, "
@@ -949,7 +955,10 @@ def load_v1_model(
         If the archive stores its outputs without names (``outputs.0``,
         ``outputs.1``, ...) and they do not match the YAML outputs in number,
         order, class, submodules or settings, or cannot be told apart.
-        If the model has both tabulated and learned dispersion.
+        If the archive has unnamed outputs with both tabulated and learned
+        dispersion, or with more than one tabulated dispersion output.
+        If a tabulated dispersion output is found next to a learned one named
+        ``d3ts``.
     TypeError
         If the archive stores its outputs without names and the YAML does not
         name them either.

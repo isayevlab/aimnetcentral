@@ -410,6 +410,15 @@ def test_indexed_archive_with_tabulated_and_learned_dispersion_raises(tmp_path, 
     assert not (tmp_path / "converted.pt").exists()
 
 
+def test_indexed_archive_with_two_tabulated_dispersion_outputs_raises(tmp_path):
+    # Only one set of D3 parameters fits in the metadata; the second term would vanish silently.
+    outputs = {**BASE, "dftd3": DFTD3, "d3bj": _module("DFTD3", s8=1.5, a1=0.4, a2=5.0, s6=1.0)}
+    archive, _ = _write_archive(tmp_path, outputs, indexed=True)
+    with pytest.raises(ValueError, match="2 tabulated dispersion"):
+        _convert(tmp_path, archive, outputs)
+    assert not (tmp_path / "converted.pt").exists()
+
+
 def test_indexed_archive_needs_named_yaml_outputs(tmp_path):
     archive, _ = _write_archive(tmp_path, BASE, indexed=True)
     with pytest.raises(TypeError, match="mapping of names"):
