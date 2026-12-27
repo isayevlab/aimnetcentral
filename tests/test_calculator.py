@@ -2940,3 +2940,389 @@ def test_scalar_charge_batched_cuda_mode1(compile_model):
     explicit = calc({"coord": coord, "numbers": numbers, "charge": [0.0, 0.0]}, forces=True)
     torch.testing.assert_close(shared["energy"], explicit["energy"], atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(shared["forces"], explicit["forces"], atol=1e-5, rtol=1e-5)
+
+
+# --- zero-padded input (#165) ---------------------------------------------------------------------------------------
+
+_PAD_SYSTEMS = (
+    # water, hydroxide, formaldehyde: different sizes and one net charge
+    ([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]], [8, 1, 1], 0.0),
+    ([[0.0, 0.0, 0.0], [0.97, 0.0, 0.0]], [8, 1], -1.0),
+    ([[0.0, 0.0, 0.0], [0.0, 0.0, 1.21], [0.0, 0.94, -0.59], [0.0, -0.94, -0.59]], [6, 8, 1, 1], 0.0),
+)
+_PAD_N = 6  # two or more pads per system
+_PAD_COORDS = {
+    "origin": [0.0, 0.0, 0.0],  # on top of the first real atom and of the other pads
+    "far": [40.0, 5.0, 5.0],
+    "nan": [float("nan")] * 3,
+}
+
+
+def _real_slots(n_real: int, where: str) -> list[int]:
+    if where == "tail":
+        return list(range(n_real))
+    if where == "head":
+        return list(range(_PAD_N - n_real, _PAD_N))
+    return [0, *range(1 + _PAD_N - n_real, _PAD_N)]  # interior
+
+
+def _single_input(index: int, device: str = "cpu") -> dict[str, torch.Tensor]:
+    coord, numbers, charge = _PAD_SYSTEMS[index]
+    return {
+        "coord": torch.tensor(coord, device=device),
+        "numbers": torch.tensor(numbers, device=device),
+        "charge": torch.tensor([charge], device=device),
+    }
+
+
+def _padded_batch(where: str = "tail", pads: str = "origin", device: str = "cpu"):
+    """A (B, 6, 3) batch of the three systems, and the rows that hold real atoms in each."""
+    coord = torch.tensor(_PAD_COORDS[pads]).repeat(len(_PAD_SYSTEMS), _PAD_N, 1)
+    numbers = torch.zeros(len(_PAD_SYSTEMS), _PAD_N, dtype=torch.long)
+    slots = [_real_slots(len(system[1]), where) for system in _PAD_SYSTEMS]
+    for row, (system, real) in enumerate(zip(_PAD_SYSTEMS, slots, strict=True)):
+        coord[row, real] = torch.tensor(system[0])
+        numbers[row, real] = torch.tensor(system[1])
+    charge = torch.tensor([system[2] for system in _PAD_SYSTEMS])
+    return {"coord": coord.to(device), "numbers": numbers.to(device), "charge": charge.to(device)}, slots
+
+
+def _flat_input(batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    n_systems, n_atoms = batch["numbers"].shape
+    mol_idx = torch.arange(n_systems, device=batch["numbers"].device).repeat_interleave(n_atoms)
+    flat = {"coord": batch["coord"].flatten(0, 1), "numbers": batch["numbers"].flatten(), "mol_idx": mol_idx}
+    return {**batch, **flat}
+
+
+def _two_waters_with_pads(mol_idx: list[int], charge=(0.0, 0.0), device: str = "cpu") -> dict[str, torch.Tensor]:
+    coord, numbers, _ = _PAD_SYSTEMS[0]
+    return {
+        "coord": torch.tensor([*coord, [0.0, 0.0, 0.0]] * 2, device=device),
+        "numbers": torch.tensor([*numbers, 0] * 2, device=device),
+        "mol_idx": torch.tensor(mol_idx, device=device),
+        "charge": torch.tensor(charge, device=device),
+    }
+
+
+def _assert_atoms(value: torch.Tensor, real: list[int], expected: torch.Tensor, atol: float = 2e-5) -> None:
+    """Real rows match ``expected`` and every other row is exactly zero."""
+    torch.testing.assert_close(value[real], expected, atol=atol, rtol=1e-6)
+    pads = [row for row in range(value.shape[0]) if row not in real]
+    assert torch.count_nonzero(value[pads]) == 0
+
+
+def _assert_hessian(value: torch.Tensor, real: list[int], expected: torch.Tensor, atol: float = 2e-4) -> None:
+    n_atoms = value.shape[0]
+    assert value.shape == (n_atoms, 3, n_atoms, 3)
+    torch.testing.assert_close(value[real][:, :, real], expected, atol=atol, rtol=1e-5)
+    pads = [row for row in range(n_atoms) if row not in real]
+    assert torch.count_nonzero(value[pads]) == 0
+    assert torch.count_nonzero(value[:, :, pads]) == 0
+
+
+@pytest.fixture(scope="module")
+def pad_calc():
+    """One CPU calculator shared by the padding tests, which also exercises reuse across layouts."""
+    return AIMNet2Calculator("aimnet2", device="cpu")
+
+
+@pytest.fixture(scope="module")
+def pad_reference(pad_calc):
+    return [pad_calc(_single_input(i), forces=True, hessian=True) for i in range(len(_PAD_SYSTEMS))]
+
+
+@pytest.mark.parametrize("where", ["head", "interior", "tail"])
+@pytest.mark.parametrize("pads", ["origin", "far", "nan"])
+def test_padded_batch_matches_single_structures(pad_calc, pad_reference, where, pads):
+    batch, slots = _padded_batch(where, pads)
+    for data, atom_shape in ((batch, (3, _PAD_N)), (_flat_input(batch), (3 * _PAD_N,))):
+        out = pad_calc(data, forces=True)
+        assert out["energy"].shape == (3,)
+        assert out["charges"].shape == atom_shape
+        assert out["forces"].shape == (*atom_shape, 3)
+        for i, (real, ref) in enumerate(zip(slots, pad_reference, strict=True)):
+            torch.testing.assert_close(out["energy"][i], ref["energy"][0], atol=1e-5, rtol=0)
+            _assert_atoms(out["charges"].reshape(3, _PAD_N)[i], real, ref["charges"])
+            _assert_atoms(out["forces"].reshape(3, _PAD_N, 3)[i], real, ref["forces"])
+    assert pad_calc._packed_layout is None
+
+
+@pytest.mark.parametrize("where", ["head", "interior", "tail"])
+def test_padded_single_structure_matches_unpadded(pad_calc, pad_reference, where):
+    batch, slots = _padded_batch(where, "far")
+    out = pad_calc({key: value[1] for key, value in batch.items()}, forces=True)
+    assert out["energy"].shape == (1,)
+    torch.testing.assert_close(out["energy"], pad_reference[1]["energy"], atol=1e-5, rtol=0)
+    _assert_atoms(out["charges"], slots[1], pad_reference[1]["charges"])
+    _assert_atoms(out["forces"], slots[1], pad_reference[1]["forces"])
+
+
+@pytest.mark.filterwarnings("ignore:Switching to DSF Coulomb")
+@pytest.mark.parametrize("shared_cell", [True, False])
+def test_padded_periodic_batch_matches_single_structures(pad_calc, shared_cell):
+    batch, slots = _padded_batch("interior", "origin")
+    cells = torch.eye(3) * torch.tensor([9.0, 10.0, 11.0]).view(3, 1, 1)
+    if shared_cell:
+        cells = cells[:1].repeat(3, 1, 1)
+    out = pad_calc({**batch, "cell": cells[0] if shared_cell else cells}, forces=True, stress=True)
+    assert out["stress"].shape == (3, 3, 3)
+    for i, real in enumerate(slots):
+        ref = pad_calc({**_single_input(i), "cell": cells[i]}, forces=True, stress=True)
+        torch.testing.assert_close(out["energy"][i], ref["energy"][0], atol=1e-5, rtol=0)
+        torch.testing.assert_close(out["stress"][i], ref["stress"], atol=1e-7, rtol=1e-5)
+        _assert_atoms(out["charges"][i], real, ref["charges"])
+        _assert_atoms(out["forces"][i], real, ref["forces"])
+
+
+@pytest.mark.parametrize("charge", [(0.0, 0.0), (0.0,)])
+@pytest.mark.parametrize("mol_idx", [[0, 0, 0, 0, 1, 1, 1, 0], [0, 0, 0, 1, 1, 1, 1, 1]])
+def test_flat_pads_may_carry_any_valid_system_index(pad_calc, pad_reference, mol_idx, charge):
+    """The last row may be a pad tagged system 0; it must not decide the system count."""
+    out = pad_calc(_two_waters_with_pads(mol_idx, charge), forces=True)
+    torch.testing.assert_close(out["energy"], pad_reference[0]["energy"].repeat(2), atol=1e-5, rtol=0)
+    _assert_atoms(out["charges"], [0, 1, 2, 4, 5, 6], pad_reference[0]["charges"].repeat(2))
+    _assert_atoms(out["forces"], [0, 1, 2, 4, 5, 6], pad_reference[0]["forces"].repeat(2, 1))
+
+
+@pytest.mark.parametrize(
+    ("mol_idx", "message"),
+    [
+        ([-1, 0, 0, 0, 1, 1, 1, 1], "nonnegative"),
+        ([0, 0, 0, -1, 1, 1, 1, 1], "nonnegative"),
+        ([0, 0, 0, 0, 1, 1, 1, 9], "out of range for 8 atoms"),
+        ([0, 0, 0, 0, 2, 2, 2, 2], "'charge' has 2 entries for 3 systems"),
+        ([1, 1, 1, 0, 0, 0, 0, 0], "ascending order"),
+        ([0, 0, 0, 0, 1, 1, 1], "one system index per atom"),
+    ],
+)
+def test_invalid_mol_idx_raises(pad_calc, mol_idx, message):
+    with pytest.raises(ValueError, match=message):
+        pad_calc(_two_waters_with_pads(mol_idx))
+
+
+def test_invalid_mol_idx_raises_for_unpadded_and_hessian_input(pad_calc):
+    data = _two_waters_with_pads([0, 0, 0, 0, 1, 1, 1, 1], charge=(0.0,))
+    real = data["numbers"] != 0
+    unpadded = {**data, "coord": data["coord"][real], "numbers": data["numbers"][real]}
+    with pytest.raises(ValueError, match="ascending order"):
+        pad_calc({**unpadded, "mol_idx": torch.tensor([1, 1, 1, 0, 0, 0])})
+    for bad in ([-1, 0, 0, 1, 1, 1], [0, 0, 0, 1, 1, 7]):
+        with pytest.raises(ValueError, match="mol_idx"):
+            pad_calc({**unpadded, "mol_idx": torch.tensor(bad)}, hessian=True)
+    with pytest.raises(ValueError, match="'cell' has 3 entries for 2 systems"):
+        pad_calc({**data, "cell": torch.eye(3).repeat(3, 1, 1) * 9})
+
+
+def test_padded_hessian_keeps_the_caller_layout(pad_calc, pad_reference):
+    batch, slots = _padded_batch("interior", "origin")
+    out = pad_calc(batch, hessian=True)
+    assert out["hessian"].shape == (3, _PAD_N, 3, _PAD_N, 3)
+    assert out["forces"].shape == (3, _PAD_N, 3)
+    flat = pad_calc(_flat_input(batch), hessian=True)
+    assert isinstance(flat["hessian"], list)
+    single = pad_calc({key: value[2] for key, value in batch.items()}, hessian=True)
+    _assert_hessian(single["hessian"], slots[2], pad_reference[2]["hessian"])
+    for i, real in enumerate(slots):
+        _assert_hessian(out["hessian"][i], real, pad_reference[i]["hessian"])
+        _assert_hessian(flat["hessian"][i], real, pad_reference[i]["hessian"])
+        _assert_atoms(out["forces"][i], real, pad_reference[i]["forces"])
+
+
+def test_padded_hvp_uses_the_caller_layout(pad_calc, pad_reference):
+    batch, slots = _padded_batch("interior", "far")
+    data = {key: value[2] for key, value in batch.items()}
+    real = slots[2]
+    n_real = len(real)
+    vectors = torch.randn(2, _PAD_N, 3, generator=torch.Generator().manual_seed(0))
+    pads = [row for row in range(_PAD_N) if row not in real]
+    vectors[:, pads] = float("nan")  # ignored
+    dense = pad_reference[2]["hessian"].reshape(3 * n_real, 3 * n_real)
+    products = pad_calc.hessian_vector_product(data, vectors)
+    assert products.shape == vectors.shape
+    for vector, product in zip(vectors, products, strict=True):
+        _assert_atoms(product, real, (dense @ vector[real].flatten()).view(n_real, 3), atol=2e-4)
+    assert pad_calc.hessian_vector_product(data, vectors[0]).shape == (_PAD_N, 3)
+    with pytest.raises(ValueError, match=r"trailing shape \(6, 3\)"):
+        pad_calc.hessian_vector_product(data, vectors[:, real])
+    assert pad_calc._packed_layout is None
+
+
+def test_padded_and_unpadded_calls_alternate(pad_calc, pad_reference):
+    """Nothing carries over between layouts, including after an error and from a larger system."""
+    batch, _ = _padded_batch("head", "origin")
+    first = pad_calc(batch, forces=True)
+    coord = torch.tensor(_PAD_SYSTEMS[0][0])
+    cluster = torch.cat([coord + torch.tensor([3.0 * i, 3.0 * j, 0.0]) for i in range(4) for j in range(4)])
+    large = {"coord": cluster, "numbers": torch.tensor([8, 1, 1] * 16), "charge": 0.0}
+    large_ref = AIMNet2Calculator("aimnet2", device="cpu")(large, forces=True)
+    for _ in range(2):
+        # same (B, N) as the padded batch, but every atom is real
+        waters = {
+            "coord": torch.cat([coord, coord + 4.0]).repeat(3, 1, 1),
+            "numbers": torch.tensor([[8, 1, 1] * 2] * 3),
+        }
+        full = pad_calc({**waters, "charge": 0.0}, forces=True)
+        assert full["forces"].shape == (3, 6, 3)
+        assert torch.count_nonzero(full["charges"]) == 18
+        out = pad_calc(large, forces=True)
+        torch.testing.assert_close(out["energy"], large_ref["energy"], atol=1e-5, rtol=0)
+        torch.testing.assert_close(out["forces"], large_ref["forces"], atol=2e-5, rtol=1e-6)
+        with pytest.raises(ValueError, match="nonnegative"):
+            pad_calc(_two_waters_with_pads([0, 0, 0, 0, 1, 1, 1, -1]))
+        single = pad_calc(_single_input(1), forces=True)
+        assert single["forces"].shape == (2, 3)
+        torch.testing.assert_close(single["energy"], pad_reference[1]["energy"], atol=1e-5, rtol=0)
+        again = pad_calc(batch, forces=True)
+        for key in first:
+            torch.testing.assert_close(again[key], first[key])
+
+
+@pytest.mark.filterwarnings("ignore:Switching to DSF Coulomb")
+def test_all_pad_structure_returns_zeros(pad_calc, pad_reference):
+    """Same contract as the dense CUDA path: zero outputs, whatever the charge, for any position in the batch."""
+    batch, slots = _padded_batch("tail", "origin")
+    keep = torch.tensor([0, 2])
+    data = {
+        "coord": torch.zeros(4, _PAD_N, 3).index_copy(0, torch.tensor([1, 2]), batch["coord"][keep]),
+        "numbers": torch.zeros(4, _PAD_N, dtype=torch.long).index_copy(0, torch.tensor([1, 2]), batch["numbers"][keep]),
+        "charge": torch.tensor([2.0, 0.0, 0.0, -1.0]),
+    }
+    flat = _flat_input(data)
+    for request in (data, flat):
+        out = pad_calc(request, forces=True)
+        assert out["energy"].shape == (4,)
+        assert out["energy"][[0, 3]].tolist() == [0.0, 0.0]
+        expected = torch.cat([pad_reference[0]["energy"], pad_reference[2]["energy"]])
+        torch.testing.assert_close(out["energy"][1:3], expected, atol=1e-5, rtol=0)
+        forces = out["forces"].reshape(4, _PAD_N, 3)
+        assert torch.count_nonzero(forces[[0, 3]]) == 0
+        _assert_atoms(forces[2], slots[2], pad_reference[2]["forces"])
+    # The placeholder's own cell is never used, even a singular one.
+    cell = torch.eye(3).repeat(4, 1, 1) * 9.0
+    cell[0] = 0.0
+    out = pad_calc({**data, "cell": cell}, stress=True)
+    assert out["stress"].shape == (4, 3, 3)
+    assert torch.count_nonzero(out["stress"][[0, 3]]) == 0
+    ref = pad_calc({**_single_input(2), "cell": cell[2]}, stress=True)
+    torch.testing.assert_close(out["stress"][2], ref["stress"], atol=1e-7, rtol=1e-5)
+
+
+def test_all_pad_input_matches_the_keys_and_dtypes_of_a_real_evaluation(pad_calc, pad_reference):
+    batch, slots = _padded_batch("tail", "origin")
+    empty = {**batch, "numbers": torch.zeros_like(batch["numbers"])}
+    real = pad_calc(batch, forces=True)
+    out = pad_calc(empty, forces=True)
+    assert {key: (value.shape, value.dtype) for key, value in out.items()} == {
+        key: (value.shape, value.dtype) for key, value in real.items()
+    }
+    assert all(torch.count_nonzero(value) == 0 for value in out.values())
+    # In a Hessian batch every structure is evaluated on its own; the result still stacks.
+    batch["numbers"][0] = 0
+    out = pad_calc(batch, hessian=True)
+    assert out["hessian"].shape == (3, _PAD_N, 3, _PAD_N, 3)
+    assert torch.count_nonzero(out["hessian"][0]) == 0
+    _assert_hessian(out["hessian"][1], slots[1], pad_reference[1]["hessian"])
+    single = {key: value[0] for key, value in batch.items()}
+    assert torch.count_nonzero(pad_calc.hessian_vector_product(single, torch.ones(_PAD_N, 3))) == 0
+
+
+def test_all_pad_structure_keeps_spin_charges():
+    calc = AIMNet2Calculator("aimnet2-nse", device="cpu")
+    batch, _ = _padded_batch("tail", "far")
+    data = {**batch, "mult": torch.ones(3)}
+    real = calc(data)
+    out = calc({**data, "numbers": torch.zeros_like(data["numbers"])})
+    assert out["spin_charges"].shape == real["spin_charges"].shape == (3, _PAD_N)
+    assert set(out) == set(real)
+
+
+def test_padded_batch_keeps_the_autograd_graph(pad_calc, pad_reference):
+    batch, slots = _padded_batch("interior", "nan")
+    coord = batch["coord"].requires_grad_(True)
+    energy = pad_calc({**batch, "coord": coord})["energy"].sum()
+    grad = torch.autograd.grad(energy, coord)[0]
+    for i, real in enumerate(slots):
+        _assert_atoms(-grad[i], real, pad_reference[i]["forces"])
+
+
+@pytest.fixture(scope="module")
+def pad_calc_cuda():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+    return AIMNet2Calculator("aimnet2", device="cuda", nb_threshold=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("where", ["head", "interior", "tail"])
+def test_padded_packed_path_matches_dense_path_cuda(pad_calc_cuda, where):
+    dense_calc = AIMNet2Calculator("aimnet2", device="cuda")
+    batch, _ = _padded_batch(where, "origin", "cuda")
+    batch["numbers"][1] = 0  # an all-pad structure that keeps its charge of -1
+    packed, dense = pad_calc_cuda(batch, forces=True), dense_calc(batch, forces=True)
+    assert set(packed) == set(dense)
+    for key in dense:
+        assert packed[key].dtype == dense[key].dtype
+        torch.testing.assert_close(packed[key], dense[key], atol=2e-5, rtol=1e-8)
+    assert packed["energy"][1] == dense["energy"][1] == 0
+
+
+@pytest.mark.gpu
+def test_padded_hessian_and_hvp_cuda(pad_calc_cuda):
+    batch, slots = _padded_batch("interior", "nan", "cuda")
+    out = pad_calc_cuda(batch, hessian=True)
+    assert out["hessian"].shape == (3, _PAD_N, 3, _PAD_N, 3)
+    for i, real in enumerate(slots):
+        _assert_hessian(out["hessian"][i], real, pad_calc_cuda(_single_input(i, "cuda"), hessian=True)["hessian"])
+    vector = torch.ones(_PAD_N, 3, device="cuda")
+    product = pad_calc_cuda.hessian_vector_product({key: value[2] for key, value in batch.items()}, vector)
+    torch.testing.assert_close(product, out["hessian"][2].sum((-1, -2)), atol=2e-4, rtol=1e-5)
+
+
+@pytest.mark.gpu
+def test_flat_pad_tagged_system_zero_cuda(pad_calc_cuda):
+    """This input used to trip a device-side assertion, after which every CUDA call in the process failed."""
+    out = pad_calc_cuda(_two_waters_with_pads([0, 0, 0, 0, 1, 1, 1, 0], device="cuda"), forces=True)
+    ref = pad_calc_cuda(_single_input(0, "cuda"), forces=True)
+    torch.testing.assert_close(out["energy"], ref["energy"].repeat(2), atol=1e-5, rtol=0)
+    _assert_atoms(out["forces"], [0, 1, 2, 4, 5, 6], ref["forces"].repeat(2, 1))
+    for bad in ([0, 0, 0, 0, 1, 1, 1, 9], [0, 0, 0, -1, 1, 1, 1, 1], [1, 1, 1, 0, 0, 0, 0, 0]):
+        with pytest.raises(ValueError, match="mol_idx"):
+            pad_calc_cuda(_two_waters_with_pads(bad, device="cuda"), forces=True)
+    torch.cuda.synchronize()
+    again = pad_calc_cuda(_single_input(0, "cuda"))
+    torch.testing.assert_close(again["energy"], ref["energy"], atol=1e-5, rtol=0)
+
+
+@pytest.mark.gpu
+def test_padded_input_with_static_cache_cuda():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+    calc = AIMNet2Calculator("aimnet2", device="cuda", cache_static=True)
+    batch, slots = _padded_batch("interior", "origin", "cuda")
+    padded = {key: value[2] for key, value in batch.items()}
+    full = _single_input(2, "cuda")
+    ref = calc(full, forces=True)
+    for _ in range(3):
+        out = calc(padded, forces=True)
+        torch.testing.assert_close(out["energy"], ref["energy"], atol=1e-5, rtol=0)
+        _assert_atoms(out["forces"], slots[2], ref["forces"])
+        torch.testing.assert_close(calc(full, forces=True)["forces"], ref["forces"], atol=2e-5, rtol=1e-6)
+
+
+@pytest.mark.gpu
+def test_padded_packed_request_warns_and_skips_cuda_graph(pad_calc_cuda):
+    calc = AIMNet2Calculator("aimnet2", device="cuda", nb_threshold=0, cuda_graph=True)
+    if calc._cuda_graph is None:
+        pytest.skip("CUDA graphs are not available in this environment")
+    batch, _ = _padded_batch("tail", "origin", "cuda")
+    ref = pad_calc_cuda(batch, forces=True)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        for _ in range(3):
+            out = calc(batch, forces=True)
+    messages = [str(w.message) for w in record if "CUDA-graph replay is not used" in str(w.message)]
+    assert len(messages) == 1
+    assert "zero-number padding atoms outside a dense batch" in messages[0]
+    assert calc._cuda_graph.captures == 0
+    for key in ref:
+        torch.testing.assert_close(out[key], ref[key], atol=2e-5, rtol=1e-8)
