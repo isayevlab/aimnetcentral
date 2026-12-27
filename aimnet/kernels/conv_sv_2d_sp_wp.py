@@ -76,9 +76,16 @@ _init_warp_quietly()
 
 
 def _get_stream(device: torch.device):
-    """Get the Warp stream for the given device."""
+    """Get the Warp stream for the given device.
+
+    Warp's current stream is returned when it already is PyTorch's current stream. A new wrapper of that stream
+    would, when released, make Warp forget the stream, and with it a CUDA-graph capture in progress on it."""
     if device.type == "cuda":
-        return wp.stream_from_torch(torch.cuda.current_stream(device))
+        torch_stream = torch.cuda.current_stream(device)
+        current = wp.get_stream(wp.device_from_torch(device))
+        if current.cuda_stream == torch_stream.cuda_stream:
+            return current
+        return wp.stream_from_torch(torch_stream)
     return None
 
 
