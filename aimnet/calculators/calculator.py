@@ -4,7 +4,7 @@ import warnings
 import weakref
 from collections.abc import Callable, Collection, Mapping
 from types import MappingProxyType
-from typing import Any, ClassVar, Literal, Self, cast
+from typing import Any, ClassVar, Literal, NamedTuple, Self, cast
 
 import torch
 from torch import Tensor, nn
@@ -44,8 +44,43 @@ _SENTINEL = object()
 _sum_optional_tensor = derivatives.sum_optional_tensor
 _combine_external_terms = derivatives.combine_external_terms
 
+_UNSORTED_MOL_IDX = (
+    "mol_idx must list the atoms system by system in ascending order, for example [0, 0, 0, 1, 1]; "
+    "sort the atoms by system first."
+)
+
 # Per-atom outputs of the message-passing network that extract_features returns.
 _FEATURE_KEYS = ("aim", "charges", "spin_charges")
+
+
+class _PackedLayout(NamedTuple):
+    """Where the real atoms of a zero-padded input sit in the caller's layout.
+
+    ``mol_flatten`` evaluates only the real atoms of a padded input;
+    ``mol_unflatten`` uses this record to put the results back.
+    """
+
+    shape: torch.Size  # the caller's ``numbers`` shape, (N,) or (B, N)
+    real: Tensor  # indices of the real atoms in the flattened caller layout, ascending
+    n_systems: int  # systems in the caller's input, including those made only of padding
+    occupied: Tensor | None  # caller indices of the systems with real atoms; None when all have some
+
+    def expand_atoms(self, value: Tensor) -> Tensor:
+        """Per-atom values in the caller's layout, zero at padding (differentiable)."""
+        full = value.new_zeros((self.shape.numel(), *value.shape[1:])).index_copy(0, self.real, value)
+        return full.reshape(*self.shape, *value.shape[1:])
+
+    def expand_systems(self, value: Tensor) -> Tensor:
+        """Per-system values for every caller system, zero where a system has no real atom."""
+        if self.occupied is None:
+            return value
+        return value.new_zeros((self.n_systems, *value.shape[1:])).index_copy(0, self.occupied, value)
+
+    def expand_hessian(self, value: Tensor) -> Tensor:
+        """``(R, 3, R, 3)`` over real atoms to ``(N, 3, N, 3)``, zero rows and columns at padding."""
+        n_atoms, n_real = self.shape.numel(), self.real.numel()
+        rows = value.new_zeros((n_atoms, 3, n_real, 3)).index_copy(0, self.real, value)
+        return rows.new_zeros((n_atoms, 3, n_atoms, 3)).index_copy(2, self.real, rows)
 
 
 def _build_short_range_nbmat(calc: Any, data: dict[str, Tensor]) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
@@ -174,8 +209,9 @@ class AIMNet2Calculator:
         ``coord``/``numbers``/``charge`` (and optionally ``mult``) input
         repeats a layout (same species, charges and shape), a static-layout
         engine is captured once and then replayed, with the same outputs as
-        the regular path. Dense batches may include zero-number padding atoms.
-        Other inputs (``cell``, ``mol_idx``, ``nbmat``, input tensors
+        the regular path. Dense batches (``B > 1``, at most ``nb_threshold``
+        atoms per structure) may include zero-number padding atoms; other
+        padded inputs and other input keys (``cell``, ``mol_idx``, ``nbmat``, input tensors
         requiring grad), Hessian and stress requests, and unsupported models
         use the regular path. Default is ``False``; pass ``True`` to opt in.
         Explicit ``None`` instead reads ``AIMNET_CUDA_GRAPH`` (enabled only
@@ -442,6 +478,8 @@ class AIMNet2Calculator:
 
         # indicator if input was flattened
         self._batch: int | None = None
+        # caller layout of a zero-padded input that was packed to its real atoms
+        self._packed_layout: _PackedLayout | None = None
         self._max_mol_size: int = 0
         self._static_input_cache_key: tuple[Any, ...] | None = None
         self._static_input_cache_refs: tuple[Any, Any] | None = None
@@ -1151,6 +1189,15 @@ class AIMNet2Calculator:
         (B, N, 3) yields values with a new leading batch dim (stacked), while a
         multi-molecule ``mol_idx`` input yields a per-molecule ``list[Tensor]``
         for each key (molecules are independent and generally ragged).
+
+        Atoms with ``numbers == 0`` are padding. They may sit anywhere in a
+        structure, with any coordinates, and never affect the real atoms.
+        Every per-atom output keeps the caller's layout with zeros at padding,
+        including the Hessian: ``(N, 3, N, 3)`` with zero rows and columns for
+        one structure, stacked ``(B, N, 3, N, 3)`` for a padded batch. A
+        structure made only of padding returns zeros, whatever its charge.
+        This differs from an explicit ``(B, N, M)`` ``nbmat`` (mode 2), whose
+        Hessians cover the real atoms only.
         """
         graphs = getattr(self, "_cuda_graph", None)
         if graphs is not None:
@@ -1188,6 +1235,8 @@ class AIMNet2Calculator:
         self._pbc_coulomb_restore = None
         try:
             data = self.prepare_input(data, hessian=hessian)
+            if self._packed_empty:
+                return self._empty_output(data, forces=forces, stress=stress, hessian=hessian)
 
             if hessian and "mol_idx" in data and data["mol_idx"][-1] > 0:
                 raise NotImplementedError(
@@ -1198,6 +1247,7 @@ class AIMNet2Calculator:
             data = self.process_output(data)
             return data
         finally:
+            self._packed_layout = None
             restore = self._pbc_coulomb_restore
             if restore is not None:
                 self._pbc_coulomb_restore = None
@@ -1619,7 +1669,8 @@ class AIMNet2Calculator:
                 "in the input data. Provide a (3,3) or (B,3,3) cell tensor, or switch "
                 "to a non-periodic method via set_lrcoulomb_method('simple' | 'dsf')."
             )
-        if data["coord"].ndim == 2:
+        # Nothing to build when the whole input is padding; the caller returns zeros.
+        if data["coord"].ndim == 2 and not self._packed_empty:
             self._warn_deterministic_packed()
             # Skip neighbor list calculation if already provided
             if "nbmat" not in data:
@@ -1855,8 +1906,11 @@ class AIMNet2Calculator:
             return self._split_batch_dim(data, int(coord.shape[0]))
         if coord.ndim == 2 and data.get("mol_idx") is not None:
             mol_idx = torch.as_tensor(data["mol_idx"])
-            if mol_idx.numel() and int(mol_idx.max()) > 0:
-                return self._split_mol_idx(data, mol_idx)
+            if mol_idx.numel():
+                lowest, highest = torch.stack(torch.aminmax(mol_idx)).tolist()
+                n_charges = torch.as_tensor(data.get("charge", 0.0)).numel()
+                if self._count_systems(int(lowest), int(highest), coord.shape[0], n_charges) > 1:
+                    return self._split_mol_idx(data, mol_idx)
         return None
 
     @staticmethod
@@ -1992,6 +2046,7 @@ class AIMNet2Calculator:
         """Snapshot mutable calculator state touched by nested eval-style calls."""
         shallow_attrs = (
             "_batch",
+            "_packed_layout",
             "_max_mol_size",
             "_static_input_cache_key",
             "_static_input_cache_refs",
@@ -2162,10 +2217,144 @@ class AIMNet2Calculator:
         """
         return hessian or self.nb_threshold < n_atoms or torch.device(self.device).type == "cpu" or periodic
 
+    @staticmethod
+    def _count_systems(lowest: int, highest: int, n_rows: int, n_charges: int) -> int:
+        """Number of systems for the extreme ``mol_idx`` values; raise if they cannot index systems.
+
+        Every tagged row counts, padding included, so a trailing system made
+        only of padding keeps its place in the per-system inputs and outputs.
+        """
+        if lowest < 0:
+            raise ValueError(f"mol_idx must contain nonnegative system indices; got {lowest}.")
+        n_systems = highest + 1
+        if n_systems > n_rows and n_charges != n_systems:
+            raise ValueError(f"mol_idx refers to system {highest}, which is out of range for {n_rows} atoms.")
+        return n_systems
+
+    def _read_mol_idx(self, data: dict[str, Tensor]) -> tuple[int, bool]:
+        """Validate a flat ``mol_idx``; return the system count and whether the input has padding.
+
+        All checks share one host read, before anything is indexed by
+        ``mol_idx``: an out-of-range index on CUDA is a device-side assertion
+        that makes the process unusable.
+        """
+        numbers, mol_idx = data["numbers"], data["mol_idx"]
+        if mol_idx.shape != numbers.shape or not mol_idx.numel():
+            raise ValueError(
+                f"mol_idx must contain one system index per atom; got shape {tuple(mol_idx.shape)} "
+                f"for numbers of shape {tuple(numbers.shape)}."
+            )
+        lowest, highest = torch.aminmax(mol_idx)
+        ascending = (mol_idx[1:] >= mol_idx[:-1]).all()
+        checks = torch.stack((lowest, highest, ascending.to(lowest.dtype), numbers.eq(0).any().to(lowest.dtype)))
+        low, high, is_ascending, padded = checks.tolist()
+        n_systems = self._count_systems(low, high, numbers.numel(), data["charge"].shape[0])
+        # Padding rows may carry any valid index; the real atoms of a padded
+        # input are checked once they are packed.
+        if not padded and not is_ascending:
+            raise ValueError(_UNSORTED_MOL_IDX)
+        return n_systems, bool(padded)
+
+    @staticmethod
+    def _check_cell_count(data: dict[str, Tensor], n_systems: int) -> None:
+        """Raise when per-system cells do not match the systems, before any lookup by system."""
+        cell = data.get("cell")
+        if cell is not None and cell.ndim == 3 and cell.shape[0] not in (1, n_systems):
+            raise ValueError(
+                f"'cell' has {cell.shape[0]} entries for {n_systems} systems; "
+                "cell must contain one matrix per system or a single shared one."
+            )
+
+    @staticmethod
+    def _has_padding(data: dict[str, Tensor]) -> bool:
+        """Whether any atom is zero-number padding.
+
+        One host read, offset by ``pad_input`` no longer making one. Skipped
+        when ``_prepare_input`` already found every atom real.
+        """
+        return "_inference_atoms_per_system" not in data and bool(data["numbers"].eq(0).any())
+
+    def _pack_real_atoms(self, data: dict[str, Tensor], n_systems: int) -> None:
+        """Reduce a zero-padded input to its real atoms, in place, and record how to undo it.
+
+        The flat mode-1 layout reserves only its final row for padding, so any
+        other padding atom would join neighbor lists and charge equilibration
+        as a real one. Rows stay sorted by system. Systems without real atoms
+        are left out, with their charge, multiplicity, cell and pbc, because
+        the model sizes per-system sums from the atoms it receives; they come
+        back as zeros. Per-system inputs must already have ``n_systems`` entries.
+        """
+        numbers = data["numbers"]
+        real = numbers.ne(0).flatten().nonzero().squeeze(-1)
+        if numbers.ndim == 2:
+            mol_idx = torch.div(real, numbers.shape[1], rounding_mode="floor")
+        else:
+            mol_idx = data["mol_idx"].index_select(0, real).to(torch.long)
+        sizes = torch.zeros(n_systems, dtype=torch.long, device=real.device)
+        sizes.scatter_add_(0, mol_idx, torch.ones_like(mol_idx))
+        has_atoms = sizes > 0
+        ascending = (mol_idx[1:] >= mol_idx[:-1]).all()
+        largest, all_occupied, is_ascending = torch.stack((sizes.max(), has_atoms.all(), ascending)).tolist()
+        if not is_ascending:
+            raise ValueError(_UNSORTED_MOL_IDX)
+        occupied: Tensor | None = None
+        if not all_occupied:
+            occupied = has_atoms.nonzero().squeeze(-1)
+            mol_idx = (has_atoms.cumsum(0) - 1).index_select(0, mol_idx)
+            for key, batched_ndim in (("charge", 1), ("mult", 1), ("cell", 3), ("pbc", 2)):
+                value = data.get(key)
+                if value is not None and value.ndim == batched_ndim and value.shape[0] == n_systems:
+                    data[key] = value.index_select(0, occupied)
+        for key in self.atom_feature_keys:
+            if key in data:
+                value = data[key]
+                data[key] = (value.flatten(0, 1) if numbers.ndim == 2 else value).index_select(0, real)
+        # Without a primary nbmat the calculator builds every list itself. Drop
+        # stray ones, which index the unpacked rows.
+        for suffix in nbops.NBMAT_SUFFIXES:
+            data.pop(f"nbmat{suffix}", None)
+            data.pop(f"shifts{suffix}", None)
+        data["mol_idx"] = mol_idx
+        self._batch = None
+        self._max_mol_size = int(largest)
+        self._packed_layout = _PackedLayout(numbers.shape, real, n_systems, occupied)
+
+    @property
+    def _packed_empty(self) -> bool:
+        """Whether the prepared input has no real atom at all."""
+        layout = self._packed_layout
+        return layout is not None and layout.real.numel() == 0
+
+    def _empty_output(self, data: dict[str, Tensor], *, forces: bool, stress: bool, hessian: bool) -> dict[str, Tensor]:
+        """Zero outputs for an input made only of padding, with the keys and dtypes of a real evaluation."""
+        layout = self._packed_layout
+        assert layout is not None
+        coord = data["coord"]
+        out = {
+            "charges": coord.new_zeros(layout.shape),
+            "energy": coord.new_zeros(layout.n_systems, dtype=torch.float64),
+        }
+        if self.is_nse:
+            out["spin_charges"] = coord.new_zeros(layout.shape)
+        if forces or hessian:
+            out["forces"] = coord.new_zeros((*layout.shape, 3))
+        if stress:
+            cell = data.get("cell")
+            assert cell is not None, "Stress calculation requires cell"
+            out["stress"] = cell.new_zeros((3, 3) if cell.ndim == 2 else (layout.n_systems, 3, 3))
+        if hessian:
+            n_atoms = layout.shape.numel()
+            out["hessian"] = coord.new_zeros((n_atoms, 3, n_atoms, 3))
+        return self.keep_only(out)
+
     def mol_flatten(self, data: dict[str, Tensor], *, hessian: bool = False) -> dict[str, Tensor]:
         """Flatten the input data for multiple molecules.
         Will not flatten for batched input and molecule size below threshold.
+        Zero-number padding is dropped from flattened input, unless the caller
+        supplies ``nbmat``; ``mol_unflatten`` restores the caller's layout.
         """
+        self._packed_layout = None
+        builds_nbmat = data.get("nbmat") is None
         ndim = data["coord"].ndim
         explicit_mode2 = data.get("nbmat") is not None and data["nbmat"].ndim == 3
         if explicit_mode2:
@@ -2175,10 +2364,18 @@ class AIMNet2Calculator:
             return data
         if ndim == 2:
             self._batch = None
+            padded = False
             if "mol_idx" not in data:
                 data["mol_idx"] = torch.zeros(data["coord"].shape[0], dtype=torch.long, device=self.device)
                 self._max_mol_size = data["coord"].shape[0]
                 n_systems = 1
+                padded = builds_nbmat and self._has_padding(data)
+            elif builds_nbmat:
+                n_systems, padded = self._read_mol_idx(data)
+                if n_systems == 1:
+                    self._max_mol_size = len(data["mol_idx"])
+                elif not padded:
+                    self._max_mol_size = data["mol_idx"].unique(return_counts=True)[1].max().item()
             elif data["mol_idx"][-1] == 0:
                 self._max_mol_size = len(data["mol_idx"])
                 n_systems = 1
@@ -2186,16 +2383,26 @@ class AIMNet2Calculator:
                 self._max_mol_size = data["mol_idx"].unique(return_counts=True)[1].max().item()
                 n_systems = int(data["mol_idx"].max().item()) + 1
             self._broadcast_per_system(data, n_systems)
+            if builds_nbmat:
+                self._check_cell_count(data, n_systems)
             self._broadcast_cell(data, n_systems)
+            if padded:
+                self._pack_real_atoms(data, n_systems)
 
         elif ndim == 3:
             B, N = data["coord"].shape[:2]
             self._broadcast_per_system(data, B)
             if hessian and B != 1:
                 raise NotImplementedError("Hessian calculation is not supported for batched inputs with B > 1")
+            self._max_mol_size = N
             if self._flattens_batch(N, periodic=data.get("cell") is not None, hessian=hessian):
-                self._batch = B
+                if builds_nbmat:
+                    self._check_cell_count(data, B)
                 self._broadcast_cell(data, B)
+                if builds_nbmat and self._has_padding(data):
+                    self._pack_real_atoms(data, B)
+                    return data
+                self._batch = B
                 data["mol_idx"] = torch.repeat_interleave(
                     torch.arange(0, B, device=self.device), torch.full((B,), N, device=self.device)
                 )
@@ -2204,10 +2411,19 @@ class AIMNet2Calculator:
                         data[k] = v.flatten(0, 1)
             else:
                 self._batch = None
-            self._max_mol_size = N
         return data
 
     def mol_unflatten(self, data: dict[str, Tensor], batch=None) -> dict[str, Tensor]:
+        layout = self._packed_layout
+        if batch is None and layout is not None:
+            for k, v in data.items():
+                if k in self.atom_feature_keys:
+                    data[k] = layout.expand_atoms(v)
+                elif k in ("energy", "stress"):
+                    data[k] = layout.expand_systems(v)
+                elif k == "hessian":
+                    data[k] = layout.expand_hessian(v)
+            return data
         batch = batch if batch is not None else self._batch
         if batch is not None:
             for k, v in data.items():
@@ -2385,7 +2601,11 @@ class AIMNet2Calculator:
 
     def pad_input(self, data: dict[str, Tensor]) -> dict[str, Tensor]:
         N = data["nbmat"].shape[0]
-        data["mol_idx"] = maybe_pad_dim0(data["mol_idx"], N, value=data["mol_idx"][-1].item())
+        mol_idx = data["mol_idx"]
+        if mol_idx.shape[0] != N:
+            # The dummy row joins the last system, without a host read of its index.
+            assert mol_idx.shape[0] == N - 1, "Invalid shape"
+            data["mol_idx"] = torch.cat((mol_idx, mol_idx[-1:]))
         for k in ("coord", "numbers"):
             if k in data:
                 data[k] = maybe_pad_dim0(data[k], N)
@@ -2456,7 +2676,9 @@ class AIMNet2Calculator:
             batch (``B == 1``) counts as one structure. Batched (``B > 1``) or
             multi-molecule ``mol_idx`` inputs are not supported.
         vectors : Tensor
-            Direction(s), shape ``(N, 3)`` or ``(K, N, 3)`` over the real atoms.
+            Direction(s), shape ``(N, 3)`` or ``(K, N, 3)``, one row per input
+            atom. Rows of zero-number padding are ignored. A singleton mode-2
+            batch takes its real atoms only.
         eps : float, optional
             Deprecated and unused since the PME energy-graph migration (every
             backend's product is exact reverse-mode autograd). Passing any
@@ -2469,7 +2691,8 @@ class AIMNet2Calculator:
         Returns
         -------
         Tensor
-            ``H @ v``, shape ``(N, 3)`` or ``(K, N, 3)``, matching ``vectors``.
+            ``H @ v``, shape ``(N, 3)`` or ``(K, N, 3)``, matching ``vectors``,
+            with zeros at padding atoms.
 
         Notes
         -----
@@ -2547,6 +2770,11 @@ class AIMNet2Calculator:
             self._pbc_coulomb_restore = None
         return result
 
+    @staticmethod
+    def _check_hvp_vectors(vectors: Tensor, n_atoms: int) -> None:
+        if vectors.shape[-2:] != (n_atoms, 3):
+            raise ValueError(f"vectors must have trailing shape ({n_atoms}, 3); got {tuple(vectors.shape)}")
+
     def _hessian_vector_product_impl(self, data: dict[str, Any], vectors: Tensor, *, create_graph: bool) -> Tensor:
         """Core HVP computation; instance-state snapshot/restore is handled by
         :meth:`hessian_vector_product`. See that method for the contract."""
@@ -2555,6 +2783,13 @@ class AIMNet2Calculator:
         # WITHOUT the dense Hessian assembly. Keep it in sync if the main
         # forward path changes.
         prepared = self.prepare_input(data, hessian=True)
+        layout = self._packed_layout
+        if self._packed_empty:
+            assert layout is not None
+            vecs = torch.as_tensor(vectors, device=prepared["coord"].device)
+            self._check_hvp_vectors(vecs, layout.shape.numel())
+            periodic = self._coulomb_method in ("ewald", "pme")
+            return torch.zeros_like(vecs, dtype=torch.float64 if periodic else prepared["coord"].dtype)
         if "mol_idx" in prepared and prepared["mol_idx"][-1] > 0:
             raise NotImplementedError("hessian_vector_product supports a single structure only.")
         prepared = self.set_grad_tensors(prepared, forces=True, hessian=True)
@@ -2615,8 +2850,9 @@ class AIMNet2Calculator:
         single = vecs.ndim == 2
         if single:
             vecs = vecs.unsqueeze(0)
-        if vecs.shape[-2:] != (n_real, 3):
-            raise ValueError(f"vectors must have trailing shape ({n_real}, 3); got {tuple(vecs.shape)}")
+        self._check_hvp_vectors(vecs, n_real if layout is None else layout.shape.numel())
+        if layout is not None:
+            vecs = vecs.index_select(-2, layout.real)
 
         outs = []
         for k in range(vecs.shape[0]):
@@ -2639,6 +2875,8 @@ class AIMNet2Calculator:
                 # documented float64 return contract for periodic systems
                 # (established by the former FD block).
                 hv = hv.to(torch.float64)
+            if layout is not None:
+                hv = hv.new_zeros((layout.shape.numel(), 3)).index_copy(0, layout.real, hv)
             outs.append(hv)
         result = torch.stack(outs, 0)
         return result[0] if single else result
