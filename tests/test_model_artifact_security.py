@@ -230,6 +230,8 @@ def test_default_import_paths_are_role_specific() -> None:
         ("aimnet.modules.Output", "class"),
         ("aimnet.modules.Quadrupole", "class"),
         ("aimnet.modules.SRCoulomb", "class"),
+        ("aimnet.modules.SRRep", "class"),
+        ("aimnet.modules.core.SRRep", "class"),
         ("torch.nn.GELU", "activation"),
         ("torch.nn.init.xavier_normal_", "initializer"),
     ],

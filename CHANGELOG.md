@@ -9,6 +9,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - Supported per-atom feature inference through `AIMNet2Calculator.extract_features`, with atom-aligned embeddings, equilibrated partial charges, spin charges for spin-polarized models, and explicit padding masks. It shares the ordinary model's message-passing computation while skipping output heads, external physics, and long-range neighbor lists. The model-level `forward_features` interface retains autograd support. Legacy TorchScript models, and models whose output heads overwrite a feature, fail explicitly ([#163](https://github.com/isayevlab/aimnetcentral/issues/163)).
+- `SRRep`, the GFN1-style short-range repulsion module, is now exported from `aimnet.modules`, and both `aimnet.modules.SRRep` and `aimnet.modules.core.SRRep` are in the default model import allowlist. Models that use it, such as a converted AQuaRef checkpoint, can be described with the conventional `aimnet.modules.<Class>` path and load without a `model_import_paths` override ([#162](https://github.com/isayevlab/aimnetcentral/issues/162)).
+
+### Changed
+
+- `SRRep` now raises `ValueError` for an unrecognized `cutoff_fn`. The accepted values are `none`, `exp_cutoff` and `cosine_cutoff`; before, any other string, for example `exp`, silently disabled the cutoff ([#162](https://github.com/isayevlab/aimnetcentral/issues/162)).
 
 ### Fixed
 

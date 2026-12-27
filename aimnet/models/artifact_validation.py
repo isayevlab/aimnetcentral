@@ -32,8 +32,10 @@ from aimnet.models.utils import has_d3ts_in_config
 #         below, added for `DispParam`'s `ptfile` kwarg) rather than kept out
 #         of the allowlist entirely, since the class itself is still needed.
 #   (iii) It is referenced by a released first-party artifact's `model_yaml`,
-#         or is required to satisfy an artifact-schema capability flag (e.g.
-#         `has_embedded_d3ts`).
+#         is required to satisfy an artifact-schema capability flag (e.g.
+#         `has_embedded_d3ts`), or is needed to load the converted form of a
+#         published legacy AIMNet2 checkpoint that this package's own
+#         converter produces (e.g. `SRRep` for the AQuaRef model).
 #   (iv)  It is simultaneously pinned in `_FROZEN_CLASS_PATHS`
 #         (tests/test_serialization_abi.py), enforced by
 #         `test_default_class_import_paths_are_frozen`: trusted implies
@@ -52,6 +54,12 @@ _DEFAULT_CLASS_IMPORT_PATHS = frozenset({
     "aimnet.modules.Output",
     "aimnet.modules.Quadrupole",
     "aimnet.modules.SRCoulomb",
+    # GFN1-style short-range repulsion, used by the published AQuaRef
+    # checkpoint. Both spellings are trusted: the barrel path is the
+    # conventional one, and artifacts converted before the class was
+    # re-exported from aimnet.modules carry the submodule path.
+    "aimnet.modules.SRRep",
+    "aimnet.modules.core.SRRep",
     # Embedded-dispersion modules. Both are first-party nn.Modules in
     # aimnet/modules/lr.py and both are referenced by first-party solvation
     # artifacts with embedded dispersion, which cannot load without them.

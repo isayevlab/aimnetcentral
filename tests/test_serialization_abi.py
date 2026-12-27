@@ -73,6 +73,10 @@ _FROZEN_CLASS_PATHS = (
     "aimnet.modules.SRCoulomb",
     "aimnet.modules.Dipole",
     "aimnet.modules.Quadrupole",
+    # Short-range repulsion of the converted AQuaRef checkpoint. Converted
+    # artifacts exist with the submodule spelling, so both must keep resolving.
+    "aimnet.modules.SRRep",
+    "aimnet.modules.core.SRRep",
     # Referenced by the shipped model definition YAMLs (aimnet/models/*.yaml)
     # and string-matched by the loader machinery: aimnet/models/utils.py
     # rewrites LRCoulomb/DFTD3 to SRCoulomb and detects D3TS by class name;
@@ -227,6 +231,8 @@ def test_allowed_model_import_paths_are_shared_and_immutable():
         "aimnet.modules.Output",
         "aimnet.modules.Quadrupole",
         "aimnet.modules.SRCoulomb",
+        "aimnet.modules.SRRep",
+        "aimnet.modules.core.SRRep",
         # Embedded-dispersion modules referenced by first-party solvation
         # artifacts. D3TS was already in _FROZEN_CLASS_PATHS above --
         # the serialization ABI knew released checkpoints reference it while
@@ -251,6 +257,34 @@ def test_allowed_model_import_paths_are_shared_and_immutable():
 def test_allowed_model_import_paths_cover_exact_torch_paths():
     validate_model_yaml("activation_fn: torch.nn.GELU")
     validate_model_yaml("weight_init_fn: torch.nn.init.xavier_normal_")
+
+
+@pytest.mark.parametrize("path", ["aimnet.modules.SRRep", "aimnet.modules.core.SRRep"])
+def test_allowed_model_import_paths_cover_srrep(path):
+    """Both SRRep spellings validate as a model class and build the same class."""
+    from aimnet.modules import SRRep
+    from aimnet.modules.core import SRRep as CoreSRRep
+
+    assert SRRep is CoreSRRep
+    validate_model_yaml(f"class: {path}\nkwargs:\n  key_out: energy\n  cutoff_fn: exp_cutoff\n  rc: 2.2\n")
+    module = config.build_module({"class": path, "kwargs": {"key_out": "energy", "cutoff_fn": "exp_cutoff", "rc": 2.2}})
+    assert isinstance(module, SRRep)
+
+
+@pytest.mark.parametrize("cutoff_fn", ["exp", "cosine", "typo", None])
+def test_srrep_rejects_unknown_cutoff_fn(cutoff_fn):
+    """An unrecognized switching function must not silently mean "no cutoff"."""
+    from aimnet.modules import SRRep
+
+    with pytest.raises(ValueError, match="Unknown cutoff_fn"):
+        SRRep(key_out="energy", cutoff_fn=cutoff_fn, rc=2.2)
+
+
+@pytest.mark.parametrize("cutoff_fn", ["none", "exp_cutoff", "cosine_cutoff"])
+def test_srrep_accepts_known_cutoff_fn(cutoff_fn):
+    from aimnet.modules import SRRep
+
+    assert SRRep(key_out="energy", cutoff_fn=cutoff_fn, rc=2.2).cutoff_fn == cutoff_fn
 
 
 def test_registry_allowlist_is_role_specific():

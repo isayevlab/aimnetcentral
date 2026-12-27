@@ -339,6 +339,11 @@ ALLOWED_MODEL_IMPORT_PATHS = frozenset({
     "aimnet.modules.Output",
     "aimnet.modules.Quadrupole",
     "aimnet.modules.SRCoulomb",
+    "aimnet.modules.SRRep",
+    "aimnet.modules.core.SRRep",
+    "aimnet.modules.D3TS",
+    "aimnet.modules.lr.D3TS",
+    "aimnet.modules.lr.DispParam",
     "torch.nn.GELU",
     "torch.nn.init.xavier_normal_",
 })
