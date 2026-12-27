@@ -19,6 +19,8 @@ _REQUIRES_TWO = "An ensemble needs at least two members to measure disagreement"
 _ELEMENTWISE_STD = ("energy", "charges", "spin_charges")
 _EMBEDDED_LR_CLASSES = frozenset({"LRCoulomb", "SRCoulomb", "DFTD3", "D3TS"})
 _EMBEDDED_LR_ATTRIBUTES = (
+    "key_in",
+    "key_out",
     "method",
     "rc",
     "envelope",
@@ -542,6 +544,7 @@ def _adjustable_settings(calc: AIMNet2Calculator) -> dict[str, Any]:
         "dftd3_cutoff": calc.dftd3_cutoff,
         "cutoff_lr": calc.cutoff_lr,
         "dsf_alpha": None,
+        "dsf_rc": None,
         "ewald_accuracy": None,
         "DFT-D3 parameters (s6, s8, a1, a2)": None,
         "DFT-D3 smoothing range": None,
@@ -549,6 +552,8 @@ def _adjustable_settings(calc: AIMNet2Calculator) -> dict[str, Any]:
     coulomb, dispersion = calc.external_coulomb, calc.external_dftd3
     if coulomb is not None and coulomb.method == "dsf":
         settings["dsf_alpha"] = coulomb.dsf_alpha
+        # The radius in the energy; coulomb_cutoff is that of the neighbor list, and set_lr_cutoff() changes only it.
+        settings["dsf_rc"] = coulomb.dsf_rc
     if coulomb is not None and coulomb.method in ("ewald", "pme"):
         settings["ewald_accuracy"] = coulomb.ewald_accuracy
     if dispersion is not None:

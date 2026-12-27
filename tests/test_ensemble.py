@@ -701,6 +701,15 @@ def test_closed_shell_and_spin_polarized_members_raise():
         AIMNet2EnsembleCalculator([_calc(1), _calc(2, channels=2)])
 
 
+# The default radius and envelope, but the external module then adds the full Coulomb energy.
+SR_EMBEDDED = {
+    "coulomb_mode": "sr_embedded",
+    "coulomb_sr_rc": 4.6,
+    "coulomb_sr_envelope": "exp",
+    "has_embedded_lr": True,
+}
+
+
 def _dispersion(seed, **params):
     return _calc(seed, needs_dispersion=True, d3_params={**D3_PARAMS, **params})
 
@@ -712,8 +721,13 @@ def _dispersion(seed, **params):
         (lambda: [_calc(1), _calc(2, options={"nb_threshold": 5})], "nb_threshold"),
         (lambda: [_calc(1), _calc(2, needs_coulomb=False)], "external Coulomb short-range part"),
         (lambda: [_calc(1), _calc(2, coulomb_sr_rc=4.2)], "external Coulomb short-range part"),
+        (lambda: [_calc(1), _calc(2, coulomb_sr_envelope="cosine")], "external Coulomb short-range part"),
+        (lambda: [_calc(1), _calc(2, **SR_EMBEDDED)], "external Coulomb short-range part"),  # subtract_sr
         (lambda: [_dispersion(1), _calc(2)], "DFT-D3 parameters"),
-        (lambda: [_dispersion(1), _dispersion(2, a1=0.37)], "DFT-D3 parameters"),
+        *(
+            (lambda key=key: [_dispersion(1), _dispersion(2, **{key: 0.37})], "DFT-D3 parameters")
+            for key in ("s6", "s8", "a1", "a2")
+        ),
     ],
 )
 def test_different_settings_raise(make, setting):
@@ -747,6 +761,7 @@ def test_changing_one_member_later_raises_on_the_next_call(change, setting):
         ({"method": "dsf"}, {"method": "dsf", "dsf_alpha": 0.25}, "dsf_alpha"),
         ({"method": "dsf"}, {"method": "dsf", "cutoff": 12.0}, "coulomb_cutoff"),
         ({"method": "ewald"}, {"method": "ewald", "ewald_accuracy": 1e-4}, "ewald_accuracy"),
+        ({"method": "pme"}, {"method": "pme", "ewald_accuracy": 1e-4}, "ewald_accuracy"),
     ],
 )
 def test_different_coulomb_parameters_raise(first, second, setting):
@@ -754,6 +769,98 @@ def test_different_coulomb_parameters_raise(first, second, setting):
     for calc, options in zip(calcs, (first, second), strict=True):
         calc.set_lrcoulomb_method(**options)
     with pytest.raises(ValueError, match=f"but {setting} is"):
+        AIMNet2EnsembleCalculator(calcs)
+
+
+def _dsf_then_cutoff(calc):
+    calc.set_lrcoulomb_method("dsf")
+    calc.set_lr_cutoff(9.0)  # changes the neighbor list, not the radius in the DSF energy
+
+
+def _cutoff_then_dsf(calc):
+    calc.set_lr_cutoff(9.0)
+    calc.set_lrcoulomb_method("dsf", cutoff=9.0)
+
+
+def _ewald_then_cutoff(calc):
+    calc.set_lrcoulomb_method("ewald")
+    calc.set_dftd3_cutoff(9.0)
+
+
+def _cutoff_then_ewald(calc):
+    calc.set_dftd3_cutoff(9.0)
+    calc.set_lrcoulomb_method("ewald")
+
+
+def _wider_smoothing(calc):
+    calc.set_dftd3_cutoff(20.0, 0.4)  # starts at 12 Angstrom like the default, but ends at 20
+    calc.set_lr_cutoff(15.0)
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "setting"),
+    [
+        (_cutoff_then_dsf, _dsf_then_cutoff, "dsf_rc"),
+        (_cutoff_then_ewald, _ewald_then_cutoff, "cutoff_lr"),
+        (lambda calc: calc.set_lr_cutoff(15.0), _wider_smoothing, "DFT-D3 smoothing range"),
+    ],
+)
+def test_setter_order_that_leaves_one_setting_different_raises(first, second, setting):
+    calcs = [_dispersion(1), _dispersion(2)]
+    ensemble = AIMNet2EnsembleCalculator(calcs)
+    for calc, change in zip(calcs, (first, second), strict=True):
+        change(calc)
+    with pytest.raises(ValueError, match=f"but {setting} is"):
+        ensemble(_single(0))
+    with pytest.raises(ValueError, match=f"but {setting} is"):
+        AIMNet2EnsembleCalculator(calcs)
+
+
+def test_unused_dsf_radius_may_differ():
+    # The DSF values of an earlier method, or of the periodic switch, do not enter a "simple" evaluation.
+    calcs = [_calc(1), _calc(2)]
+    calcs[1].set_lrcoulomb_method("dsf", cutoff=9.0, dsf_alpha=0.3)
+    calcs[1].set_lrcoulomb_method("simple")
+    data = {**_single(0), "cell": torch.eye(3) * 12.0}
+    out = AIMNet2EnsembleCalculator(calcs)(data)
+    fresh = AIMNet2EnsembleCalculator([_calc(1), _calc(2)])(data)
+    torch.testing.assert_close(out["energy_std"], fresh["energy_std"])
+
+
+@pytest.mark.parametrize(
+    ("name", "options", "change"),
+    [
+        *(
+            ("LRCoulomb", {}, change)
+            for change in (
+                {"key_in": "charges_pre"},
+                {"key_out": "e_h"},
+                {"rc": 4.2},
+                {"method": "dsf"},
+                {"dsf_alpha": 0.25},
+                {"dsf_rc": 12.0},
+                {"ewald_accuracy": 1e-4},
+                {"subtract_sr": False},
+                {"envelope": "cosine"},
+            )
+        ),
+        ("SRCoulomb", {}, {"envelope": "cosine"}),
+        ("D3TS", {"a1": 0.5, "a2": 3.0, "s8": 0.4}, {"s8": 0.5}),
+        *(("DFTD3", D3_PARAMS, {key: 0.37}) for key in ("s6", "s8", "a1", "a2")),
+        ("DFTD3", D3_PARAMS, {"smoothing_fraction": 0.4}),
+        ("DFTD3", D3_PARAMS, {"cutoff": 20.0, "smoothing_fraction": 0.4}),  # the same start of the smoothing
+    ],
+)
+def test_each_setting_of_an_embedded_module_must_match(name, options, change):
+    from aimnet.modules import lr
+
+    keys = {} if name in ("DFTD3", "D3TS") else {"key_in": "charges"}
+    calcs = []
+    for seed, extra in ((1, {}), (2, change)):
+        model = _model(seed, needs_coulomb=False)
+        model.outputs["extra"] = getattr(lr, name)(**{**keys, "key_out": "energy", **options, **extra})
+        calcs.append(AIMNet2Calculator(model, device="cpu"))
+    with pytest.raises(ValueError, match="long-range modules inside the model"):
         AIMNet2EnsembleCalculator(calcs)
 
 
