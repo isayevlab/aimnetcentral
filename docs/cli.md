@@ -229,12 +229,15 @@ aimnet convert INPUT CONFIG OUTPUT
 ### Conversion Process
 
 1. Loads legacy JIT model
-2. Extracts weights from state dict
+2. Matches unnamed outputs (`outputs.0`, `outputs.1`, ...) to the YAML outputs
 3. Strips embedded LR modules
 4. Adds SRCoulomb if needed
 5. Converts atomic_shift to float64
-6. Generates metadata
-7. Saves as v2 format
+6. Loads the weights and checks that none are missing or left over
+7. Generates metadata
+8. Saves as v2 format
+
+If the YAML does not describe the archive, the command exits with a nonzero status, reports the weights, outputs or settings that differ, and writes no file. See [Weight Mismatch](model_format.md#issue-weight-mismatch) for how to correct the YAML.
 
 ### Example
 
