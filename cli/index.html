@@ -3095,13 +3095,15 @@ aimnet<span class="w"> </span><span class="nb">export</span><span class="w"> </s
 <h3 id="conversion-process">Conversion Process<a class="headerlink" href="#conversion-process" title="Permanent link">&para;</a></h3>
 <ol>
 <li>Loads legacy JIT model</li>
-<li>Extracts weights from state dict</li>
+<li>Matches unnamed outputs (<code>outputs.0</code>, <code>outputs.1</code>, ...) to the YAML outputs</li>
 <li>Strips embedded LR modules</li>
 <li>Adds SRCoulomb if needed</li>
 <li>Converts atomic_shift to float64</li>
+<li>Loads the weights and checks that none are missing or left over</li>
 <li>Generates metadata</li>
 <li>Saves as v2 format</li>
 </ol>
+<p>If the YAML does not describe the archive, the command exits with a nonzero status, reports the weights, outputs or settings that differ, and writes no file. See <a href="../model_format/#issue-weight-mismatch">Weight Mismatch</a> for how to correct the YAML.</p>
 <h3 id="example">Example<a class="headerlink" href="#example" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="c1"># Convert legacy model</span>
 aimnet<span class="w"> </span>convert<span class="w"> </span><span class="se">\</span>

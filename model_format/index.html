@@ -1947,6 +1947,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#unnamed-outputs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unnamed Outputs
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2934,6 +2945,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#unnamed-outputs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unnamed Outputs
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -3538,11 +3560,12 @@
 <li>Load legacy JIT model and YAML config</li>
 <li>Extract <code>cutoff</code> from model attribute</li>
 <li>Extract <code>implemented_species</code> from <code>afv.weight</code> (non-NaN entries)</li>
+<li>If the archive stores its outputs without names, match them to the YAML outputs (see <a href="#unnamed-outputs">Unnamed Outputs</a>)</li>
 <li>Strip LR modules from config, add SRCoulomb if needed (requires determinable <code>rc</code>)</li>
 <li>Build core model from modified config</li>
 <li>Convert <code>atomic_shift</code> to float64 before loading weights</li>
 <li>Load weights from JIT state dict</li>
-<li>Validate keys (filter expected missing/unexpected)</li>
+<li>Validate keys: apart from the expected changes below, any missing or leftover weight is an error and no file is written; a species list in the archive that disagrees with step 3 gives a warning</li>
 <li>Save with metadata</li>
 </ol>
 <h3 id="key-changes-during-conversion">Key Changes During Conversion<a class="headerlink" href="#key-changes-during-conversion" title="Permanent link">&para;</a></h3>
@@ -3570,8 +3593,56 @@
 <td>(none)</td>
 <td><code>outputs.srcoulomb.*</code> added</td>
 </tr>
+<tr>
+<td><code>outputs.&lt;index&gt;.*</code></td>
+<td><code>outputs.&lt;YAML name&gt;.*</code></td>
+</tr>
+<tr>
+<td><code>impemented_species</code></td>
+<td>Removed (sic)</td>
+</tr>
 </tbody>
 </table>
+<p>A YAML may also add a <code>dipole</code> (<code>Dipole</code>) or <code>quadrupole</code> (<code>Quadrupole</code>) output to an archive with named outputs. Their only state is a table of atomic masses that the constructor fills in.</p>
+<h3 id="unnamed-outputs">Unnamed Outputs<a class="headerlink" href="#unnamed-outputs" title="Permanent link">&para;</a></h3>
+<p>Some legacy archives, such as AQuaRef, store their outputs as a list, so the weights are called <code>outputs.0.*</code>, <code>outputs.1.*</code>, and so on. The converter matches each one to the YAML output at the same position and gives it that output's name. Conversion stops with an error if any of these checks fails:</p>
+<ul>
+<li>The YAML lists as many outputs as the archive, in the same order.</li>
+<li>The class is the same at every position. <code>D3BJ</code>, the former name of <code>DFTD3</code>, counts as <code>DFTD3</code>.</li>
+<li><code>key_in</code> and <code>key_out</code>, where the YAML states them, are the same.</li>
+<li>For outputs that stay in the model, the submodules, their classes and their settings are the same, for example the activation of an <code>Output</code> or the <code>cutoff_fn</code> of an <code>SRRep</code>.</li>
+<li>The archive tells its outputs apart. Two outputs with the same class and weight shapes are refused if the archive does not expose a <code>key_in</code> or <code>key_out</code> that the YAML states for them and they could be exchanged unnoticed.</li>
+<li>The archive does not have both tabulated (<code>DFTD3</code>) and learned (<code>D3TS</code>) dispersion, or more than one tabulated dispersion output.</li>
+<li>The reserved names below are used for their classes, and only for them.</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Reserved name</th>
+<th>Class</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>lrcoulomb</code></td>
+<td><code>LRCoulomb</code></td>
+</tr>
+<tr>
+<td><code>srcoulomb</code></td>
+<td><code>SRCoulomb</code></td>
+</tr>
+<tr>
+<td><code>dftd3</code>, <code>d3bj</code></td>
+<td><code>DFTD3</code> or <code>D3TS</code></td>
+</tr>
+<tr>
+<td><code>d3ts</code></td>
+<td><code>D3TS</code></td>
+</tr>
+</tbody>
+</table>
+<p>Only what the archive exposes can be checked. If it does not expose a setting, the converter gives a warning that names the setting, and the value is used without a check. If the warning names a D3 parameter (<code>s6</code>, <code>s8</code>, <code>a1</code> or <code>a2</code>), check <code>d3_params</code> in the metadata, because a default may have been recorded. Settings that only the archive has are not reported, and the <code>envelope</code> of <code>LRCoulomb</code> is not checked: the converter always uses <code>exp</code>. Values stored as weights or buffers, such as the <code>rc</code> of <code>SRRep</code>, come from the archive, and so do the Coulomb cutoff and the D3 parameters in the metadata.</p>
+<p>For archives with named outputs, only the names and shapes of the weights are checked. Differences in classes and settings are not detected, so compare energies as described in <a href="#3-validate-conversion">Validate Conversion</a>.</p>
 <h2 id="loading-models">Loading Models<a class="headerlink" href="#loading-models" title="Permanent link">&para;</a></h2>
 <div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">aimnet.models.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">load_model</span>
 
@@ -3833,14 +3904,50 @@
 <span class="c1"># May need to manually create config based on model structure</span>
 </code></pre></div>
 <h4 id="issue-weight-mismatch">Issue: Weight Mismatch<a class="headerlink" href="#issue-weight-mismatch" title="Permanent link">&para;</a></h4>
-<p><strong>Problem:</strong> Conversion completes but validation shows large differences.</p>
-<p><strong>Solution:</strong> Check for module name mismatches:</p>
-<div class="highlight"><pre><span></span><code><span class="c1"># Use verbose mode to see what&#39;s happening</span>
-aimnet<span class="w"> </span>convert<span class="w"> </span>model.jpt<span class="w"> </span>config.yaml<span class="w"> </span>model_v2.pt<span class="w"> </span>--verbose
+<p><strong>Problem:</strong> Conversion stops with one of these errors, and no file is written:</p>
+<table>
+<thead>
+<tr>
+<th>Error</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>The weights in ... do not match the model built from the YAML config</code></td>
+<td>Weights are missing from the archive or have no place in the model</td>
+</tr>
+<tr>
+<td><code>size mismatch for ...</code></td>
+<td>An architecture setting such as <code>hidden</code>, <code>nfeature</code> or <code>aim_size</code> differs</td>
+</tr>
+<tr>
+<td><code>The archive has ... unnamed outputs [...], but the YAML has ...</code></td>
+<td>The number of outputs differs</td>
+</tr>
+<tr>
+<td><code>The YAML outputs do not match the archive</code></td>
+<td>A class, <code>key_in</code>, <code>key_out</code> or reserved name differs, or two outputs cannot be told apart</td>
+</tr>
+<tr>
+<td><code>The YAML output settings do not match the archive</code></td>
+<td>A submodule or setting inside an output differs</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Solution:</strong> The YAML does not describe this archive. The error lists what differs. Compare it with what the archive contains:</p>
+<div class="highlight"><pre><span></span><code><span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 
-<span class="c1"># Check for unexpected missing keys</span>
-<span class="c1"># Some modules may have been renamed</span>
+<span class="n">model</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">load</span><span class="p">(</span><span class="s2">&quot;model.jpt&quot;</span><span class="p">,</span> <span class="n">map_location</span><span class="o">=</span><span class="s2">&quot;cpu&quot;</span><span class="p">)</span>
+<span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">module</span> <span class="ow">in</span> <span class="n">model</span><span class="o">.</span><span class="n">outputs</span><span class="o">.</span><span class="n">named_children</span><span class="p">():</span>
+    <span class="nb">print</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="n">module</span><span class="o">.</span><span class="n">original_name</span><span class="p">,</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="s2">&quot;key_out&quot;</span><span class="p">,</span> <span class="kc">None</span><span class="p">))</span>
+<span class="nb">print</span><span class="p">(</span><span class="nb">list</span><span class="p">(</span><span class="n">model</span><span class="o">.</span><span class="n">state_dict</span><span class="p">()))</span>
 </code></pre></div>
+<ul>
+<li>For named outputs, use the archive's names in the YAML <code>outputs</code> section.</li>
+<li>For outputs numbered <code>0</code>, <code>1</code>, ..., list the same classes in the same order under names of your choice, subject to the rules in <a href="#unnamed-outputs">Unnamed Outputs</a>.</li>
+</ul>
+<p>Files converted with version 0.2.6 or earlier may contain untrained weights if the converter printed <code>WARNING: Unexpected missing keys</code>. Convert those archives again.</p>
 <h4 id="issue-implemented-species-mismatch">Issue: Implemented Species Mismatch<a class="headerlink" href="#issue-implemented-species-mismatch" title="Permanent link">&para;</a></h4>
 <p><strong>Problem:</strong> Converted model has wrong <code>implemented_species</code>.</p>
 <p><strong>Solution:</strong> Species are auto-detected from non-NaN entries in <code>afv.weight</code>. Verify:</p>
