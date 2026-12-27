@@ -59,24 +59,22 @@ class AIMNet2EnsembleCalculator:
         - A Hugging Face repo id, or a local directory in the same format. All
           members are read from the revision found when the ensemble is built.
 
-        A name with a member index, meaning a key under ``models:`` in the
-        registry (``"aimnet2-wb97m-d3_2"``) or an alias ending in the same
-        index as its key (``"aimnet2_wb97m_d3_2"``), is one model and raises
-        ``ValueError``. The strings are told apart by
-        :func:`aimnet.calculators.resolve.classify_model_source`, which a
-        single calculator uses too.
+        A name with a member index is one model and raises ``ValueError``.
+        This means a key under ``models:`` in the registry
+        (``"aimnet2-wb97m-d3_2"``) or an alias ending in the same index as its
+        key (``"aimnet2_wb97m_d3_2"``).
 
         A sequence lists the members one by one: registry names or aliases,
         ``.pt``/``.jpt`` files, ``nn.Module`` objects, or existing
-        :class:`AIMNet2Calculator` objects. As in a single calculator, an alias
-        without a member index means member 0 here.
+        ``AIMNet2Calculator`` objects. As in a single calculator, an alias
+        without a member index means member 0 here. Hugging Face repos are not
+        accepted in a sequence.
     members : Sequence[int] | None
         Zero-based indices of the members to use from a registry family or a
         Hugging Face ensemble. The default is all members. Not accepted with a
         sequence.
     device : str | None
-        Device for all members, chosen as in :class:`AIMNet2Calculator` when
-        None.
+        Device for all members, chosen as in ``AIMNet2Calculator`` when None.
     allow_unknown_family : bool
         Accept members whose family is not known. Families differ in their
         energy reference, so averaging across them gives meaningless energies.
@@ -86,22 +84,40 @@ class AIMNet2EnsembleCalculator:
         that all members were trained on the same reference data. Members of
         different known families are always refused. Default is False.
     **calculator_kwargs
-        Passed to every :class:`AIMNet2Calculator` that is built here, for
-        example ``nb_threshold`` or ``revision``. Neither these nor ``device``
-        are accepted when a member is already a calculator.
-
-    Attributes
-    ----------
-    calculators : tuple[AIMNet2Calculator, ...]
-        The members, in order.
+        Passed to every ``AIMNet2Calculator`` that is built here, for example
+        ``nb_threshold`` or ``revision``. Neither these nor ``device`` are
+        accepted when a member is already a calculator.
 
     Notes
     -----
-    Members must share the device, the elements, the closed-shell or
-    spin-polarized type, and the cutoff, neighbor-list, Coulomb, and dispersion
-    settings. Settings that can change later are checked again in every call;
-    use :meth:`set_lrcoulomb_method` to change the Coulomb method of all
-    members. See :meth:`eval` for the outputs.
+    **Outputs.** Every floating-point output of a single calculator is
+    returned as the mean over the members, in the same layout. In addition,
+    for ``B`` structures with ``N`` atoms:
+
+    - ``energy_std``: ``(B,)``, eV.
+    - ``charges_std``, and ``spin_charges_std`` for spin-polarized models:
+      ``(N,)`` or ``(B, N)``, e.
+    - ``forces_std``: ``(N,)`` or ``(B, N)``, eV/Angstrom, with forces.
+    - ``max_force_std``: ``(B,)``, eV/Angstrom, with forces.
+
+    These are sample standard deviations (``M - 1`` in the denominator for
+    ``M`` members); ``eval`` defines each one. Stress and Hessian have none.
+    They indicate disagreement and are not calibrated errors.
+
+    **Compatibility.** At least two different members are needed. They must
+    share the family, the device, the elements, the closed-shell or
+    spin-polarized type, and the cutoff, neighbor-list, Coulomb, and
+    dispersion settings; otherwise ``ValueError`` is raised. Settings that can
+    change later are checked again in every call. Use
+    ``set_lrcoulomb_method`` to change the Coulomb method of all members.
+    Calculators built separately from the same model are not recognized as
+    duplicates, and they lower the disagreement.
+
+    **Cost.** ``M`` members take ``M`` evaluations, one after another, and
+    ``M`` models stay in memory.
+
+    **Autograd.** Results are detached, so an ensemble cannot be used for
+    training. Forces, stress, and Hessian are computed inside each member.
     """
 
     def __init__(
@@ -220,7 +236,7 @@ class AIMNet2EnsembleCalculator:
 
     @property
     def cutoff_lr(self) -> float | None:
-        """Long-range cutoff in Angstrom, or None; see :class:`AIMNet2Calculator`."""
+        """Long-range cutoff in Angstrom, or None; see ``AIMNet2Calculator``."""
         return self._calculators[0].cutoff_lr
 
     @property
@@ -240,12 +256,12 @@ class AIMNet2EnsembleCalculator:
 
     @property
     def coulomb_method(self) -> str | None:
-        """Coulomb method of the members; see :attr:`AIMNet2Calculator.coulomb_method`."""
+        """Coulomb method of the members; see ``AIMNet2Calculator.coulomb_method``."""
         return self._calculators[0].coulomb_method
 
     @property
     def coulomb_cutoff(self) -> float | None:
-        """Coulomb cutoff of the members; see :attr:`AIMNet2Calculator.coulomb_cutoff`."""
+        """Coulomb cutoff of the members; see ``AIMNet2Calculator.coulomb_cutoff``."""
         return self._calculators[0].coulomb_cutoff
 
     @property
@@ -262,7 +278,7 @@ class AIMNet2EnsembleCalculator:
     ) -> None:
         """Set the long-range Coulomb method of every member.
 
-        See :meth:`AIMNet2Calculator.set_lrcoulomb_method` for the arguments.
+        See ``AIMNet2Calculator.set_lrcoulomb_method`` for the arguments.
         """
         for calc in self._calculators:
             calc.set_lrcoulomb_method(method, cutoff=cutoff, dsf_alpha=dsf_alpha, ewald_accuracy=ewald_accuracy)
@@ -282,7 +298,7 @@ class AIMNet2EnsembleCalculator:
         """Evaluate all members on ``data`` and combine their results.
 
         The input and the layout of the outputs are those of
-        :meth:`AIMNet2Calculator.eval`, including zeros at padding atoms and
+        ``AIMNet2Calculator.eval``, including zeros at padding atoms and
         per-structure lists for the Hessians of a ``mol_idx`` input. Every
         floating-point output is the mean over the members. Other outputs must
         be equal in all members.
@@ -292,11 +308,11 @@ class AIMNet2EnsembleCalculator:
 
         - ``energy_std``: per structure, shaped like ``energy``, in eV.
         - ``charges_std``, and ``spin_charges_std`` for spin-polarized models:
-          per atom.
+          per atom, in e.
         - ``forces_std``: per atom, the square root of the variance summed over
           x, y and z, in eV/Angstrom.
         - ``max_force_std``: the largest ``forces_std`` in each structure,
-          shaped like ``energy`` for every input layout.
+          shaped like ``energy`` for every input layout, in eV/Angstrom.
 
         Stress and Hessian have no standard deviation. ``*_std`` outputs of the
         members themselves are dropped.

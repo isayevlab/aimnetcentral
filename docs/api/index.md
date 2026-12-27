@@ -13,7 +13,7 @@ This section contains the selected public API reference for AIMNet2. Lower-level
 
 | Import path | Public surface |
 | --- | --- |
-| `aimnet.calculators` | `AIMNet2Calculator`, `AIMNet2ASE`, `AIMNet2Pysis`, `AIMNet2TorchSim` |
+| `aimnet.calculators` | `AIMNet2Calculator`, `AIMNet2EnsembleCalculator`, `AIMNet2ASE`, `AIMNet2Pysis`, `AIMNet2TorchSim` |
 | `aimnet.data` | `DataGroup`, `SizeGroupedDataset`, `SizeGroupedSampler` |
 | `aimnet.models` | `AIMNet2`, model loading helpers |
 | `aimnet.modules` | Model building blocks intended for configuration and extension |
@@ -32,6 +32,7 @@ Released model files embed a YAML configuration with fully qualified class paths
 The main entry points for using AIMNet2:
 
 - `AIMNet2Calculator` - Core calculator for inference
+- `AIMNet2EnsembleCalculator` - Mean and disagreement of several models
 - `AIMNet2ASE` - ASE calculator interface (requires `aimnet[ase]`)
 - `AIMNet2Pysis` - PySisyphus calculator interface (requires `aimnet[pysis]`)
 - `AIMNet2TorchSim` - TorchSim model interface (requires Python 3.12+ and `aimnet[torchsim]`)

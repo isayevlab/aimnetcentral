@@ -40,9 +40,9 @@ class AIMNet2ASE(Calculator):
     ----------
     base_calc : AIMNet2Calculator | AIMNet2EnsembleCalculator | str
         The calculator to wrap. A string is passed to
-        :class:`AIMNet2Calculator` and always means a single model. For the
+        ``AIMNet2Calculator`` and always means a single model. For the
         mean and the disagreement of several models, pass an
-        :class:`AIMNet2EnsembleCalculator`.
+        ``AIMNet2EnsembleCalculator``.
     charge : float
         Net charge, unless ``atoms.info["charge"]`` is set.
     mult : float
@@ -57,7 +57,7 @@ class AIMNet2ASE(Calculator):
     disagreement of the members in ``results``: ``energy_std`` (float, eV),
     ``forces_std`` (``(N,)`` array, eV/Angstrom) and ``max_force_std`` (float,
     eV/Angstrom). ``get_property`` accepts these names too. See
-    :meth:`AIMNet2EnsembleCalculator.eval` for their definition.
+    ``AIMNet2EnsembleCalculator.eval`` for their definition.
     """
 
     implemented_properties: ClassVar[list[str]] = [

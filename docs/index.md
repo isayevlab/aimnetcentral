@@ -120,6 +120,7 @@ pip install "aimnet[train]"
 - **[Molecular Dynamics](tutorials/molecular_dynamics.md)** - NVT/NPT simulations
 - **[Periodic Systems](tutorials/periodic_systems.md)** - Crystals, surfaces, and PBC
 - **[Batch Processing](tutorials/batch_processing.md)** - Processing molecular datasets
+- **[Ensembles](tutorials/ensembles.md)** - Mean and disagreement of several models
 - **[Performance Tuning](tutorials/performance.md)** - `compile_model=True`, GPU optimization
 
 ### Advanced Use Cases
@@ -141,7 +142,7 @@ pip install "aimnet[train]"
 
 ### API Reference
 
-- **[Calculators](api/calculators.md)** - `AIMNet2Calculator`, `AIMNet2ASE`, `AIMNet2Pysis`, `AIMNet2TorchSim`
+- **[Calculators](api/calculators.md)** - `AIMNet2Calculator`, `AIMNet2EnsembleCalculator`, `AIMNet2ASE`, `AIMNet2Pysis`, `AIMNet2TorchSim`
 - **[Modules](api/modules.md)** - Core neural network modules
 - **[Data](api/data.md)** - Dataset and sampling utilities
 - **[Config](api/config.md)** - Configuration utilities

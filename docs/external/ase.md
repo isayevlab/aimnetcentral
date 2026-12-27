@@ -44,7 +44,7 @@ See:
 
 ## Implemented properties
 
-`energy`, `forces`, `free_energy`, `charges`, `stress`, `dipole_moment`, plus `spin_charges` for NSE models.
+`energy`, `forces`, `free_energy`, `charges`, `stress`, `dipole_moment`, plus `spin_charges` for NSE models. With an [ensemble](../tutorials/ensembles.md#ase) as the base calculator, also `energy_std`, `forces_std` and `max_force_std`.
 
 ## Model coverage
 

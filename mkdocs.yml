@@ -24,6 +24,7 @@ nav:
           - Molecular Dynamics: tutorials/molecular_dynamics.md
           - Periodic Systems: tutorials/periodic_systems.md
           - Batch Processing: tutorials/batch_processing.md
+          - Ensembles and Disagreement: tutorials/ensembles.md
           - Performance Tuning: tutorials/performance.md
           - CUDA-Graph Inference: cuda_graph.md
           - Loading from Hugging Face: tutorials/hugging_face.md
