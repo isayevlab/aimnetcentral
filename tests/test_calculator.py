@@ -3383,6 +3383,71 @@ def test_all_pad_input_can_be_trained_on():
         assert all(torch.count_nonzero(p.grad) == 0 for p in parameters)
 
 
+def test_mult_follows_its_system_past_an_all_pad_one():
+    calc = AIMNet2Calculator("aimnet2nse", device="cpu")
+    coord, numbers, _ = _PAD_SYSTEMS[1]  # as neutral OH, a doublet and a quartet
+    # The reference is the same batch without the empty structure: a quartet's
+    # float32 forces change by 2e-4 with the batch size alone.
+    ref = calc({"coord": [coord] * 2, "numbers": [numbers] * 2, "charge": 0.0, "mult": [2.0, 4.0]}, forces=True)
+    assert abs(ref["energy"][0] - ref["energy"][1]) > 0.1
+    data = {
+        "coord": torch.tensor([[*coord, [0.0, 0.0, 0.0]]] * 3),
+        "numbers": torch.tensor([[0, 0, 0], [*numbers, 0], [*numbers, 0]]),
+        "charge": 0.0,
+        "mult": [4.0, 2.0, 4.0],
+    }
+    out = calc(data, forces=True)
+    torch.testing.assert_close(out["energy"][1:], ref["energy"], atol=1e-5, rtol=0)
+    for key in ("charges", "spin_charges", "forces"):
+        for i in range(2):
+            _assert_atoms(out[key][i + 1], [0, 1], ref[key][i])
+
+
+@pytest.mark.filterwarnings("ignore:Switching to DSF Coulomb")
+@pytest.mark.parametrize("cell_shape", [(3, 3), (1, 3, 3), (3, 3, 3)])
+@pytest.mark.parametrize("empty_slots", [[1], [0, 1, 2]])
+def test_stress_has_one_row_per_caller_system(pad_calc, cell_shape, empty_slots):
+    batch, _ = _padded_batch("tail", "origin")
+    batch["numbers"][empty_slots] = 0
+    cell = (torch.eye(3) * 9).expand(cell_shape).clone()
+    for data in (batch, _flat_input(batch)):
+        stress = pad_calc({**data, "cell": cell}, stress=True)["stress"]
+        assert stress.shape == (3, 3, 3)
+        for slot in range(3):
+            assert (torch.count_nonzero(stress[slot]) == 0) == (slot in empty_slots)
+
+
+def test_caller_nbmat_is_not_packed(pad_calc, pad_reference):
+    """A caller's mode-1 nbmat is used as given; its final dummy row is left out of the outputs."""
+    single = _single_input(0)
+    nbmat = torch.tensor([[1, 2], [0, 2], [0, 1], [3, 3]])
+    neighbors = {f"nbmat{suffix}": nbmat for suffix in ("", "_lr", "_coulomb", "_dftd3")}
+    with_dummy = {
+        **single,
+        "coord": torch.cat([single["coord"], torch.zeros(1, 3)]),
+        "numbers": torch.tensor([8, 1, 1, 0]),
+    }
+    for data in (single, with_dummy):
+        out = pad_calc({**data, **neighbors}, forces=True)
+        for key, expected in (("energy", 1), ("charges", 3), ("forces", 3)):
+            assert len(out[key]) == expected
+            torch.testing.assert_close(out[key], pad_reference[0][key], atol=2e-5, rtol=1e-8)
+        assert pad_calc({**data, **neighbors}, hessian=True)["hessian"].shape == (3, 3, 3, 3)
+    # The lists are the caller's, not rebuilt ones: without neighbors the atoms do not interact.
+    isolated = {key: torch.full_like(value, 3) for key, value in neighbors.items()}
+    assert torch.count_nonzero(pad_calc({**with_dummy, **isolated}, forces=True)["forces"]) == 0
+
+
+def test_prepare_input_leaves_no_layout_for_the_next_call(pad_calc, pad_reference):
+    batch, _ = _padded_batch("interior", "far")
+    for data in (batch, {key: value[2] for key, value in batch.items()}):
+        pad_calc.prepare_input(data)
+        out = pad_calc(_single_input(0), forces=True)
+        assert out["forces"].shape == (3, 3)
+        torch.testing.assert_close(out["energy"], pad_reference[0]["energy"], atol=1e-5, rtol=0)
+        torch.testing.assert_close(out["forces"], pad_reference[0]["forces"], atol=2e-5, rtol=1e-6)
+
+
 class _WithStdOutputs(torch.nn.Module):
     """Adds ensemble-style ``_std`` outputs, which the calculator's output filter passes on."""
 
@@ -3471,9 +3536,12 @@ def test_padded_hessian_and_hvp_cuda(pad_calc_cuda):
     assert out["hessian"].shape == (3, _PAD_N, 3, _PAD_N, 3)
     for i, real in enumerate(slots):
         _assert_hessian(out["hessian"][i], real, pad_calc_cuda(_single_input(i, "cuda"), hessian=True)["hessian"])
-    vector = torch.ones(_PAD_N, 3, device="cuda")
+    # Not a uniform vector: that is a rigid translation, whose product is zero anyway.
+    vector = torch.randn(_PAD_N, 3, generator=torch.Generator().manual_seed(0)).to("cuda")
     product = pad_calc_cuda.hessian_vector_product({key: value[2] for key, value in batch.items()}, vector)
-    torch.testing.assert_close(product, out["hessian"][2].sum((-1, -2)), atol=2e-4, rtol=1e-5)
+    expected = torch.einsum("iajb,jb->ia", out["hessian"][2], vector)
+    assert expected.abs().max() > 1.0
+    torch.testing.assert_close(product, expected, atol=5e-4, rtol=1e-5)
 
 
 @pytest.mark.gpu
