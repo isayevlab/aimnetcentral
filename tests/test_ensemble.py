@@ -3,6 +3,7 @@
 import copy
 import inspect
 import json
+import re
 import weakref
 
 import numpy as np
@@ -380,6 +381,38 @@ def test_requested_output_missing_from_every_member_raises(ensemble, monkeypatch
         ensemble(_single(0), forces=True)
 
 
+@pytest.mark.parametrize("hessian", [False, True])
+@pytest.mark.parametrize("layout", ["single", "batch", "one row", "padded", "flat", "skipped index"])
+def test_forces_without_energy_in_keys_out(layout, hessian):
+    row = {key: value[None] for key, value in _single(0).items() if key != "charge"}
+    data = {
+        "single": _single(0),
+        "batch": {key: torch.cat([value] * 2) for key, value in row.items()},
+        "one row": row,
+        "padded": _padded(),
+        "flat": _flat(),
+        "skipped index": {**_flat(order=(0, 2), mol_idx=(0, 2)), "charge": torch.zeros(3)},
+    }[layout]
+    data.setdefault("charge", torch.zeros(len(data["coord"])))
+    ensemble = AIMNet2EnsembleCalculator([_model(1), _model(2)], device="cpu")
+    expected = ensemble(data, forces=True, hessian=hessian)
+    keys = ["forces", "hessian"] if hessian else ["forces"]
+    for calc in ensemble.calculators:
+        calc.keys_out = keys
+        assert calc(data, forces=True, hessian=hessian).keys() == set(keys)
+    out = ensemble(data, forces=True, hessian=hessian)
+    assert out.keys() == {*keys, "forces_std", "max_force_std"}
+    for key, value in out.items():
+        torch.testing.assert_close(value, expected[key], check_dtype=False)  # also compares the shapes
+
+
+def test_energy_missing_from_one_member_raises():
+    ensemble = AIMNet2EnsembleCalculator([_model(1), _model(2)], device="cpu")
+    ensemble.calculators[1].keys_out = ["charges", "forces"]
+    with pytest.raises(ValueError, match="Output 'energy' is missing from member 1"):
+        ensemble(_single(0), forces=True)
+
+
 def test_non_floating_outputs_must_agree(ensemble, monkeypatch):
     for calc in ensemble.calculators:
         _patch_result(monkeypatch, calc, lambda result: {**result, "flag": torch.tensor([1, 2])})
@@ -513,17 +546,22 @@ def test_single_member_name_raises(loaded, name):
         ("aimnet2", {"members": [1, 1]}, ValueError, "Duplicate ensemble members"),
         ("aimnet2", {"members": [0, True]}, TypeError, "must contain integers"),
         ("aimnet2", {"members": [0, 1.0]}, TypeError, "must contain integers"),
+        ("aimnet2", {"members": torch.tensor([False, True])}, TypeError, "must contain integers"),
+        ("aimnet2", {"members": [torch.tensor(0), torch.tensor(True)]}, TypeError, "must contain integers"),
+        ("aimnet2", {"members": np.array([False, True])}, TypeError, "must contain integers"),
         ("aimnet2", {"members": "01"}, TypeError, "sequence of integers"),
         ("aimnet2", {"members": 2}, TypeError, "sequence of integers"),
         ("aimnet2", {"ensemble_member": 1}, ValueError, "use members="),
         ("missing", {}, ValueError, "not a registry family"),
-        ("./missing.pt", {}, ValueError, "single model file"),
+        ("./missing.pt", {}, ValueError, r"'\./missing\.pt' does not exist"),
+        ("./missing_dir", {}, ValueError, r"'\./missing_dir' does not exist"),
         (["aimnet2", "aimnet2-wb97m-d3_1"], {"members": [0, 1]}, ValueError, "with a sequence"),
         ([], {}, ValueError, "at least two members"),
         (["aimnet2"], {}, ValueError, "at least two members"),
         (["aimnet2", "aimnet2-wb97m-d3_0"], {}, ValueError, "Duplicate ensemble members"),
         (["aimnet2", FAMILY], {}, ValueError, "is the family tag"),
         (["aimnet2", "org/repo"], {}, ValueError, r"Hugging Face repo or directory.* allow_unknown_family=True when"),
+        (["ck/a.pt", "ck/c.pt"], {}, ValueError, r"'ck/a\.pt'.* no local file or directory .* Hugging Face repo"),
         (["aimnet2", "missing"], {}, ValueError, "neither a registry model nor"),
         (["aimnet2", 3], {}, TypeError, "Member 1 is a int"),
         ({"aimnet2"}, {}, TypeError, "string or a sequence"),
@@ -535,6 +573,34 @@ def test_invalid_sources_raise_before_loading(loaded, models, kwargs, error, mes
     with pytest.raises(error, match=message):
         AIMNet2EnsembleCalculator(models, **kwargs)
     assert loaded == []
+
+
+def test_single_existing_file_raises(tmp_path):
+    path = _write_file(tmp_path / "a.pt", 1)
+    with pytest.raises(ValueError, match=r"is a single model file.*pass a list of files"):
+        AIMNet2EnsembleCalculator(path)
+
+
+@pytest.mark.parametrize("members", [torch.tensor([2, 0]), np.array([2, 0])])
+def test_members_accepts_integer_arrays(loaded, members):
+    AIMNet2EnsembleCalculator("aimnet2", members=members, device="cpu")
+    assert loaded == ["aimnet2-wb97m-d3_2", "aimnet2-wb97m-d3_0"]
+
+
+@pytest.mark.parametrize("family", list(load_model_registry()["families"]))
+def test_local_folder_that_hides_a_family_tag(tmp_path, monkeypatch, family):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / family).mkdir()
+    message = rf"config.json not found in {family}\..* also a registry family.* models='([^']+)' .*another directory"
+    with pytest.raises(FileNotFoundError) as error:
+        AIMNet2EnsembleCalculator(family)
+    found = re.search(message, str(error.value))
+    assert found, error.value
+    source = classify_model_source(found.group(1))
+    assert (source.kind, source.family) == ("registry_family", family)
+    with pytest.raises(FileNotFoundError) as error:  # an explicit path cannot mean the tag
+        AIMNet2EnsembleCalculator(f"./{family}")
+    assert "registry" not in str(error.value)
 
 
 def test_bare_module_or_calculator_raises():

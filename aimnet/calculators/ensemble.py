@@ -353,7 +353,12 @@ class AIMNet2EnsembleCalculator:
             elif key == "forces":
                 spread["forces_std"] = self._combine(key, values, _vector_std)
         if "forces_std" in spread:
-            spread["max_force_std"] = _max_per_structure(spread["forces_std"], out["energy"], data.get("mol_idx"))
+            mol_idx = data.get("mol_idx")
+            if "energy" in out:
+                shape: Any = _shape(out["energy"])
+            else:  # not in keys_out of the members
+                shape = _energy_shape(spread["forces_std"], mol_idx, hessian=hessian)
+            spread["max_force_std"] = _max_per_structure(spread["forces_std"], shape, mol_idx)
         return {**out, **spread}
 
     def _check_no_cuda_graphs(self) -> None:
@@ -455,8 +460,11 @@ def _describe(model: Any, index: int) -> _Member:
             f"Pass models='{model}' for the whole family, or list its members by name."
         )
     if source.kind in ("hf_repo", "local_directory"):
+        missing = (
+            "there is no local file or directory of this name, so it is read as " if source.kind == "hf_repo" else ""
+        )
         raise ValueError(
-            f"Member {index} is '{model}', a Hugging Face repo or directory, which can hold several models. "
+            f"Member {index} is '{model}': {missing}a Hugging Face repo or directory, which can hold several models. "
             f"Pass models='{model}' with members=[...], or list calculators built with ensemble_member=<index>; "
             "these need allow_unknown_family=True when the repo does not record a family."
         )
@@ -480,9 +488,18 @@ def _expand_source(
     if source.kind in ("hf_repo", "local_directory"):
         from .hf_hub import read_hf_ensemble_info
 
-        info = read_hf_ensemble_info(
-            source.name, revision=calculator_kwargs.get("revision"), token=calculator_kwargs.get("token")
-        )
+        try:
+            info = read_hf_ensemble_info(
+                source.name, revision=calculator_kwargs.get("revision"), token=calculator_kwargs.get("token")
+            )
+        except FileNotFoundError as error:
+            if not get_family_policy(source.name).members:
+                raise
+            raise FileNotFoundError(
+                f"{error}. '{source.name}' is also a registry family, but the local directory of that name takes "
+                f"precedence. Pass models='{_family_alias(source.name)}' for the registry family, or run from another "
+                "directory."
+            ) from None
         indices = _select(members, info.n_members, source.name)
         return [
             _Member(
@@ -501,11 +518,19 @@ def _expand_source(
             f"or models='{source.family}' for all members of its family."
         )
     if source.kind == "local_file":
+        if not os.path.exists(source.name):
+            raise ValueError(f"'{source.name}' does not exist.")
         raise ValueError(f"'{source.name}' is a single model file. {_REQUIRES_TWO}; pass a list of files.")
     raise ValueError(
         f"'{source.name}' is not a registry family, a Hugging Face repo id, or a local directory. "
         f"Registry families: {', '.join(load_model_registry()['families'])}."
     )
+
+
+def _family_alias(family: str) -> str:
+    """An alias for all members of a registry family; unlike the bare tag, no local path can hide it."""
+    sources = map(classify_model_source, load_model_registry()["aliases"])
+    return next(source.name for source in sources if source.kind == "registry_family" and source.family == family)
 
 
 def _select(members: Sequence[int] | None, count: int | None, source: str) -> list[int]:
@@ -521,7 +546,7 @@ def _select(members: Sequence[int] | None, count: int | None, source: str) -> li
         raise TypeError("members must be a sequence of integers, for example [0, 2].")
     indices: list[int] = []
     for member in members:
-        if isinstance(member, bool):
+        if isinstance(member, bool) or (isinstance(member, Tensor) and member.dtype == torch.bool):
             raise TypeError(f"members must contain integers, not {member!r}.")
         try:
             index = operator.index(member)
@@ -694,19 +719,33 @@ def _vector_std(values: list[Tensor]) -> Tensor:
     return _variance(values).sum(dim=-1).sqrt()
 
 
-def _max_per_structure(forces_std: Any, energy: Any, mol_idx: Any) -> Any:
-    """Largest per-atom value in each structure, shaped like ``energy``."""
+def _shape(value: Any) -> Any:
+    return [_shape(entry) for entry in value] if isinstance(value, list) else value.shape
+
+
+def _energy_shape(forces_std: Any, mol_idx: Any, *, hessian: bool) -> Any:
+    """The shape that ``energy`` has in the layout of ``forces_std``, or a list with one shape per structure."""
+    if isinstance(forces_std, list):
+        return [(1,)] * len(forces_std)
+    if forces_std.ndim > 1:
+        # A Hessian batch stacks the results of single structures, unless it has only one.
+        n_structures = forces_std.shape[0]
+        return (n_structures, 1) if hessian and n_structures > 1 else (n_structures,)
+    return (1,) if mol_idx is None else (int(torch.as_tensor(mol_idx).max()) + 1,)
+
+
+def _max_per_structure(forces_std: Any, shape: Any, mol_idx: Any) -> Any:
+    """Largest per-atom value in each structure, in the given shape of ``energy``."""
     if isinstance(forces_std, list):  # one entry per structure
-        return [_max_per_structure(*entry, None) for entry in zip(forces_std, energy, strict=True)]
+        return [_max_per_structure(*entry, None) for entry in zip(forces_std, shape, strict=True)]
     if forces_std.ndim > 1 or mol_idx is None:
         if not forces_std.shape[-1]:
-            return forces_std.new_zeros(energy.shape)
-        return forces_std.amax(dim=-1).reshape(energy.shape)
+            return forces_std.new_zeros(shape)
+        return forces_std.amax(dim=-1).reshape(shape)
     index = torch.as_tensor(mol_idx, device=forces_std.device, dtype=torch.long)
     if index.shape[0] == forces_std.shape[0] + 1:
         index = index[:-1]  # the caller included the padding row that goes with an explicit nbmat
     if index.shape != forces_std.shape:
         raise ValueError(f"mol_idx has shape {tuple(index.shape)} for {forces_std.shape[0]} atoms.")
     # Structures without atoms keep the initial zero.
-    largest = forces_std.new_zeros(energy.numel()).scatter_reduce(0, index, forces_std, "amax")
-    return largest.reshape(energy.shape)
+    return forces_std.new_zeros(math.prod(shape)).scatter_reduce(0, index, forces_std, "amax").reshape(shape)
