@@ -1753,6 +1753,7 @@ class AIMNet2Calculator:
             or caller_had_mol_idx
             or caller_had_nbmat
             or self._batch is not None
+            or (self._packed_layout is not None and len(self._packed_layout.shape) == 2)
             or data.get("cell") is not None
             or data["coord"].ndim != 2
             or torch.device(self.device).type != "cuda"

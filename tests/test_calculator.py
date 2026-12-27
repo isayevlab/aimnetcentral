@@ -3307,6 +3307,14 @@ def test_padded_input_with_static_cache_cuda():
         torch.testing.assert_close(out["energy"], ref["energy"], atol=1e-5, rtol=0)
         _assert_atoms(out["forces"], slots[2], ref["forces"])
         torch.testing.assert_close(calc(full, forces=True)["forces"], ref["forces"], atol=2e-5, rtol=1e-6)
+    assert len(calc._static_cache._nbmat) == 2
+    # Batches bypass the cache whether or not they are padded.
+    batched = AIMNet2Calculator("aimnet2", device="cuda", nb_threshold=0, cache_static=True)
+    for charge in (batch["charge"], batch["charge"] + 1.0):
+        single = batched({**_single_input(2, "cuda"), "charge": charge[2:]})
+        out = batched({**batch, "charge": charge})
+        torch.testing.assert_close(out["energy"][2:], single["energy"], atol=1e-5, rtol=0)
+    assert not any(len(key[2][3]) == 2 for key in batched._static_cache._nbmat)
 
 
 @pytest.mark.gpu
