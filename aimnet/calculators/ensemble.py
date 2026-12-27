@@ -82,13 +82,16 @@ class AIMNet2EnsembleCalculator:
     device : str | None
         Device for all members, chosen as in ``AIMNet2Calculator`` when None.
     allow_unknown_family : bool
-        Accept members whose family is not known. Families differ in their
-        energy reference, so averaging across them gives meaningless energies.
-        The reference energies stored in the models cannot tell families
+        Accept members whose family is not known. Families can differ in
+        reference method and energy scale, and mixing them would confuse the
+        disagreement of the models with differences of method or training
+        data. The reference energies stored in the models cannot tell families
         apart, because they are fitted separately for each member. Unknown
         members are therefore refused by default. Pass True only if you know
         that all members were trained on the same reference data. Members of
-        different known families are always refused. Default is False.
+        different known families are always refused, and so is a Hugging Face
+        config that names a family with rules of its own (such as ``rxn``)
+        without recording it as ``family``. Default is False.
     **calculator_kwargs
         Passed to every ``AIMNet2Calculator`` that is built here, for example
         ``nb_threshold`` or ``revision``. Neither these nor ``device`` are
@@ -108,8 +111,9 @@ class AIMNet2EnsembleCalculator:
     - ``energy_std``: ``(B,)``, eV.
     - ``charges_std``, and ``spin_charges_std`` for spin-polarized models:
       ``(N,)`` or ``(B, N)``, e.
-    - ``forces_std``: ``(N,)`` or ``(B, N)``, eV/Angstrom, with forces.
-    - ``max_force_std``: ``(B,)``, eV/Angstrom, with forces.
+    - ``forces_std``: ``(N,)`` or ``(B, N)``, eV/Angstrom, with forces or a
+      Hessian.
+    - ``max_force_std``: ``(B,)``, eV/Angstrom, with forces or a Hessian.
 
     These are sample standard deviations (``M - 1`` in the denominator for
     ``M`` members); ``eval`` defines each one. Stress and Hessian have none.

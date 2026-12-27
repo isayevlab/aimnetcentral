@@ -61,7 +61,7 @@ paths = [get_model_path("aimnet2-wb97m-d3_0"), get_model_path("aimnet2-wb97m-d3_
 from_files = AIMNet2EnsembleCalculator(paths, allow_unknown_family=True)
 ```
 
-Families have different energy references, so an average over two families has no meaning. Members with different known families always raise `ValueError`. Most model files do not record their family, and then the check cannot be made. Pass `allow_unknown_family=True` only if you know that all files were trained on the same reference data. If you record `family` in the [model metadata](../model_format.md), you do not need the option.
+Families can differ in reference method and energy scale. In a mix, `energy_std` would confuse the disagreement of the models with differences of method or training data, so members with different known families always raise `ValueError`. Most model files do not record their family, and then the check cannot be made. Pass `allow_unknown_family=True` only if you know that all files were trained on the same reference data. If you record `family` in the [model metadata](../model_format.md), you do not need the option.
 
 ### Hugging Face Repositories
 
@@ -72,6 +72,8 @@ from_hub = AIMNet2EnsembleCalculator("isayevlab/aimnet2-wb97m-d3", members=[0, 1
 ```
 
 All members are read from one revision.
+
+The family comes from the `family`, `family_name` and `member_names` fields of `config.json`. If they name no registry family, pass `allow_unknown_family=True`, as for your own files. Some families have rules: `aimnet2-rxn` needs a dispersion correction and excludes charged systems. The calculator applies these rules only if `config.json` records the exact tag, `"family": "rxn"`. A repository that names such a family in any other way raises `ValueError`, also with `allow_unknown_family=True`.
 
 ## Reading the Disagreement
 
@@ -85,7 +87,7 @@ All values are sample standard deviations: for `M` members, the sum of squared d
 | `charges_std` | Spread of the atomic charge | as `charges` | e |
 | `spin_charges_std` | Spread of the spin charge, for spin-polarized models | as `spin_charges` | e |
 
-`forces_std` and `max_force_std` are returned when `forces=True`.
+`forces_std` and `max_force_std` are returned when `forces=True` or `hessian=True`.
 
 - `max_force_std` points to a local problem, such as one unusual bond. `forces_std` shows which atom it is.
 - `energy_std` refers to the total energy and usually grows with the size of the structure. Compare structures of different sizes per atom.
@@ -191,7 +193,7 @@ Charges, dipole moment, stress, periodic cells and `get_hessian` work as with a 
 
 - Stress and Hessian are averaged but have no standard deviation.
 - Results are detached from the autograd graph. You cannot train through an ensemble or differentiate its outputs.
-- `AIMNet2ASE` is the wrapper to use with an ensemble. `AIMNet2Pysis` returns the mean only and drops the disagreement.
+- `AIMNet2ASE` is the wrapper to use with an ensemble. `AIMNet2Pysis` returns the mean only and drops the disagreement. `AIMNet2TorchSim` accepts an ensemble and passes the `*_std` outputs through, but does not list them in its `implemented_properties`.
 
 **Cost**
 
@@ -202,6 +204,7 @@ Charges, dipole moment, stress, periodic cells and `get_hessian` work as with a 
 - Fewer than two members, because there is no spread to measure.
 - The same registry model, file, module or calculator listed twice, because it would lower the spread.
 - Members of different or unknown families, as described [above](#your-own-model-files).
+- A Hugging Face repository that names a family with rules but does not record them, as described [above](#hugging-face-repositories).
 - Members that differ in device, elements, spin treatment, cutoffs, `nb_threshold`, Coulomb or dispersion settings. Their spread would mix model disagreement with different settings.
 - A Hugging Face repository inside a list. Pass the repository as the only argument with `members=[...]`, or list calculators built with `ensemble_member=<index>`. Calculators from most released repositories do not record a family, so such a list needs `allow_unknown_family=True`. Give all of them the same `revision`.
 - Floating-point outputs other than the energy, charges, spin charges, forces, stress and Hessian, if you added them to `keys_out` of the members. For learned features such as `aim` a mean has no meaning, because each member has its own feature space. Read them from each entry of `ensemble.calculators`.
