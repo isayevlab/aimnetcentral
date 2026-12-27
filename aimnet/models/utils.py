@@ -637,6 +637,43 @@ def _output_class_name(path: str) -> str:
     return "DFTD3" if name == "D3BJ" else name
 
 
+def _mismatched_keys(child: nn.Module, kwargs: Mapping) -> list[str]:
+    """Data keys that the YAML states and the archive module contradicts."""
+    return [
+        key
+        for key in ("key_in", "key_out")
+        if key in kwargs and hasattr(child, key) and getattr(child, key) != kwargs[key]
+    ]
+
+
+def _hidden_keys(child: nn.Module, kwargs: Mapping) -> list[str]:
+    """Data keys that the YAML states and the archive module does not expose."""
+    return [key for key in ("key_in", "key_out") if key in kwargs and not hasattr(child, key)]
+
+
+def _can_be_swapped(first: tuple[nn.Module, Mapping], second: tuple[nn.Module, Mapping]) -> bool:
+    """Whether two outputs of one class would also pass the checks in each other's place.
+
+    Outputs whose keys are all known do not count, even if the keys are equal:
+    the order in the archive then settles what each one does.
+    """
+    (child_a, kwargs_a), (child_b, kwargs_b) = first, second
+    if not (_hidden_keys(child_a, kwargs_a) or _hidden_keys(child_b, kwargs_b)):
+        return False
+    shapes_a, shapes_b = ({k: v.shape for k, v in child.state_dict().items()} for child in (child_a, child_b))
+    return shapes_a == shapes_b and not _mismatched_keys(child_a, kwargs_b) and not _mismatched_keys(child_b, kwargs_a)
+
+
+def _warn_unchecked_settings(settings: list[str]) -> None:
+    if settings:
+        warnings.warn(
+            "The archive does not expose these settings, so they could not be checked against the YAML: "
+            + ", ".join(settings),
+            UserWarning,
+            stacklevel=4,  # the caller of load_v1_model
+        )
+
+
 def _resolve_indexed_outputs(jit_model: nn.Module, config: dict) -> dict[str, tuple[str, nn.Module]] | None:
     """Match the unnamed outputs of a legacy archive to the named outputs of a YAML config.
 
@@ -663,7 +700,8 @@ def _resolve_indexed_outputs(jit_model: nn.Module, config: dict) -> dict[str, tu
         If the number of outputs differs, or if the class, ``key_in`` or
         ``key_out`` at any position differs, or if a name reserved for a
         long-range module does not go with its class. If the archive has both
-        tabulated and learned dispersion.
+        tabulated and learned dispersion, or outputs that it gives no means to
+        tell apart.
     TypeError
         If the YAML outputs are not named either.
     """
@@ -689,7 +727,9 @@ def _resolve_indexed_outputs(jit_model: nn.Module, config: dict) -> dict[str, tu
         )
 
     resolved: dict[str, tuple[str, nn.Module]] = {}
+    seen: dict[str, tuple[str, tuple[nn.Module, Mapping]]] = {}
     problems: list[str] = []
+    unchecked: list[str] = []
     for (index, child), archive_class, (name, spec) in zip(
         children, archive_classes, yaml_outputs.items(), strict=True
     ):
@@ -701,11 +741,20 @@ def _resolve_indexed_outputs(jit_model: nn.Module, config: dict) -> dict[str, tu
             problems.append(f"{where}: class is {archive_class} in the archive but {yaml_class} in the YAML")
             continue
         kwargs = spec.get("kwargs") or {}
-        for key in ("key_in", "key_out"):
-            if key in kwargs and hasattr(child, key) and getattr(child, key) != kwargs[key]:
+        for key in _mismatched_keys(child, kwargs):
+            problems.append(f"{where}: {key} is {getattr(child, key)!r} in the archive but {kwargs[key]!r} in the YAML")
+        for other_index, (other_class, other) in seen.items():
+            if other_class == archive_class and _can_be_swapped(other, (child, kwargs)):
                 problems.append(
-                    f"{where}: {key} is {getattr(child, key)!r} in the archive but {kwargs[key]!r} in the YAML"
+                    f"{where}: the archive does not tell this {archive_class} apart from output {other_index}, "
+                    "so the mapping cannot be verified"
                 )
+        seen[index] = (archive_class, (child, kwargs))
+        if archive_class in ("LRCoulomb", "DFTD3"):  # stripped later, so not covered by _check_output_settings
+            hidden = _hidden_keys(child, kwargs)
+            if archive_class == "DFTD3":
+                hidden += [key for key in ("s6", "s8", "a1", "a2") if not hasattr(child, key)]
+            unchecked.extend(f"outputs.{name}.{key}" for key in hidden)
         allowed_classes = _RESERVED_OUTPUT_CLASSES.get(name)
         if allowed_classes is not None and archive_class not in allowed_classes:
             problems.append(f"{where}: this name is reserved for {' or '.join(allowed_classes)}, not {archive_class}")
@@ -715,6 +764,7 @@ def _resolve_indexed_outputs(jit_model: nn.Module, config: dict) -> dict[str, tu
                 problems.append(f"{where}: {archive_class} must be named {' or '.join(names)} in the YAML")
     if problems:
         raise ValueError("The YAML outputs do not match the archive: " + "; ".join(problems) + f". {hint}")
+    _warn_unchecked_settings(unchecked)
     return resolved
 
 
@@ -743,9 +793,11 @@ def _check_output_settings(model: nn.Module, archive_outputs: Mapping[str, nn.Mo
     from constructor defaults. A difference from the archive would change its
     results without any mismatched state-dict key, so every submodule is
     compared by name, class and scalar attributes. A submodule that only one
-    side has is a mismatch.
+    side has is a mismatch. An attribute that the archive does not expose is
+    reported in a ``UserWarning``.
     """
     problems: list[str] = []
+    unchecked: list[str] = []
     for name, built_output in model.get_submodule("outputs").named_children():
         if name not in archive_outputs:  # SRCoulomb added by the conversion
             continue
@@ -766,12 +818,14 @@ def _check_output_settings(model: nn.Module, archive_outputs: Mapping[str, nn.Mo
                 if key.startswith("_") or key == "training" or not isinstance(value, (bool, int, float, str)):
                     continue
                 if not hasattr(archived, key):
+                    unchecked.append(f"{where}.{key}")
                     continue
                 expected = getattr(archived, key)
                 if not _same_setting(value, expected):
                     problems.append(f"{where}.{key} is {expected!r} in the archive but {value!r} in the YAML")
     if problems:
         raise ValueError("The YAML output settings do not match the archive: " + "; ".join(problems) + ".")
+    _warn_unchecked_settings(unchecked)
 
 
 def _load_legacy_state_dict(model: nn.Module, state_dict: Mapping[str, Tensor], *, source: str) -> None:

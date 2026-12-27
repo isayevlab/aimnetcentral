@@ -8,6 +8,7 @@ state dict, class names and attributes of an archive.
 """
 
 import copy
+import warnings
 from pathlib import Path
 
 import click.testing
@@ -90,11 +91,13 @@ class _Node(nn.Module):
         return x
 
 
-def _mirror(module: nn.Module, class_name: str | None = None) -> nn.Module:
-    """Copy the state and scalar attributes of ``module`` into a scriptable tree."""
+def _mirror(module: nn.Module, class_name: str | None = None, hidden=()) -> nn.Module:
+    """Copy the state and scalar attributes, except ``hidden``, of ``module`` into a scriptable tree."""
     node = type(class_name or type(module).__name__, (_Node,), {})()
     for name, value in vars(module).items():
-        if not name.startswith("_") and name != "training" and isinstance(value, (bool, int, float, str)):
+        if name.startswith("_") or name == "training" or name in hidden:
+            continue
+        if isinstance(value, (bool, int, float, str)):
             setattr(node, name, value)
     for name, tensor in [*module.named_parameters(recurse=False), *module.named_buffers(recurse=False)]:
         node.register_buffer(name, tensor.detach().clone())
@@ -103,16 +106,21 @@ def _mirror(module: nn.Module, class_name: str | None = None) -> nn.Module:
     return node
 
 
-def _write_archive(tmp_path, outputs, *, indexed, class_names=None, edit=None):
-    """Write a legacy archive for ``outputs``; return its path and its weights by output name."""
+def _write_archive(tmp_path, outputs, *, indexed, class_names=None, hidden=None, edit=None):
+    """Write a legacy archive for ``outputs``; return its path and its weights by output name.
+
+    ``class_names`` and ``hidden`` give, by output name, the class name to
+    record and the attributes to leave out.
+    """
     torch.manual_seed(7)
     model = build_module(_config(outputs))
     if edit is not None:
         edit(model)
     root = _mirror(model)
-    class_names = class_names or {}
+    class_names, hidden = class_names or {}, hidden or {}
     children = {
-        name: _mirror(child, class_names.get(name)) for name, child in model.get_submodule("outputs").named_children()
+        name: _mirror(child, class_names.get(name), hidden.get(name, ()))
+        for name, child in model.get_submodule("outputs").named_children()
     }
     root.outputs = nn.ModuleList(children.values()) if indexed else nn.ModuleDict(children)
     root.cutoff = 5.0
@@ -135,6 +143,12 @@ def _convert(tmp_path, archive, yaml_outputs, **kwargs):
         str(archive), str(_write_yaml(tmp_path, yaml_outputs)), str(out), verbose=False, **kwargs
     )
     return model, metadata, out
+
+
+def _unchecked_settings(caught):
+    """Settings named in the "could not be checked" warnings among ``caught``."""
+    texts = [str(w.message) for w in caught if "could not be checked" in str(w.message)]
+    return [name for text in texts for name in text.rsplit(": ", 1)[1].split(", ")]
 
 
 def _assert_weights(out: Path, expected: dict[str, Tensor], *, added=()):
@@ -160,8 +174,11 @@ def test_indexed_archive_converts_with_exact_weights_and_archive_lr_parameters(t
         "dftd3": _with_kwargs(DFTD3, s8=0.39, a1=0.57, a2=3.1, s6=1.0),
     }
 
-    model, metadata, out = _convert(tmp_path, archive, outputs)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model, metadata, out = _convert(tmp_path, archive, outputs)
 
+    assert _unchecked_settings(caught) == []
     _assert_weights(out, _without_lr(weights), added=["outputs.srcoulomb.rc"])
     assert metadata["needs_coulomb"] is True
     assert metadata["coulomb_mode"] == "sr_embedded"
@@ -306,6 +323,51 @@ def test_indexed_archive_that_does_not_match_yaml_raises(tmp_path, archive_outpu
     with pytest.raises(ValueError, match=message):
         _convert(tmp_path, archive, yaml_outputs)
     assert not (tmp_path / "converted.pt").exists()
+
+
+SWAPPED_HEADS = {"second": TWO_HEADS["second"], "first": TWO_HEADS["first"], "atomic_sum": SUM}
+
+
+@pytest.mark.parametrize("yaml_outputs", [TWO_HEADS, SWAPPED_HEADS], ids=["right_order", "swapped"])
+def test_indexed_outputs_that_cannot_be_told_apart_raise(tmp_path, yaml_outputs):
+    hidden = {"first": ["key_out"], "second": ["key_out"]}
+    archive, _ = _write_archive(tmp_path, TWO_HEADS, indexed=True, hidden=hidden)
+    with pytest.raises(ValueError, match=r"output 1 .*apart from output 0, so the mapping cannot be verified"):
+        _convert(tmp_path, archive, yaml_outputs)
+    assert not (tmp_path / "converted.pt").exists()
+
+
+def test_one_known_key_tells_indexed_outputs_apart(tmp_path):
+    archive, weights = _write_archive(tmp_path, TWO_HEADS, indexed=True, hidden={"second": ["key_out"]})
+    with pytest.raises(ValueError, match=r"output 0 .*key_out is 'energy' in the archive but 'extra'"):
+        _convert(tmp_path, archive, SWAPPED_HEADS)
+    with pytest.warns(UserWarning, match=r"could not be checked against the YAML: outputs\.second\.key_out$"):
+        _, _, out = _convert(tmp_path, archive, TWO_HEADS)
+    _assert_weights(out, weights)
+
+
+def test_indexed_outputs_with_equal_known_keys_convert_in_order(tmp_path):
+    outputs = {"energy_mlp": _output(), "shift_a": SHIFT, "shift_b": SHIFT, "atomic_sum": SUM}
+    archive, weights = _write_archive(tmp_path, outputs, indexed=True)
+    _, _, out = _convert(tmp_path, archive, outputs)
+    _assert_weights(out, weights)
+
+
+@pytest.mark.parametrize(
+    ("name", "spec", "hidden"),
+    [
+        ("srrep", SRREP, ["cutoff_fn"]),
+        ("lrcoulomb", LRCOULOMB, ["key_in"]),
+        ("dftd3", DFTD3, ["s8", "a1"]),
+    ],
+)
+def test_settings_the_archive_does_not_expose_give_a_warning(tmp_path, name, spec, hidden):
+    outputs = {**BASE, name: spec}
+    archive, _ = _write_archive(tmp_path, outputs, indexed=True, hidden={name: hidden})
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _convert(tmp_path, archive, outputs)
+    assert _unchecked_settings(caught) == [f"outputs.{name}.{key}" for key in hidden]
 
 
 @pytest.mark.parametrize(
