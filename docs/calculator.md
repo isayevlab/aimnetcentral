@@ -61,7 +61,7 @@ nbmat[b, i, k] == b * N + j       # valid neighbor
 nbmat[b, i, k] == B * N           # excluded slot
 ```
 
-Periodic mode 2 uses full three-dimensional cells. A `(B, 3, 3)` tensor gives each system its own cell; a single `(3, 3)` or `(1, 3, 3)` cell is broadcast to every system of the batch, the same way a `(3,)` `pbc` is. `pbc` is optional when a cell is supplied; if present, all three components must be true (partial or mixed periodicity is a content error, see the error semantics below). Each periodic neighbor matrix must have aligned integral lattice coefficients in `shifts.shape == (B, N, M, 3)`. Coordinates must be finite in every row, dummy rows included: they reach the periodic kernels with zero charge, and a non-finite dummy coordinate would still poison the Ewald structure factor. A system may consist of dummy rows only (a batch padded to a static size, for example); it contributes zero energy and does not influence the parameters estimated for the other systems. It must still carry a non-singular cell, so copy a real system's cell into the placeholder slot: a zero cell has no reciprocal lattice and would poison that system's energy and stress with `nan`, and it is rejected. Prefer a real cell over an artificially large one, since the batch shares one k-vector set sized from the largest cell. Ewald estimates its splitting parameter and k-space cutoff per system and PME one shared parameter set per batch, both from the real atoms only, so a system's energy does not depend on how much padding its batch carries and matches the flat evaluation to rounding (for PME the flat reference is the same batch of systems, because its parameters are shared across a batch in both layouts). Energy, forces, stress, and Hessian requests preserve the 3D execution path; Hessians select only real atoms and return `(R, 3, R, 3)` per system, where `R` excludes the padded tail. Batched Hessians stack when all systems have the same `R`, otherwise they return a list. Slab and mixed-periodicity inputs are not supported yet.
+Periodic mode 2 uses full three-dimensional cells. A `(B, 3, 3)` tensor gives each system its own cell; a single `(3, 3)` or `(1, 3, 3)` cell is broadcast to every system of the batch, the same way a `(3,)` `pbc` is. `pbc` is optional when a cell is supplied; if present, all three components must be true (partial or mixed periodicity is a content error, see the error semantics below). Each periodic neighbor matrix must have aligned integral lattice coefficients in `shifts.shape == (B, N, M, 3)`. Coordinates must be finite in every row, dummy rows included: they reach the periodic kernels with zero charge, and a non-finite dummy coordinate would still poison the Ewald structure factor. A system may consist of dummy rows only (a batch padded to a static size, for example); it contributes zero energy and does not influence the parameters estimated for the other systems. It must still carry a non-singular cell, so copy a real system's cell into the placeholder slot: a zero cell has no reciprocal lattice and would poison that system's energy and stress with `nan`, and it is rejected. Prefer a real cell over an artificially large one, since the batch shares one k-vector set sized from the largest cell. Ewald estimates its splitting parameter and k-space cutoff per system and PME one shared parameter set per batch, both from the real atoms only, so a system's energy does not depend on how much padding its batch carries and matches the flat evaluation to rounding (for PME the flat reference is the same batch of systems, because its parameters are shared across a batch in both layouts). Energy, forces, stress, and Hessian requests preserve the 3D execution path; Hessians select only real atoms and return `(R, 3, R, 3)` per system, where `R` excludes the padded tail (without an explicit `nbmat`, a padded batch returns the [caller's layout](#zero-padding) instead). Batched Hessians stack when all systems have the same `R`, otherwise they return a list. Slab and mixed-periodicity inputs are not supported yet.
 
 All four periodic long-range producers—DSF, DFT-D3, Ewald, and PME—use the same global indices and aligned shifts. Their periodic neighbor lists must represent each physical interaction symmetrically: if an edge uses shift `s`, the reverse edge must use the opposite shift `-s`. A directed or half neighbor list is not a valid input for these long-range observables. A full-observable request can be made directly:
 
@@ -579,7 +579,7 @@ calc.set_dftd3_cutoff(cutoff=20.0, smoothing_fraction=0.25)  # smoothing from 15
 | Key | Type | Shape | Description |
 | --- | --- | --- | --- |
 | `mult` | `float32` | `(B,)` | Multiplicity |
-| `mol_idx` | `int64` | `(N,)` | Molecule index per atom |
+| `mol_idx` | `int64` | `(N,)` | System index per atom, starting at zero, atoms listed system by system in ascending order |
 | `cell` | `float32` | `(3, 3)` or `(B, 3, 3)` | Unit cell vectors |
 | `pbc` | `bool` | `(3,)` or `(B, 3)` | Periodic directions (mode 2 requires all three) |
 | `nbmat` | signed int | `(N, max_nb)` or `(B, N, M)` | Pre-computed neighbor matrix; 3D means global mode 2 |
@@ -606,6 +606,25 @@ The calculator automatically converts:
 - All tensors → Correct dtype and device
 
 Any keys not listed in required/optional tables are ignored during input conversion.
+
+### Zero Padding
+
+Atoms with `numbers == 0` are padding, so structures of different sizes can share one `(B, N, 3)` batch. Padding is also accepted in a single `(N, 3)` structure and in flat `mol_idx` input. It may sit anywhere in a structure, in any amount and with any coordinates (including `NaN`), and it never affects the real atoms: a padded structure gives the same result as the structure alone, on CPU and CUDA, with or without a cell.
+
+```python
+result = calc({
+    "coord": coord,      # (2, 3, 3)
+    "numbers": torch.tensor([[8, 1, 1], [8, 1, 0]]),  # water and hydroxide
+    "charge": torch.tensor([0.0, -1.0]),
+}, forces=True)
+result["forces"]  # (2, 3, 3), zeros in the last row of the second structure
+```
+
+- **Outputs keep the caller's layout.** `charges`, `spin_charges`, and `forces` are zero at padding. The Hessian of one structure is `(N, 3, N, 3)` with zero rows and columns at padding, and a padded `(B, N, 3)` batch returns a stacked `(B, N, 3, N, 3)` tensor, like an unpadded batch. `hessian_vector_product` takes one row per input atom, `(N, 3)`, ignores the padding rows, and returns zeros there. Remove the padding rows and columns before diagonalizing a padded Hessian; otherwise each padding atom adds three zero eigenvalues.
+- **A structure made only of padding** returns zero energy, stress, and per-atom outputs, whatever its `charge` entry and cell. This allows batches of a fixed size. Unless every structure shares one value, it still needs its own entry in `charge`, `mult`, and `cell`.
+- **Flat `mol_idx` input:** padding rows may carry any valid system index. The number of systems is the largest index of any row plus one, so a system tagged only by padding rows keeps its place in the per-system outputs. Negative or out-of-range indices, real atoms that are not in ascending system order, and per-system inputs of the wrong length raise `ValueError`.
+
+A caller-supplied `nbmat` follows its own contract instead. In [mode 2](#batched-sparse-neighbor-matrices-mode-2) the caller marks the padding, which must be a contiguous tail with finite coordinates, and the Hessian covers the real atoms only: `(R, 3, R, 3)` per system. In a flat (mode 1) `nbmat`, only the final row may be padding.
 
 ### Autograd Graph Preservation
 
@@ -648,7 +667,7 @@ When `coord` does **not** have `requires_grad=True` (the default), inputs are de
 
 `stress`: `(3, 3)` or `(B, 3, 3)`, when requested.
 
-`hessian`: `(N, 3, N, 3)` or batched mode-2 equivalents, over real atoms.
+`hessian`: `(N, 3, N, 3)` or `(B, N, 3, N, 3)`, with zero rows and columns at [zero padding](#zero-padding); one tensor per system in a list for `mol_idx` input. An explicit mode-2 batch returns `(R, 3, R, 3)` per system over its real atoms.
 
 **Notes:**
 
@@ -895,6 +914,7 @@ Their synthesized runtime metadata remains format version 1 and records `has_emb
 | Hessian with hand-flattened multi-molecule input, or a dense 3D batch with `B > 1` | `NotImplementedError` (a global mode-2 batch splits per system instead) |
 | PME with nvalchemi-toolkit-ops < 0.4.1 | `RuntimeError` |
 | PBC with multiple molecules in a dense 3D batch | `NotImplementedError` (supported in global mode 2) |
+| Negative, out-of-range, or unsorted `mol_idx` | `ValueError` |
 | Invalid Coulomb method | `ValueError` |
 | `needs_dispersion=True` without `d3_params` | `ValueError` |
 | Partial or mixed PBC in mode 2 | `ValueError` on eager CPU; `RuntimeError` on CUDA or under `torch.compile` |
