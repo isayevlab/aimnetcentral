@@ -723,30 +723,47 @@ def _rename_indexed_output_keys(state_dict: Mapping[str, Tensor], names: Mapping
     return renamed
 
 
-def _check_output_settings(model: nn.Module, archive_outputs: Mapping[str, nn.Module]) -> None:
-    """Compare output settings that a state dict does not carry, such as ``cutoff_fn``.
+def _same_setting(value: float | str, expected: float | str) -> bool:
+    if isinstance(value, float) and isinstance(expected, (int, float)):
+        return math.isclose(value, expected, rel_tol=1e-6)
+    return value == expected
 
-    The converted model takes these from the YAML or from constructor defaults,
-    so a difference from the archive would change its results without any
-    mismatched state-dict key.
+
+def _check_output_settings(model: nn.Module, archive_outputs: Mapping[str, nn.Module]) -> None:
+    """Compare the parts of the outputs that a state dict does not carry.
+
+    The converted model takes settings such as ``cutoff_fn``, and modules
+    without weights such as the activation of an ``Output``, from the YAML or
+    from constructor defaults. A difference from the archive would change its
+    results without any mismatched state-dict key, so every submodule is
+    compared by name, class and scalar attributes. A submodule that only one
+    side has is a mismatch.
     """
     problems: list[str] = []
-    for name, built in model.get_submodule("outputs").named_children():
-        archived = archive_outputs.get(name)
-        if archived is None:  # SRCoulomb added by the conversion
+    for name, built_output in model.get_submodule("outputs").named_children():
+        if name not in archive_outputs:  # SRCoulomb added by the conversion
             continue
-        for key, value in vars(built).items():
-            if key.startswith("_") or key == "training" or not isinstance(value, (bool, int, float, str)):
+        # MLP() repeats one activation instance, which must not be skipped.
+        built_modules = dict(built_output.named_modules(remove_duplicate=False))
+        archived_modules = dict(archive_outputs[name].named_modules(remove_duplicate=False))
+        for path in dict.fromkeys([*archived_modules, *built_modules]):
+            where = f"outputs.{name}.{path}".rstrip(".")
+            built, archived = built_modules.get(path), archived_modules.get(path)
+            if built is None or archived is None:
+                problems.append(f"{where} exists only in the {'archive' if built is None else 'YAML'}")
                 continue
-            if not hasattr(archived, key):
+            archive_class = _output_class_name(str(archived.original_name))
+            if archive_class != type(built).__name__:
+                problems.append(f"{where} is {archive_class} in the archive but {type(built).__name__} in the YAML")
                 continue
-            expected = getattr(archived, key)
-            if isinstance(value, float) and isinstance(expected, (int, float)):
-                same = math.isclose(value, expected, rel_tol=1e-6)
-            else:
-                same = value == expected
-            if not same:
-                problems.append(f"outputs.{name}.{key} is {expected!r} in the archive but {value!r} in the YAML")
+            for key, value in vars(built).items():
+                if key.startswith("_") or key == "training" or not isinstance(value, (bool, int, float, str)):
+                    continue
+                if not hasattr(archived, key):
+                    continue
+                expected = getattr(archived, key)
+                if not _same_setting(value, expected):
+                    problems.append(f"{where}.{key} is {expected!r} in the archive but {value!r} in the YAML")
     if problems:
         raise ValueError("The YAML output settings do not match the archive: " + "; ".join(problems) + ".")
 

@@ -21,7 +21,7 @@ from aimnet.models.base import load_model
 from aimnet.models.utils import load_v1_model, validate_state_dict_keys
 
 
-def _output(key_out="energy"):
+def _output(key_out="energy", **mlp):
     return {
         "class": "aimnet.modules.Output",
         "kwargs": {
@@ -29,7 +29,8 @@ def _output(key_out="energy"):
             "n_out": 1,
             "key_in": "aim",
             "key_out": key_out,
-            "mlp": {"activation_fn": "torch.nn.GELU", "last_linear": True, "hidden": [4]},
+            # Two hidden layers, because MLP() then uses one activation instance twice.
+            "mlp": {"activation_fn": "torch.nn.GELU", "last_linear": True, "hidden": [4, 4], **mlp},
         },
     }
 
@@ -97,7 +98,7 @@ def _mirror(module: nn.Module, class_name: str | None = None) -> nn.Module:
             setattr(node, name, value)
     for name, tensor in [*module.named_parameters(recurse=False), *module.named_buffers(recurse=False)]:
         node.register_buffer(name, tensor.detach().clone())
-    for name, child in module.named_children():
+    for name, child in module._modules.items():  # named_children() skips repeated instances
         node.add_module(name, _mirror(child))
     return node
 
@@ -258,6 +259,11 @@ INDEXED_MISMATCHES = {
         {**BASE, "srrep": _with_kwargs(SRREP, cutoff_fn="none")},
         r"outputs\.srrep\.cutoff_fn is 'exp_cutoff' in the archive but 'none'",
     ),
+    "reduce_sum": (
+        {**BASE, "srrep": SRREP},
+        {**BASE, "srrep": _with_kwargs(SRREP, reduce_sum=False)},
+        r"outputs\.srrep\.reduce_sum is True in the archive but False",
+    ),
     "default_key_out": (
         {**BASE, "srrep": SRREP},
         {**BASE, "srrep": _module("SRRep", cutoff_fn="exp_cutoff", rc=2.2)},
@@ -265,8 +271,29 @@ INDEXED_MISMATCHES = {
     ),
     "d3ts_parameter": (
         {**BASE, "d3ts": D3TS},
-        {**BASE, "d3ts": _with_kwargs(D3TS, a1=0.7)},
-        r"outputs\.d3ts\.a1 is 0\.75 in the archive but 0\.7 in the YAML",
+        {**BASE, "d3ts": _with_kwargs(D3TS, a1=0.74)},
+        r"outputs\.d3ts\.a1 is 0\.75 in the archive but 0\.74 in the YAML",
+    ),
+    # Nested modules without weights: no state-dict key or shape changes.
+    "activation": (
+        BASE,
+        {**BASE, "energy_mlp": _output(activation_fn="torch.nn.SiLU")},
+        r"outputs\.energy_mlp\.mlp\.1 is GELU in the archive but SiLU in the YAML; outputs\.energy_mlp\.mlp\.3 is GELU",
+    ),
+    "activation_setting": (
+        BASE,
+        {**BASE, "energy_mlp": _output(activation_kwargs={"approximate": "tanh"})},
+        r"outputs\.energy_mlp\.mlp\.1\.approximate is 'none' in the archive but 'tanh'",
+    ),
+    "module_only_in_yaml": (
+        BASE,
+        {**BASE, "energy_mlp": _output(last_linear=False)},
+        r"outputs\.energy_mlp\.mlp\.5 exists only in the YAML",
+    ),
+    "module_only_in_archive": (
+        {**BASE, "energy_mlp": _output(last_linear=False)},
+        BASE,
+        r"outputs\.energy_mlp\.mlp\.5 exists only in the archive",
     ),
 }
 
