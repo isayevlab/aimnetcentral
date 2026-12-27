@@ -48,6 +48,7 @@ class _Member(NamedTuple):
     identity: tuple[Any, ...]  # equal for two members that are the same model
     family: str | None = None  # known from the source alone
     options: Mapping[str, Any] = MappingProxyType({})  # calculator arguments of this member only
+    mentioned_families: tuple[str, ...] = ()  # registry families that the source names in any way
 
 
 class AIMNet2EnsembleCalculator:
@@ -182,7 +183,9 @@ class AIMNet2EnsembleCalculator:
 
         self._check_no_cuda_graphs()
         families = [_built_family(calc, spec) for calc, spec in zip(self._calculators, specs, strict=True)]
-        _check_families(labels, families, allow_unknown=allow_unknown_family)
+        # The members of a Hugging Face ensemble share one config.json; for other sources a custom tag is a family.
+        custom_tag = _recorded_family(self._calculators[0]) if specs[0].identity[0] == "hf" else None
+        _check_families(labels, families, allow_unknown=allow_unknown_family, custom_tag=custom_tag)
         self._species = self._common_species(allow_unknown=allow_unknown_family)
         self._check_same(_fixed_settings)
         self._check_same(_adjustable_settings)
@@ -488,6 +491,7 @@ def _expand_source(
                 ("hf", source.name, i),
                 info.family,
                 {"ensemble_member": i, "revision": info.revision},
+                info.mentioned_families,
             )
             for i in indices
         ]
@@ -541,7 +545,10 @@ def _check_distinct(labels: list[str], identities: list[tuple[Any, ...]]) -> Non
         seen[identity] = label
 
 
-def _check_families(labels: list[str], families: list[str | None], *, allow_unknown: bool) -> None:
+def _check_families(
+    labels: list[str], families: list[str | None], *, allow_unknown: bool, custom_tag: str | None = None
+) -> None:
+    """Refuse members of different families, and of unknown ones; ``custom_tag`` is what a repository recorded."""
     known = {family: label for label, family in zip(labels, families, strict=True) if family is not None}
     if len(known) > 1:
         found = ", ".join(f"{label} is {family}" for family, label in known.items())
@@ -549,6 +556,12 @@ def _check_families(labels: list[str], families: list[str | None], *, allow_unkn
     if allow_unknown:
         return
     unknown = [label for label, family in zip(labels, families, strict=True) if family is None]
+    if unknown and custom_tag:
+        raise ValueError(
+            f"The model family of {', '.join(unknown)} is unknown: config.json records '{custom_tag}', which is not a "
+            f"registry family ({', '.join(load_model_registry()['families'])}). Pass allow_unknown_family=True to "
+            "accept it if you know that all members were trained on the same reference data."
+        )
     if unknown:
         raise ValueError(
             f"The model family of {', '.join(unknown)} is unknown, so the energy scales of the members may differ. "
@@ -557,22 +570,26 @@ def _check_families(labels: list[str], families: list[str | None], *, allow_unkn
         )
 
 
+def _recorded_family(calc: AIMNet2Calculator) -> str | None:
+    return (calc.metadata or {}).get("family") or None
+
+
 def _built_family(calc: AIMNet2Calculator, spec: _Member) -> str | None:
     """Family of a built member, after checking that the member follows the rules of that family."""
-    recorded = (calc.metadata or {}).get("family") or None
+    recorded = _recorded_family(calc)
+    # The calculator applies the rules of a family only if the metadata record its exact tag.
+    for family in spec.mentioned_families:
+        policy = dataclasses.replace(get_family_policy(family), family=None, members=())
+        if family != recorded and policy != FamilyPolicy():
+            raise ValueError(
+                f"config.json for {spec.label} names models of the family '{family}' but does not record the rules "
+                "of that family (dispersion correction, charge support), so its results would be wrong. "
+                f"Pass models='{family}' to load the family from the registry, or use a revision of the repository "
+                f"whose config.json records 'family': '{family}'."
+            )
     if spec.identity[0] == "hf" and get_family_policy(recorded).family is None:
         recorded = None  # a tag that only this repository uses says nothing about the energy scale
-    if recorded is not None or spec.family is None:
-        return recorded
-    # Inferred from names in the repository, so the calculator was built without the family's defaults.
-    if dataclasses.replace(get_family_policy(spec.family), family=None, members=()) != FamilyPolicy():
-        raise ValueError(
-            f"config.json for {spec.label} names models of the family '{spec.family}' but does not record the rules "
-            "of that family (dispersion correction, charge support), so its results would be wrong. "
-            f"Pass models='{spec.family}' to load the family from the registry, or use a revision of the repository "
-            "whose config.json records 'family'."
-        )
-    return spec.family
+    return recorded or spec.family
 
 
 def _fixed_settings(calc: AIMNet2Calculator) -> dict[str, Any]:

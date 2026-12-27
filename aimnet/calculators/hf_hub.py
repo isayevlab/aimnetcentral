@@ -421,15 +421,19 @@ class HFEnsembleInfo:
         Declared number of members, or None if the config does not say.
     family : str | None
         Registry family shared by all members: the ``family`` field, else the
-        family of the ``member_names``, else the one that ``family_name``
-        names by tag or alias. None when nothing is declared, when the
-        declared family is not in the registry, or when only some of the
-        names are in the registry.
+        family of the ``member_names``, else ``family_name``. Tags and aliases
+        count in any case, also with an ``aimnet2-`` prefix. None when nothing
+        is declared, when the declared family is not in the registry, or when
+        only some of the names are in the registry.
+    mentioned_families : tuple[str, ...]
+        Every registry family that one of these fields names, also when
+        ``family`` is None or differs.
     """
 
     revision: str | None
     n_members: int | None
     family: str | None
+    mentioned_families: tuple[str, ...] = ()
 
 
 def read_hf_ensemble_info(
@@ -458,10 +462,12 @@ def read_hf_ensemble_info(
         raise ValueError(
             f"config.json in '{repo_id_or_path}' declares ensemble_size {size} but lists {len(names)} member_names."
         )
+    family, mentioned = _declared_families(config, names, repo_id_or_path)
     return HFEnsembleInfo(
         revision=commit or revision,
         n_members=len(names) if names is not None else size,
-        family=_declared_family(config, names, repo_id_or_path),
+        family=family,
+        mentioned_families=mentioned,
     )
 
 
@@ -473,29 +479,35 @@ def _string_field(config: Mapping[str, Any], field: str) -> str | None:
 
 
 def _named_family(name: str) -> str | None:
-    """Registry family that ``name`` stands for: a tag, an alias, or ``aimnet2-<tag>``."""
+    """Registry family that ``name`` stands for in any case: a tag, a name, an alias, or ``aimnet2-<tag>``."""
+    name = name.lower()
     if try_resolve_registry_model_name(name) is not None:
         return get_registry_model_family(name)
-    return get_family_policy(name).family or get_family_policy(name.removeprefix("aimnet2-")).family
+    return get_family_policy(re.sub(r"^aimnet2[-_]", "", name)).family
 
 
-def _declared_family(config: Mapping[str, Any], member_names: list[str] | None, source: str) -> str | None:
+def _declared_families(
+    config: Mapping[str, Any], member_names: list[str] | None, source: str
+) -> tuple[str | None, tuple[str, ...]]:
+    """Return ``family`` and ``mentioned_families`` of :class:`HFEnsembleInfo`."""
     explicit, family_name = _string_field(config, "family"), _string_field(config, "family_name")
-    by_member = [
-        get_registry_model_family(name) if try_resolve_registry_model_name(name) is not None else None
-        for name in member_names or ()
-    ]
-    found = {family for family in (*by_member, explicit) if family is not None}
+    by_tag = _named_family(explicit) if explicit is not None else None
+    by_name = _named_family(family_name) if family_name is not None else None
+    by_member = [_named_family(name) for name in member_names or ()]
+    found = {family for family in by_member if family is not None}
+    if explicit is not None:
+        found.add(by_tag or explicit)
     if len(found) > 1:
         raise ValueError(
             f"config.json in '{source}' mixes model families {sorted(found)}; their energy scales are not comparable."
         )
+    mentioned = tuple(dict.fromkeys(family for family in (by_tag, *by_member, by_name) if family is not None))
     if explicit is not None:
-        return get_family_policy(explicit).family  # None for a tag that is not in the registry
+        return by_tag, mentioned  # None for a tag that is not in the registry
     if found:
         # Registry members listed next to unknown ones say nothing about the latter.
-        return found.pop() if None not in by_member else None
-    return _named_family(family_name) if family_name is not None else None
+        return (found.pop() if None not in by_member else None), mentioned
+    return by_name, mentioned
 
 
 def _snapshot_revision(local_dir: Path, requested_revision: str | None) -> str | None:

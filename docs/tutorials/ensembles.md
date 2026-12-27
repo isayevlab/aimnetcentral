@@ -211,3 +211,4 @@ Charges, dipole moment, stress, periodic cells and `get_hessian` work as with a 
 **What is not detected**
 
 - Calculators that you built separately from the same model. For example, `AIMNet2Calculator("aimnet2")` and `AIMNet2Calculator("aimnet2-wb97m-d3_0")` are the same model, but a calculator does not record its source. The same holds for two copies of one file. Such a duplicate lowers the spread without a warning. Pass names or paths instead of calculators where you can.
+- Missing family rules in calculators that you built from an old revision of a Hugging Face repository. Their metadata do not record a family, so a list of them with `allow_unknown_family=True` is accepted even if the family needs a dispersion correction or excludes charged systems, as `aimnet2-rxn` does.

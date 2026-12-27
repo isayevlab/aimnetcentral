@@ -666,13 +666,16 @@ def test_inconsistent_repo_declarations_raise(tmp_path, config, kwargs, message)
     "config",
     [
         *({"family_name": name} for name in ("my-models", "")),
-        *({"family": tag} for tag in ("my-models", "", f"aimnet2-{FAMILY}")),
+        *({"family": tag} for tag in ("my-models", "")),
         {"family": "my-models", "family_name": FAMILY},  # the explicit field decides
     ],
 )
 def test_repo_family_outside_the_registry_is_unknown(tmp_path, config):
     source = _write_repo(tmp_path / "repo", [1, 2], **config)
-    with pytest.raises(ValueError, match=r"family of member 0 .* is unknown"):
+    advice = "Record 'family' in the model metadata"
+    if config.get("family"):  # already recorded, so that advice would not help
+        advice = r"records 'my-models', which is not a registry family \(.*rxn.*\)\. Pass allow_unknown_family=True to"
+    with pytest.raises(ValueError, match=rf"family of member 0 .* is unknown.*{advice}"):
         AIMNet2EnsembleCalculator(source, device="cpu")
     AIMNet2EnsembleCalculator(source, device="cpu", allow_unknown_family=True)
 
@@ -692,7 +695,9 @@ def test_repo_family_of_a_wrong_type_raises(tmp_path, field, value):
     [
         {"family": FAMILY},
         *({"family_name": name} for name in (FAMILY, f"aimnet2-{FAMILY}", "aimnet2-2025")),
+        *({"family": tag} for tag in (f"aimnet2-{FAMILY}", FAMILY.upper(), "aimnet2-wb97m")),
         {"member_names": ["aimnet2", "aimnet2_wb97m_d3_1"]},
+        {"member_names": ["aimnet2", "aimnet2_wb97m_d3_1"], "family": "aimnet2"},
     ],
 )
 def test_repo_that_names_a_registry_family_is_accepted(tmp_path, config):
@@ -722,6 +727,44 @@ def test_repo_must_record_the_rules_of_its_family(tmp_path, family, route):
     assert ensemble.metadata["family"] == family
     assert ensemble.metadata["supports_charged_systems"] is policy.supports_charged_systems
     assert ensemble.has_external_dftd3 == (policy.posthoc_d3_params is not None)
+
+
+@pytest.mark.hf
+@pytest.mark.parametrize("family", FAMILIES_WITH_RULES)
+@pytest.mark.parametrize(
+    "config",
+    [
+        lambda family, member: {"member_names": [member, "other"]},
+        lambda family, member: {"member_names": [member, "other"], "family_name": "my-models"},
+        lambda family, member: {"family": "my-models", "family_name": family},
+        lambda family, member: {"family": FAMILY, "family_name": family},
+        lambda family, member: {"family": f"aimnet2-{family}"},
+        lambda family, member: {"family": f"aimnet2_{family}"},
+        lambda family, member: {"family": family.upper()},
+        lambda family, member: {"family": f"aimnet2-{family}", "member_names": [member, "other"]},
+        lambda family, member: {"member_names": [member.upper(), "other"]},
+        lambda family, member: {"family_name": f"AIMNet2-{family}"},
+    ],
+    ids=[
+        *("mixed names", "mixed names and family_name", "custom tag", "other tag", "prefixed tag", "underscore tag"),
+        *("upper-case tag", "prefixed tag and mixed names", "upper-case member", "mixed-case family_name"),
+    ],
+)
+def test_repo_that_mentions_a_family_must_follow_its_rules(tmp_path, family, config):
+    source = _write_repo(tmp_path / "repo", [1, 2], **config(family, get_family_policy(family).members[0]))
+    for allow in (False, True):
+        with pytest.raises(
+            ValueError, match=rf"family '{family}' but does not record the rules .*'family': '{family}'"
+        ):
+            AIMNet2EnsembleCalculator(source, device="cpu", allow_unknown_family=allow)
+
+
+@pytest.mark.hf
+@pytest.mark.parametrize("family", FAMILIES_WITH_RULES)
+def test_repo_that_records_its_family_may_use_other_names(tmp_path, family):
+    names = {"member_names": [get_family_policy(family).members[0], "other"], "family_name": "my-models"}
+    source = _write_repo(tmp_path / "repo", [1, 2], family=family, **names)
+    assert AIMNet2EnsembleCalculator(source, device="cpu").metadata["family"] == family
 
 
 def test_the_registry_has_a_family_with_rules():
@@ -779,10 +822,10 @@ def test_different_families_raise_even_with_opt_out():
             AIMNet2EnsembleCalculator(models, allow_unknown_family=allow)
 
 
-@pytest.mark.parametrize("families", [(None, None), (FAMILY, None), ("", "")])
+@pytest.mark.parametrize("families", [(None, None), (FAMILY, None), ("my-models", None), ("", "")])
 def test_unknown_family_needs_the_opt_out(families):
     models = [_calc(seed, family=family) for seed, family in enumerate(families)]
-    with pytest.raises(ValueError, match=r"family of .*member 1 .* is unknown.*allow_unknown_family=True"):
+    with pytest.raises(ValueError, match=r"member 1 .* is unknown.*Record 'family'.*allow_unknown_family=True"):
         AIMNet2EnsembleCalculator(models)
     assert "energy_std" in AIMNet2EnsembleCalculator(models, allow_unknown_family=True)(_single(0))
 
