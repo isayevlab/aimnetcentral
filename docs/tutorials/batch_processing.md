@@ -59,7 +59,7 @@ print(f"Forces shape: {result['forces'].shape}")
 
 !!! warning "mol_idx must be sorted in non-decreasing order"
 
-    The `mol_idx` tensor **must** be sorted: all atoms for molecule 0 come first, then all atoms for molecule 1, and so on. Values like `[0, 1, 0, 1]` will produce incorrect results. Always use `[0, 0, 1, 1]`.
+    The `mol_idx` tensor **must** be sorted: all atoms for molecule 0 come first, then all atoms for molecule 1, and so on. Values like `[0, 1, 0, 1]` raise a `ValueError`. Always use `[0, 0, 1, 1]`.
 
 !!! warning "charge shape must match number of molecules"
 

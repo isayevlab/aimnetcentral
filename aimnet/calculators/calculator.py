@@ -44,11 +44,6 @@ _SENTINEL = object()
 _sum_optional_tensor = derivatives.sum_optional_tensor
 _combine_external_terms = derivatives.combine_external_terms
 
-_UNSORTED_MOL_IDX = (
-    "mol_idx must list the atoms system by system in ascending order, for example [0, 0, 0, 1, 1]; "
-    "sort the atoms by system first."
-)
-
 # Per-atom outputs of the message-passing network that extract_features returns.
 _FEATURE_KEYS = ("aim", "charges", "spin_charges")
 
@@ -1907,11 +1902,12 @@ class AIMNet2Calculator:
             return self._split_batch_dim(data, int(coord.shape[0]))
         if coord.ndim == 2 and data.get("mol_idx") is not None:
             mol_idx = torch.as_tensor(data["mol_idx"])
-            if mol_idx.numel():
-                lowest, highest = torch.stack(torch.aminmax(mol_idx)).tolist()
-                n_charges = torch.as_tensor(data.get("charge", 0.0)).numel()
-                if self._count_systems(int(lowest), int(highest), coord.shape[0], n_charges) > 1:
-                    return self._split_mol_idx(data, mol_idx)
+            if data.get("nbmat") is None:
+                n_systems, _ = self._read_mol_idx(self.to_input_tensors(data))
+            else:
+                n_systems = int(mol_idx.max()) + 1 if mol_idx.numel() else 0
+            if n_systems > 1:
+                return self._split_mol_idx(data, mol_idx)
         return None
 
     @staticmethod
@@ -2219,25 +2215,15 @@ class AIMNet2Calculator:
         return hessian or self.nb_threshold < n_atoms or torch.device(self.device).type == "cpu" or periodic
 
     @staticmethod
-    def _count_systems(lowest: int, highest: int, n_rows: int, n_charges: int) -> int:
-        """Number of systems for the extreme ``mol_idx`` values; raise if they cannot index systems.
+    def _read_mol_idx(data: dict[str, Tensor]) -> tuple[int, bool]:
+        """Validate a flat ``mol_idx``; return the system count and whether the input has padding.
 
         Every tagged row counts, padding included, so a trailing system made
         only of padding keeps its place in the per-system inputs and outputs.
-        """
-        if lowest < 0:
-            raise ValueError(f"mol_idx must contain nonnegative system indices; got {lowest}.")
-        n_systems = highest + 1
-        if n_systems > n_rows and n_charges != n_systems:
-            raise ValueError(f"mol_idx refers to system {highest}, which is out of range for {n_rows} atoms.")
-        return n_systems
-
-    def _read_mol_idx(self, data: dict[str, Tensor]) -> tuple[int, bool]:
-        """Validate a flat ``mol_idx``; return the system count and whether the input has padding.
-
-        All checks share one host read, before anything is indexed by
-        ``mol_idx``: an out-of-range index on CUDA is a device-side assertion
-        that makes the process unusable.
+        Indices without any row are systems too, with zero energy. All checks
+        share one host read, before anything is indexed by ``mol_idx``: an
+        out-of-range index on CUDA is a device-side assertion that makes the
+        process unusable.
         """
         numbers, mol_idx = data["numbers"], data["mol_idx"]
         if mol_idx.shape != numbers.shape or not mol_idx.numel():
@@ -2245,16 +2231,21 @@ class AIMNet2Calculator:
                 f"mol_idx must contain one system index per atom; got shape {tuple(mol_idx.shape)} "
                 f"for numbers of shape {tuple(numbers.shape)}."
             )
+        pads = numbers.eq(0)
         lowest, highest = torch.aminmax(mol_idx)
-        ascending = (mol_idx[1:] >= mol_idx[:-1]).all()
-        checks = torch.stack((lowest, highest, ascending.to(lowest.dtype), numbers.eq(0).any().to(lowest.dtype)))
+        # Padding rows may carry any valid index, so only real atoms must ascend.
+        so_far = torch.where(pads, 0, mol_idx).cummax(0).values
+        ascending = (pads | (mol_idx >= so_far)).all()
+        checks = torch.stack((lowest, highest, ascending.to(lowest.dtype), pads.any().to(lowest.dtype)))
         low, high, is_ascending, padded = checks.tolist()
-        n_systems = self._count_systems(low, high, numbers.numel(), data["charge"].shape[0])
-        # Padding rows may carry any valid index; the real atoms of a padded
-        # input are checked once they are packed.
-        if not padded and not is_ascending:
-            raise ValueError(_UNSORTED_MOL_IDX)
-        return n_systems, bool(padded)
+        if low < 0:
+            raise ValueError(f"mol_idx must contain nonnegative system indices; got {low}.")
+        if not is_ascending:
+            raise ValueError(
+                "mol_idx must list the atoms system by system in ascending order, for example [0, 0, 0, 1, 1]; "
+                "sort the atoms by system first."
+            )
+        return high + 1, bool(padded)
 
     @staticmethod
     def _check_cell_count(data: dict[str, Tensor], n_systems: int) -> None:
@@ -2294,10 +2285,7 @@ class AIMNet2Calculator:
         sizes = torch.zeros(n_systems, dtype=torch.long, device=real.device)
         sizes.scatter_add_(0, mol_idx, torch.ones_like(mol_idx))
         has_atoms = sizes > 0
-        ascending = (mol_idx[1:] >= mol_idx[:-1]).all()
-        largest, all_occupied, is_ascending = torch.stack((sizes.max(), has_atoms.all(), ascending)).tolist()
-        if not is_ascending:
-            raise ValueError(_UNSORTED_MOL_IDX)
+        largest, all_occupied = torch.stack((sizes.max(), has_atoms.all())).tolist()
         occupied: Tensor | None = None
         if not all_occupied:
             occupied = has_atoms.nonzero().squeeze(-1)

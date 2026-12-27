@@ -3089,7 +3089,7 @@ def test_flat_pads_may_carry_any_valid_system_index(pad_calc, pad_reference, mol
     [
         ([-1, 0, 0, 0, 1, 1, 1, 1], "nonnegative"),
         ([0, 0, 0, -1, 1, 1, 1, 1], "nonnegative"),
-        ([0, 0, 0, 0, 1, 1, 1, 9], "out of range for 8 atoms"),
+        ([0, 0, 0, 0, 1, 1, 1, 9], "'charge' has 2 entries for 10 systems"),
         ([0, 0, 0, 0, 2, 2, 2, 2], "'charge' has 2 entries for 3 systems"),
         ([1, 1, 1, 0, 0, 0, 0, 0], "ascending order"),
         ([0, 0, 0, 0, 1, 1, 1], "one system index per atom"),
@@ -3104,13 +3104,41 @@ def test_invalid_mol_idx_raises_for_unpadded_and_hessian_input(pad_calc):
     data = _two_waters_with_pads([0, 0, 0, 0, 1, 1, 1, 1], charge=(0.0,))
     real = data["numbers"] != 0
     unpadded = {**data, "coord": data["coord"][real], "numbers": data["numbers"][real]}
-    with pytest.raises(ValueError, match="ascending order"):
-        pad_calc({**unpadded, "mol_idx": torch.tensor([1, 1, 1, 0, 0, 0])})
-    for bad in ([-1, 0, 0, 1, 1, 1], [0, 0, 0, 1, 1, 7]):
-        with pytest.raises(ValueError, match="mol_idx"):
-            pad_calc({**unpadded, "mol_idx": torch.tensor(bad)}, hessian=True)
+    for bad, message in (
+        ([1, 1, 1, 0, 0, 0], "ascending order"),
+        ([0, 1, 0, 1, 0, 1], "ascending order"),
+        ([-1, 0, 0, 1, 1, 1], "nonnegative"),
+        ([0, 0, 0, 1, 1], "one system index per atom"),
+    ):
+        for request in ({"forces": True}, {"hessian": True}):
+            with pytest.raises(ValueError, match=message):
+                pad_calc({**unpadded, "mol_idx": torch.tensor(bad)}, **request)
     with pytest.raises(ValueError, match="'cell' has 3 entries for 2 systems"):
         pad_calc({**data, "cell": torch.eye(3).repeat(3, 1, 1) * 9})
+
+
+@pytest.mark.parametrize(
+    ("mol_idx", "charge"),
+    [
+        ([5, 5, 5], [0.0]),
+        ([5, 5, 5], 0.0),
+        ([5, 5, 5], [1.0, 1.0, 1.0, 1.0, 1.0, 0.0]),
+        ([0, 0, 0, 7, 7, 7], [0.0]),
+        ([0, 0, 0, 7, 7, 7], 0.0),
+        ([1, 1, 1, 2, 2, 2], [2.0, 0.0, 0.0]),
+    ],
+)
+def test_sparse_system_indices_keep_empty_systems(pad_calc, pad_reference, mol_idx, charge):
+    """Unpadded input may skip system indices; a skipped system has zero energy."""
+    coord, numbers, _ = _PAD_SYSTEMS[0]
+    copies = len(mol_idx) // 3
+    data = {"coord": coord * copies, "numbers": numbers * copies, "mol_idx": mol_idx, "charge": charge}
+    out = pad_calc(data, forces=True)
+    expected = torch.zeros(max(mol_idx) + 1, dtype=torch.float64)
+    expected[sorted(set(mol_idx))] = pad_reference[0]["energy"]
+    torch.testing.assert_close(out["energy"], expected, atol=1e-5, rtol=0)
+    torch.testing.assert_close(out["charges"], pad_reference[0]["charges"].repeat(copies), atol=2e-5, rtol=0)
+    torch.testing.assert_close(out["forces"], pad_reference[0]["forces"].repeat(copies, 1), atol=2e-5, rtol=0)
 
 
 def test_padded_hessian_keeps_the_caller_layout(pad_calc, pad_reference):
@@ -3279,15 +3307,29 @@ def test_padded_hessian_and_hvp_cuda(pad_calc_cuda):
 
 
 @pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:Switching to DSF Coulomb")
 def test_flat_pad_tagged_system_zero_cuda(pad_calc_cuda):
     """This input used to trip a device-side assertion, after which every CUDA call in the process failed."""
     out = pad_calc_cuda(_two_waters_with_pads([0, 0, 0, 0, 1, 1, 1, 0], device="cuda"), forces=True)
     ref = pad_calc_cuda(_single_input(0, "cuda"), forces=True)
     torch.testing.assert_close(out["energy"], ref["energy"].repeat(2), atol=1e-5, rtol=0)
     _assert_atoms(out["forces"], [0, 1, 2, 4, 5, 6], ref["forces"].repeat(2, 1))
-    for bad in ([0, 0, 0, 0, 1, 1, 1, 9], [0, 0, 0, -1, 1, 1, 1, 1], [1, 1, 1, 0, 0, 0, 0, 0]):
-        with pytest.raises(ValueError, match="mol_idx"):
+    for bad, message in (
+        ([0, 0, 0, 0, 1, 1, 1, 9], "'charge' has 2 entries for 10 systems"),
+        ([0, 0, 0, -1, 1, 1, 1, 1], "nonnegative"),
+        ([1, 1, 1, 0, 0, 0, 0, 0], "ascending order"),
+    ):
+        with pytest.raises(ValueError, match=message):
             pad_calc_cuda(_two_waters_with_pads(bad, device="cuda"), forces=True)
+    # Skipped system indices are valid, with a shared charge and a shared cell.
+    for extra in ({}, {"cell": torch.eye(3, device="cuda") * 9}):
+        single = pad_calc_cuda({**_single_input(0, "cuda"), **extra}, forces=True)
+        sparse = {**_single_input(0, "cuda"), "mol_idx": torch.full((3,), 50, device="cuda"), **extra}
+        out = pad_calc_cuda(sparse, forces=True)
+        assert out["energy"].shape == (51,)
+        assert torch.count_nonzero(out["energy"][:50]) == 0
+        torch.testing.assert_close(out["energy"][50:], single["energy"], atol=1e-5, rtol=0)
+        torch.testing.assert_close(out["forces"], single["forces"], atol=2e-5, rtol=1e-6)
     torch.cuda.synchronize()
     again = pad_calc_cuda(_single_input(0, "cuda"))
     torch.testing.assert_close(again["energy"], ref["energy"], atol=1e-5, rtol=0)

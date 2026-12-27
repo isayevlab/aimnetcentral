@@ -579,7 +579,7 @@ calc.set_dftd3_cutoff(cutoff=20.0, smoothing_fraction=0.25)  # smoothing from 15
 | Key | Type | Shape | Description |
 | --- | --- | --- | --- |
 | `mult` | `float32` | `(B,)` | Multiplicity |
-| `mol_idx` | `int64` | `(N,)` | System index per atom, starting at zero, atoms listed system by system in ascending order |
+| `mol_idx` | `int64` | `(N,)` | Nonnegative system index per atom, atoms listed system by system in ascending order |
 | `cell` | `float32` | `(3, 3)` or `(B, 3, 3)` | Unit cell vectors |
 | `pbc` | `bool` | `(3,)` or `(B, 3)` | Periodic directions (mode 2 requires all three) |
 | `nbmat` | signed int | `(N, max_nb)` or `(B, N, M)` | Pre-computed neighbor matrix; 3D means global mode 2 |
@@ -622,7 +622,7 @@ result["forces"]  # (2, 3, 3), zeros in the last row of the second structure
 
 - **Outputs keep the caller's layout.** `charges`, `spin_charges`, and `forces` are zero at padding. The Hessian of one structure is `(N, 3, N, 3)` with zero rows and columns at padding, and a padded `(B, N, 3)` batch returns a stacked `(B, N, 3, N, 3)` tensor, like an unpadded batch. `hessian_vector_product` takes one row per input atom, `(N, 3)`, ignores the padding rows, and returns zeros there. Remove the padding rows and columns before diagonalizing a padded Hessian; otherwise each padding atom adds three zero eigenvalues.
 - **A structure made only of padding** returns zero energy, stress, and per-atom outputs, whatever its `charge` entry and cell. This allows batches of a fixed size. Unless every structure shares one value, it still needs its own entry in `charge`, `mult`, and `cell`.
-- **Flat `mol_idx` input:** padding rows may carry any valid system index. The number of systems is the largest index of any row plus one, so a system tagged only by padding rows keeps its place in the per-system outputs. Negative or out-of-range indices, real atoms that are not in ascending system order, and per-system inputs of the wrong length raise `ValueError`.
+- **Flat `mol_idx` input:** padding rows may carry any valid system index. The number of systems is the largest index of any row plus one, so a system tagged only by padding rows keeps its place in the per-system outputs, and so does an index that no row uses. A `mol_idx` of the wrong length, negative indices, real atoms that are not in ascending system order, and per-system inputs of the wrong length raise `ValueError`, with or without `hessian=True`.
 
 A caller-supplied `nbmat` follows its own contract instead. In [mode 2](#batched-sparse-neighbor-matrices-mode-2) the caller marks the padding, which must be a contiguous tail with finite coordinates, and the Hessian covers the real atoms only: `(R, 3, R, 3)` per system. In a flat (mode 1) `nbmat`, only the final row may be padding.
 
@@ -914,7 +914,7 @@ Their synthesized runtime metadata remains format version 1 and records `has_emb
 | Hessian with hand-flattened multi-molecule input, or a dense 3D batch with `B > 1` | `NotImplementedError` (a global mode-2 batch splits per system instead) |
 | PME with nvalchemi-toolkit-ops < 0.4.1 | `RuntimeError` |
 | PBC with multiple molecules in a dense 3D batch | `NotImplementedError` (supported in global mode 2) |
-| Negative, out-of-range, or unsorted `mol_idx` | `ValueError` |
+| Negative, unsorted, or wrong-length `mol_idx` | `ValueError` |
 | Invalid Coulomb method | `ValueError` |
 | `needs_dispersion=True` without `d3_params` | `ValueError` |
 | Partial or mixed PBC in mode 2 | `ValueError` on eager CPU; `RuntimeError` on CUDA or under `torch.compile` |
