@@ -306,8 +306,8 @@ Some legacy archives, such as AQuaRef, store their outputs as a list, so the wei
 - The class is the same at every position. `D3BJ`, the former name of `DFTD3`, counts as `DFTD3`.
 - `key_in` and `key_out`, where the YAML states them, are the same.
 - For outputs that stay in the model, the submodules, their classes and their settings are the same, for example the activation of an `Output` or the `cutoff_fn` of an `SRRep`.
-- The archive tells its outputs apart. Two outputs with the same class and weight shapes are refused if the archive does not expose their `key_in` or `key_out` and they could be exchanged unnoticed.
-- The archive does not have both tabulated (`DFTD3`) and learned (`D3TS`) dispersion.
+- The archive tells its outputs apart. Two outputs with the same class and weight shapes are refused if the archive does not expose a `key_in` or `key_out` that the YAML states for them and they could be exchanged unnoticed.
+- The archive does not have both tabulated (`DFTD3`) and learned (`D3TS`) dispersion, or more than one tabulated dispersion output.
 - The reserved names below are used for their classes, and only for them.
 
 | Reserved name   | Class             |
