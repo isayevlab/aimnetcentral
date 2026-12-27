@@ -3336,6 +3336,104 @@ def test_all_pad_structure_keeps_spin_charges():
     assert set(out) == set(real)
 
 
+@pytest.mark.filterwarnings("ignore:Switching to DSF Coulomb")
+@pytest.mark.parametrize("layout", ["single", "batch", "flat"])
+def test_all_pad_input_keeps_the_autograd_graph(pad_calc, layout):
+    """Gradients of an input without real atoms are zeros of the caller's shape, not an error."""
+    batch, _ = _padded_batch("tail", "nan")
+    batch["numbers"] = torch.zeros_like(batch["numbers"])
+    data = {"single": {k: v[1] for k, v in batch.items()}, "batch": batch, "flat": _flat_input(batch)}[layout]
+    n_systems = 1 if layout == "single" else 3
+    inputs = {
+        "coord": data["coord"],
+        "charge": torch.zeros(n_systems),
+        "cell": torch.eye(3).repeat(n_systems, 1, 1) * 9,
+    }
+    for request_kwargs in ({}, {"forces": True, "stress": True}, {"hessian": True}):
+        leaves = {key: value.clone().requires_grad_(True) for key, value in inputs.items()}
+        out = pad_calc({**data, **leaves}, **request_kwargs)
+        energy, forces = out["energy"], out.get("forces")
+        if isinstance(energy, list):  # one entry per system for a flat Hessian request
+            energy, forces = torch.cat(energy), torch.cat(forces)
+            assert [h.shape for h in out["hessian"]] == [(_PAD_N, 3, _PAD_N, 3)] * 3
+        assert torch.count_nonzero(energy) == 0
+        for key, grad in zip(leaves, torch.autograd.grad(energy.sum(), list(leaves.values())), strict=True):
+            assert torch.equal(grad, torch.zeros_like(inputs[key]))
+        if forces is not None:
+            assert forces.shape == data["coord"].shape
+            assert torch.count_nonzero(forces) == 0
+            # As in a real evaluation: forces are detached unless a Hessian or training needs their graph.
+            assert forces.requires_grad == ("hessian" in request_kwargs)
+    if layout == "single":
+        coord = inputs["coord"].clone().requires_grad_(True)
+        product = pad_calc.hessian_vector_product({**data, "coord": coord}, torch.ones(_PAD_N, 3), create_graph=True)
+        assert torch.equal(torch.autograd.grad(product.sum(), coord)[0], torch.zeros(_PAD_N, 3))
+
+
+def test_all_pad_input_can_be_trained_on():
+    """A training step on a batch without real atoms runs and leaves zero gradients."""
+    calc = AIMNet2Calculator("aimnet2", device="cpu", train=True)
+    batch, _ = _padded_batch("tail", "nan")
+    empty = {**batch, "numbers": torch.zeros_like(batch["numbers"])}
+    parameters = [p for p in calc.model.parameters() if p.requires_grad]
+    assert parameters
+    for request_kwargs, key in (({}, "energy"), ({"forces": True}, "energy"), ({"forces": True}, "forces")):
+        calc.model.zero_grad(set_to_none=True)
+        calc(empty, **request_kwargs)[key].pow(2).sum().backward()
+        assert all(torch.count_nonzero(p.grad) == 0 for p in parameters)
+
+
+class _WithStdOutputs(torch.nn.Module):
+    """Adds ensemble-style ``_std`` outputs, which the calculator's output filter passes on."""
+
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, data):
+        data = self.model(data)
+        data["energy_std"] = torch.ones_like(data["energy"])
+        data["charges_std"] = data["charges"].abs()
+        return data
+
+
+@pytest.mark.parametrize("layout", ["batch", "flat"])
+@pytest.mark.parametrize("empty_slot", [0, 1, 2])
+@pytest.mark.parametrize("others", ["full", "padded"])
+def test_std_outputs_follow_the_callers_layout(pad_reference, monkeypatch, layout, empty_slot, others):
+    calc = AIMNet2Calculator("aimnet2", device="cpu")
+    monkeypatch.setattr(calc, "model", _WithStdOutputs(calc.model))
+    coord, numbers, _ = _PAD_SYSTEMS[0]
+    n_atoms = 3 if others == "full" else 5
+    data = {
+        "coord": torch.zeros(3, n_atoms, 3),
+        "numbers": torch.zeros(3, n_atoms, dtype=torch.long),
+        "charge": torch.zeros(3),
+    }
+    occupied = [slot for slot in range(3) if slot != empty_slot]
+    data["coord"][occupied, :3] = torch.tensor(coord)
+    data["numbers"][occupied, :3] = torch.tensor(numbers)
+    request = data if layout == "batch" else _flat_input(data)
+    atom_shape = tuple(request["numbers"].shape)
+    out = calc(request)
+    assert out["energy_std"].shape == (3,)
+    assert out["charges_std"].shape == atom_shape
+    hessian = calc(request, hessian=True)
+    if layout == "batch":
+        assert hessian["energy_std"].shape == (3, 1)
+        assert hessian["charges_std"].shape == atom_shape
+    else:
+        assert [value.shape for value in hessian["charges_std"]] == [(n_atoms,)] * 3
+        hessian = {key: torch.cat(value) for key, value in hessian.items() if key != "hessian"}
+    for result in (out, hessian):
+        torch.testing.assert_close(result["charges_std"], result["charges"].abs(), atol=0, rtol=0)
+        assert result["energy_std"].flatten().tolist() == [float(slot != empty_slot) for slot in range(3)]
+        assert result["energy"].flatten()[empty_slot] == 0
+        torch.testing.assert_close(
+            result["energy"].reshape(3)[occupied], pad_reference[0]["energy"].repeat(2), atol=1e-5, rtol=0
+        )
+
+
 def test_padded_batch_keeps_the_autograd_graph(pad_calc, pad_reference):
     batch, slots = _padded_batch("interior", "nan")
     coord = batch["coord"].requires_grad_(True)

@@ -2135,6 +2135,7 @@ class AIMNet2Calculator:
             results = [evaluate(sub) for sub in subsystems]
         finally:
             self._restore_eval_state(eval_state)
+        self._align_std_outputs(results)
         out: dict[str, Any] = {}
         for k in results[0]:
             vals = [r[k] for r in results]
@@ -2143,6 +2144,24 @@ class AIMNet2Calculator:
             else:
                 out[k] = vals
         return out
+
+    def _align_std_outputs(self, results: list[dict[str, Any]]) -> None:
+        """Give every structure of a Hessian batch the same ``_std`` outputs, in place.
+
+        A structure without real atoms never reaches the model, so it lacks
+        the ``_std`` keys the others may have; it gets zeros shaped like the
+        quantity itself. The dummy row that an unpadded structure keeps on its
+        per-atom ``_std`` outputs is dropped when another structure has none.
+        """
+        for key in dict.fromkeys(k for result in results for k in result if k.endswith("_std")):
+            quantity = key.removesuffix("_std")
+            evaluated = next(result[key] for result in results if key in result)
+            for result in results:
+                if key not in result:
+                    result[key] = torch.zeros_like(result.get(quantity, evaluated))
+            if quantity in self.atom_feature_keys and any(len(r[key]) == len(r[quantity]) for r in results):
+                for result in results:
+                    result[key] = result[key][: len(result[quantity])]
 
     def to_input_tensors(self, data: dict[str, Any]) -> dict[str, Tensor]:
         ret = {}
@@ -2352,23 +2371,42 @@ class AIMNet2Calculator:
         layout = self._packed_layout
         return layout is not None and layout.real.numel() == 0
 
+    def _zero_with_graph(self, data: dict[str, Tensor]) -> Tensor:
+        """A scalar zero that depends on every input and parameter requiring gradients.
+
+        Without real atoms the model does not run, yet callers may still
+        differentiate the result, as the dense path allows. Sums over empty
+        slices give exact zeros and zero gradients whatever the values are;
+        padding coordinates may be ``nan``.
+        """
+        zero = data["coord"].new_zeros(())
+        for tensor in (*data.values(), *self.model.parameters()):
+            if tensor.requires_grad:
+                zero = zero + tensor.flatten()[:0].sum().to(zero)
+        return zero
+
     def _empty_output(
         self, data: dict[str, Tensor], layout: _PackedLayout, *, forces: bool, stress: bool, hessian: bool
     ) -> dict[str, Tensor]:
         """Zero outputs for an input without real atoms, with the keys and dtypes of a real evaluation."""
         coord = data["coord"]
+        if forces or hessian:
+            coord.requires_grad_(True)  # as set_grad_tensors does
+        link = self._zero_with_graph(data)
         out = {
-            "charges": coord.new_zeros(layout.shape),
-            "energy": coord.new_zeros(layout.n_systems, dtype=torch.float64),
+            "charges": coord.new_zeros(layout.shape) + link,
+            "energy": coord.new_zeros(layout.n_systems, dtype=torch.float64) + link,
         }
         if self.is_nse:
-            out["spin_charges"] = coord.new_zeros(layout.shape)
+            out["spin_charges"] = coord.new_zeros(layout.shape) + link
+        if not (hessian or self._train):
+            link = link.detach()  # derivatives carry a graph only when create_graph is set
         if forces or hessian:
-            out["forces"] = coord.new_zeros((*layout.shape, 3))
+            out["forces"] = coord.new_zeros((*layout.shape, 3)) + link
         if stress:
             cell = data.get("cell")
             assert cell is not None, "Stress calculation requires cell"
-            out["stress"] = cell.new_zeros((3, 3) if cell.ndim == 2 else (layout.n_systems, 3, 3))
+            out["stress"] = cell.new_zeros((3, 3) if cell.ndim == 2 else (layout.n_systems, 3, 3)) + link
         if hessian:
             n_atoms = layout.shape.numel()
             out["hessian"] = coord.new_zeros((n_atoms, 3, n_atoms, 3))
@@ -2443,13 +2481,16 @@ class AIMNet2Calculator:
     def mol_unflatten(self, data: dict[str, Tensor], batch=None) -> dict[str, Tensor]:
         layout = self._packed_layout
         if batch is None and layout is not None:
+            n_real = layout.real.numel()
             for k, v in data.items():
-                if k in self.atom_feature_keys:
-                    data[k] = layout.expand_atoms(v)
-                elif k in ("energy", "stress"):
-                    data[k] = layout.expand_systems(v)
-                elif k == "hessian":
+                quantity = k.removesuffix("_std")  # keep_only also passes <output>_std
+                if quantity in self.atom_feature_keys:
+                    # unpad_output leaves the dummy row on per-atom _std outputs
+                    data[k] = layout.expand_atoms(v[:n_real])
+                elif quantity == "hessian":
                     data[k] = layout.expand_hessian(v)
+                elif quantity in self.keys_out:
+                    data[k] = layout.expand_systems(v)
             return data
         batch = batch if batch is not None else self._batch
         if batch is not None:
@@ -2816,7 +2857,8 @@ class AIMNet2Calculator:
             vecs = torch.as_tensor(vectors, device=prepared["coord"].device)
             self._check_hvp_vectors(vecs, layout.shape.numel())
             periodic = self._coulomb_method in ("ewald", "pme")
-            return torch.zeros_like(vecs, dtype=torch.float64 if periodic else prepared["coord"].dtype)
+            product = torch.zeros_like(vecs, dtype=torch.float64 if periodic else prepared["coord"].dtype)
+            return product + self._zero_with_graph(prepared) if create_graph else product
         if "mol_idx" in prepared and prepared["mol_idx"][-1] > 0:
             raise NotImplementedError("hessian_vector_product supports a single structure only.")
         prepared = self.set_grad_tensors(prepared, forces=True, hessian=True)
