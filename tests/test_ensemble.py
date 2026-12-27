@@ -1,0 +1,880 @@
+"""Tests for AIMNet2EnsembleCalculator with small, randomly initialized AIMNet2 models."""
+
+import copy
+import inspect
+import json
+import weakref
+
+import pytest
+import torch
+import yaml
+
+from aimnet.calculators import AIMNet2Calculator, AIMNet2EnsembleCalculator, model_registry
+from aimnet.calculators.model_registry import get_family_policy, load_model_registry
+from aimnet.calculators.resolve import classify_model_source
+from aimnet.config import build_module
+
+pytestmark = [
+    pytest.mark.filterwarnings("ignore:AIMNet2Calculator instances from different families"),
+    pytest.mark.filterwarnings("ignore:Switching to DSF Coulomb"),
+]
+
+FAMILY = "wb97m-d3"
+SPECIES = [1, 6, 7, 8]
+D3_PARAMS = {"s6": 1.0, "s8": 0.3908, "a1": 0.566, "a2": 3.128}
+
+# Water, hydroxide, formaldehyde: different sizes and one net charge.
+SYSTEMS = (
+    ([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]], [8, 1, 1], 0.0),
+    ([[0.0, 0.0, 0.0], [0.97, 0.0, 0.0]], [8, 1], -1.0),
+    ([[0.0, 0.0, 0.0], [0.0, 0.0, 1.21], [0.0, 0.94, -0.59], [0.0, -0.94, -0.59]], [6, 8, 1, 1], 0.0),
+)
+
+
+def _model_config(channels: int = 1) -> dict:
+    module = "aimnet.modules."
+    return {
+        "class": "aimnet.models.AIMNet2",
+        "kwargs": {
+            "aev": {"rc_s": 5.0, "nshifts_s": 4},
+            "nfeature": 4,
+            "d2features": True,
+            "ncomb_v": 4,
+            "hidden": [[8], [8], [8]],
+            "aim_size": 8,
+            "num_charge_channels": channels,
+            "outputs": {
+                "energy_mlp": {
+                    "class": module + "Output",
+                    "kwargs": {"mlp": {"hidden": [8]}, "n_in": 8, "n_out": 1, "key_in": "aim", "key_out": "energy"},
+                },
+                "atomic_sum": {"class": module + "AtomicSum", "kwargs": {"key_in": "energy", "key_out": "energy"}},
+            },
+        },
+    }
+
+
+def _metadata(**changes) -> dict:
+    return {
+        "cutoff": 5.0,
+        "needs_coulomb": True,
+        "needs_dispersion": False,
+        "coulomb_mode": "none",
+        "implemented_species": SPECIES,
+        "family": FAMILY,
+        **changes,
+    }
+
+
+def _model(seed: int, *, channels: int = 1, metadata: dict | None = None, **changes) -> torch.nn.Module:
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        model = build_module(_model_config(channels))
+    model._metadata = _metadata(**changes) if metadata is None else metadata
+    return model
+
+
+def _calc(seed: int, *, options: dict | None = None, **kwargs) -> AIMNet2Calculator:
+    return AIMNet2Calculator(_model(seed, **kwargs), device="cpu", **(options or {}))
+
+
+@pytest.fixture(scope="module")
+def ensemble() -> AIMNet2EnsembleCalculator:
+    """Three members with different weights, shared by the tests that do not change settings."""
+    return AIMNet2EnsembleCalculator([_model(seed) for seed in (1, 2, 3)], device="cpu")
+
+
+def _single(index: int) -> dict[str, torch.Tensor]:
+    coord, numbers, charge = SYSTEMS[index]
+    return {"coord": torch.tensor(coord), "numbers": torch.tensor(numbers), "charge": torch.tensor([charge])}
+
+
+def _flat(order=(0, 1, 2), mol_idx=None) -> dict[str, torch.Tensor]:
+    parts = [_single(i) for i in order]
+    ids = range(len(parts)) if mol_idx is None else mol_idx
+    return {
+        "coord": torch.cat([part["coord"] for part in parts]),
+        "numbers": torch.cat([part["numbers"] for part in parts]),
+        "mol_idx": torch.cat([torch.full((len(p["numbers"]),), i) for i, p in zip(ids, parts, strict=True)]),
+        "charge": torch.cat([part["charge"] for part in parts]),
+    }
+
+
+def _padded(n_atoms: int = 6) -> dict[str, torch.Tensor]:
+    coord, numbers = torch.zeros(3, n_atoms, 3), torch.zeros(3, n_atoms, dtype=torch.long)
+    for row in range(3):
+        part = _single(row)
+        coord[row, : len(part["numbers"])] = part["coord"]
+        numbers[row, : len(part["numbers"])] = part["numbers"]
+    return {"coord": coord, "numbers": numbers, "charge": torch.tensor([s[2] for s in SYSTEMS])}
+
+
+def _reference(ensemble: AIMNet2EnsembleCalculator, data: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Mean and sample standard deviation of one structure, written out from separate member calls."""
+    results = [calc(data, forces=True) for calc in ensemble.calculators]
+    m = len(results)
+    out = {}
+    for key in ("energy", "charges", "forces"):
+        values = [result[key].detach().double() for result in results]
+        mean = sum(values) / m
+        out[key] = mean
+        squares = sum((value - mean) ** 2 for value in values) / (m - 1)
+        out[f"{key}_std"] = (squares.sum(-1) if key == "forces" else squares) ** 0.5
+    out["max_force_std"] = out["forces_std"].max().reshape(1)
+    return out
+
+
+def _close(actual, expected, atol=1e-5):
+    torch.testing.assert_close(actual.double(), expected.double(), atol=atol, rtol=1e-5)
+
+
+# --- means and disagreement -----------------------------------------------------------------------------------------
+
+
+def test_single_structure_matches_manual_statistics(ensemble):
+    data = _single(2)
+    out = ensemble(data, forces=True)
+    expected = _reference(ensemble, data)
+    assert set(out) == set(expected)
+    for key, value in expected.items():
+        assert out[key].shape == value.shape, key
+        _close(out[key], value)
+        assert value.abs().max() > 1e-3, f"{key} is too small to test anything"
+    assert out["max_force_std"].shape == out["energy"].shape == (1,)
+
+
+def test_two_members_with_equal_weights_agree_exactly():
+    model = _model(1)
+    ensemble = AIMNet2EnsembleCalculator([model, copy.deepcopy(model), copy.deepcopy(model)], device="cpu")
+    out = ensemble(_flat(), forces=True)
+    single = ensemble.calculators[0](_flat(), forces=True)
+    for key in ("energy", "charges", "forces"):
+        assert torch.equal(out[key], single[key])
+        assert torch.count_nonzero(out[f"{key}_std"]) == 0
+    assert out["max_force_std"].tolist() == [0.0, 0.0, 0.0]
+
+
+def test_dense_batch_matches_separate_structures(ensemble):
+    first = _single(2)
+    second = {**first, "coord": first["coord"] * 1.05}
+    batch = {
+        "coord": torch.stack([first["coord"], second["coord"]]),
+        "numbers": torch.stack([first["numbers"]] * 2),
+        "charge": torch.zeros(2),
+    }
+    out = ensemble(batch, forces=True)
+    assert out["energy_std"].shape == out["max_force_std"].shape == (2,)
+    assert out["forces_std"].shape == (2, 4)
+    for row, data in enumerate((first, second)):
+        for key, value in _reference(ensemble, data).items():
+            _close(out[key][row], value[0] if key in ("energy", "energy_std", "max_force_std") else value)
+    assert out["max_force_std"][0] != out["max_force_std"][1]
+
+
+def test_padded_batch_matches_separate_structures(ensemble):
+    batch = _padded()
+    out = ensemble(batch, forces=True)
+    assert out["max_force_std"].shape == (3,)
+    assert out["forces"].shape == (3, 6, 3)
+    for row in range(3):
+        n_atoms = len(SYSTEMS[row][1])
+        for key, value in _reference(ensemble, _single(row)).items():
+            if key in ("energy", "energy_std", "max_force_std"):
+                _close(out[key][row], value[0])
+            else:
+                _close(out[key][row, :n_atoms], value)
+                assert torch.count_nonzero(out[key][row, n_atoms:]) == 0
+
+
+@pytest.mark.parametrize("as_list", [False, True])
+def test_flat_mol_idx_reports_disagreement_per_structure(ensemble, as_list):
+    data = _flat()
+    out = ensemble({**data, "mol_idx": data["mol_idx"].tolist()} if as_list else data, forces=True)
+    assert out["energy"].shape == out["energy_std"].shape == out["max_force_std"].shape == (3,)
+    for i in range(3):
+        atoms = data["mol_idx"] == i
+        for key, value in _reference(ensemble, _single(i)).items():
+            _close(out[key][i] if out[key].shape[0] == 3 else out[key][atoms], value[0] if len(value) == 1 else value)
+    assert len(set(out["max_force_std"].tolist())) == 3
+
+
+def test_flat_mol_idx_with_padding_and_a_skipped_index(ensemble):
+    data = _flat(order=(0, 2), mol_idx=(0, 2))  # nothing belongs to system 1
+    data["charge"] = torch.zeros(3)
+    data["coord"] = torch.cat([data["coord"], torch.zeros(1, 3)])
+    data["numbers"] = torch.cat([data["numbers"], torch.tensor([0])])
+    data["mol_idx"] = torch.cat([data["mol_idx"], torch.tensor([2])])
+    out = ensemble(data, forces=True)
+    expected = [_reference(ensemble, _single(i))["max_force_std"].item() for i in (0, 2)]
+    _close(out["max_force_std"], torch.tensor([expected[0], 0.0, expected[1]]))
+    assert out["energy_std"][1] == 0
+    assert out["forces_std"][-1] == 0
+
+
+@pytest.mark.parametrize("with_padding_row", [False, True])
+def test_flat_input_with_explicit_nbmat(ensemble, with_padding_row):
+    # Two water molecules; each atom lists the other two, and row 6 is the padding row.
+    water = _single(0)
+    data = {
+        "coord": torch.cat([water["coord"], water["coord"] * 1.05, torch.zeros(1, 3)]),
+        "numbers": torch.tensor([8, 1, 1, 8, 1, 1, 0]),
+        "mol_idx": torch.tensor([0, 0, 0, 1, 1, 1, 1]),
+        "charge": torch.zeros(2),
+    }
+    if not with_padding_row:
+        data = {key: value if key == "charge" else value[:-1] for key, value in data.items()}
+    data["nbmat"] = torch.tensor([[1, 2], [0, 2], [0, 1], [4, 5], [3, 5], [3, 4], [6, 6]])
+    data["nbmat_lr"] = data["nbmat"]
+    out = ensemble(data, forces=True)
+    assert out["max_force_std"].shape == (2,)
+    for i, coord in enumerate((water["coord"], water["coord"] * 1.05)):
+        _close(out["max_force_std"][i], _reference(ensemble, {**water, "coord": coord})["max_force_std"][0])
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_nan_forces_of_one_structure_stay_visible(monkeypatch, device):
+    ensemble = AIMNet2EnsembleCalculator([_model(1), _model(2)], device=device)
+
+    def spoil(result):
+        result["forces"][3] = float("nan")  # the first atom of hydroxide; its second atom stays finite
+        return result
+
+    _patch_result(monkeypatch, ensemble.calculators[1], spoil)
+    out = ensemble(_flat(), forces=True)
+    assert out["max_force_std"].isnan().tolist() == [False, True, False]
+
+
+@pytest.mark.parametrize("layout", ["single", "batch", "padded", "flat"])
+def test_hessian_layouts_follow_the_single_calculator(ensemble, layout):
+    data = {
+        "single": _single(0),
+        "batch": {key: torch.stack([value] * 2) for key, value in _single(0).items() if key != "charge"},
+        "padded": _padded(),
+        "flat": _flat(),
+    }[layout]
+    data.setdefault("charge", torch.zeros(2))
+    out = ensemble(data, forces=True, hessian=True)
+    members = [calc(data, forces=True, hessian=True) for calc in ensemble.calculators]
+    assert set(out) == set(members[0]) | {"energy_std", "charges_std", "forces_std", "max_force_std"}
+    for key in members[0]:
+        if layout == "flat":
+            assert isinstance(out[key], list)
+            for i in range(3):
+                _close(out[key][i], sum(member[key][i].detach().double() for member in members) / 3, atol=1e-4)
+        else:
+            _close(out[key], sum(member[key].detach().double() for member in members) / 3, atol=1e-4)
+    if layout == "flat":
+        assert [value.shape for value in out["max_force_std"]] == [value.shape for value in out["energy"]]
+        largest = torch.cat(out["max_force_std"])
+    else:
+        assert out["max_force_std"].shape == out["energy"].shape
+        largest = out["max_force_std"].flatten()
+    rows = [0, 0] if layout == "batch" else range(len(largest))
+    _close(largest, torch.cat([_reference(ensemble, _single(i))["max_force_std"] for i in rows]), atol=1e-4)
+
+
+def test_ragged_hessian_with_a_system_without_atoms(ensemble):
+    data = _flat(order=(0, 2), mol_idx=(0, 2))
+    data["charge"] = torch.zeros(3)
+    out = ensemble(data, forces=True, hessian=True)
+    assert out["forces_std"][1].shape == (0,)
+    assert out["max_force_std"][1].tolist() == [0.0]
+    assert out["max_force_std"][0] > 0
+
+
+def test_stress_is_averaged_without_a_std():
+    ensemble = AIMNet2EnsembleCalculator([_calc(1), _calc(2)])
+    data = {**_flat(), "cell": torch.eye(3) * 12.0}
+    out = ensemble(data, forces=True, stress=True)
+    members = [calc(data, stress=True)["stress"].double() for calc in ensemble.calculators]
+    assert out["stress"].shape == (3, 3, 3)
+    _close(out["stress"], (members[0] + members[1]) / 2)
+    assert "stress_std" not in out
+    assert ensemble.coulomb_method == "simple"  # the periodic switch lasts for one evaluation
+
+
+def test_spin_polarized_members_report_spin_charges():
+    ensemble = AIMNet2EnsembleCalculator([_model(1, channels=2), _model(2, channels=2)], device="cpu")
+    assert ensemble.is_nse
+    data = {**_single(0), "mult": torch.tensor([3.0])}
+    out = ensemble(data)
+    values = torch.stack([calc(data)["spin_charges"] for calc in ensemble.calculators]).double()
+    _close(out["spin_charges"], values.mean(0))
+    _close(out["spin_charges_std"], (values[0] - values[1]).abs() / 2**0.5)  # sample std of two values
+    assert out["spin_charges_std"].max() > 1e-4
+
+
+def test_outputs_have_no_graph_and_member_graphs_are_released(ensemble, monkeypatch):
+    raw = []
+    for calc in ensemble.calculators:
+
+        def spy(*args, _eval=calc.eval, **kwargs):
+            assert all(reference() is None for reference in raw), "an earlier member's graph is still alive"
+            result = _eval(*args, **kwargs)
+            assert result["energy"].grad_fn is not None
+            raw.append(weakref.ref(result["energy"]))
+            return result
+
+        monkeypatch.setattr(calc, "eval", spy)
+    data = _single(0)
+    data["coord"].requires_grad_(True)
+    for request in ({"forces": True}, {"hessian": True}):
+        assert not any(value.requires_grad for value in ensemble(data, **request).values())
+    assert len(raw) == 6
+
+
+def test_each_member_gets_its_own_copy_of_the_input(ensemble, monkeypatch):
+    seen = []
+    for calc in ensemble.calculators:
+
+        def spy(data, *args, _eval=calc.eval, **kwargs):
+            assert "scratch" not in data
+            data["scratch"] = 1
+            seen.append(data)
+            return _eval(data, *args, **kwargs)
+
+        monkeypatch.setattr(calc, "eval", spy)
+    data = _padded()
+    before = {key: value.clone() for key, value in data.items()}
+    ensemble(data, forces=True)
+    assert len({id(entry) for entry in [data, *seen]}) == 4
+    assert data.keys() == before.keys()
+    assert all(torch.equal(data[key], value) for key, value in before.items())
+    assert not data["coord"].requires_grad
+
+
+# --- member outputs -------------------------------------------------------------------------------------------------
+
+
+def _patch_result(monkeypatch, calc, change):
+    evaluate = calc.eval
+
+    def patched(*args, **kwargs):
+        return change(evaluate(*args, **kwargs))
+
+    monkeypatch.setattr(calc, "eval", patched)
+
+
+def test_member_std_outputs_are_replaced(ensemble, monkeypatch):
+    expected = ensemble(_single(0))
+    fake = {"energy_std": torch.tensor([99.0]), "stress_std": torch.ones(3, 3)}
+    _patch_result(monkeypatch, ensemble.calculators[0], lambda result: {**result, **fake})
+    out = ensemble(_single(0))
+    assert set(out) == set(expected)
+    assert torch.equal(out["energy_std"], expected["energy_std"])
+
+
+@pytest.mark.parametrize("key", ["forces", "charges"])
+def test_missing_output_raises(ensemble, monkeypatch, key):
+    calc = ensemble.calculators[1]
+    _patch_result(monkeypatch, calc, lambda result: {k: v for k, v in result.items() if k != key})
+    with pytest.raises(ValueError, match=rf"Output '{key}' is missing from member 1"):
+        ensemble(_single(0), forces=True)
+
+
+def test_requested_output_missing_from_every_member_raises(ensemble, monkeypatch):
+    for calc in ensemble.calculators:
+        _patch_result(monkeypatch, calc, lambda result: {k: v for k, v in result.items() if k != "forces"})
+    with pytest.raises(ValueError, match="Output 'forces' is missing from member 0"):
+        ensemble(_single(0), forces=True)
+
+
+def test_non_floating_outputs_must_agree(ensemble, monkeypatch):
+    for calc in ensemble.calculators:
+        _patch_result(monkeypatch, calc, lambda result: {**result, "flag": torch.tensor([1, 2])})
+    assert ensemble(_single(0))["flag"].tolist() == [1, 2]
+    _patch_result(monkeypatch, ensemble.calculators[2], lambda result: {**result, "flag": torch.tensor([1, 3])})
+    with pytest.raises(ValueError, match=r"disagree on .* output 'flag'"):
+        ensemble(_single(0))
+
+
+def test_different_output_shapes_raise(ensemble, monkeypatch):
+    # Without the check, a (1,) result would broadcast against the others.
+    _patch_result(monkeypatch, ensemble.calculators[1], lambda result: {**result, "charges": result["charges"][:1]})
+    with pytest.raises(ValueError, match=r"disagree on the shape .* output 'charges'"):
+        ensemble(_single(0))
+
+
+# --- sources --------------------------------------------------------------------------------------------------------
+
+
+def test_classify_every_registry_name(monkeypatch):
+    registry = load_model_registry()
+    monkeypatch.setattr(model_registry, "load_model_registry", lambda: registry)  # parse the file once
+    for key, entry in registry["models"].items():
+        source = classify_model_source(key)
+        assert (source.kind, source.registry_name, source.family) == ("registry_member", key, entry["family"])
+    family_aliases = {alias for alias in registry["aliases"] if classify_model_source(alias).kind == "registry_family"}
+    assert family_aliases == {
+        *("aimnet2", "aimnet2-wb97m", "aimnet2-b973c", "aimnet2-2025", "aimnet2-nse", "aimnet2-pd", "aimnet2-rxn"),
+        *("aimnet2_wb97m", "aimnet2_b973c", "aimnet2_2025", "aimnet2nse", "aimnet2pd", "aimnet2rxn"),
+    }
+    for alias, key in registry["aliases"].items():
+        source = classify_model_source(alias)
+        assert source.kind in ("registry_family", "registry_member")
+        assert (source.registry_name, source.family) == (key, registry["models"][key]["family"])
+    for family in registry["families"]:
+        source = classify_model_source(family)
+        assert (source.kind, source.registry_name, source.family) == ("registry_family", None, family)
+
+
+def test_classify_paths_and_repos(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "org").mkdir()
+    (tmp_path / "org" / "model").touch()
+    for name in ("aimnet2", FAMILY):
+        (tmp_path / name).mkdir()
+    expected = {
+        "aimnet2": "registry_family",  # registry names win over local paths
+        "./aimnet2": "local_directory",
+        FAMILY: "local_directory",  # a bare tag is not a name the single calculator knows
+        "./missing.pt": "local_file",
+        str(tmp_path / "org" / "model"): "local_file",
+        "org/model": "local_file",
+        "org": "local_directory",
+        "org/other": "hf_repo",
+        "missing": "unknown",
+    }
+    assert {name: classify_model_source(name).kind for name in expected} == expected
+
+
+@pytest.fixture
+def loaded(monkeypatch):
+    """Replace registry loading by tiny models and record which registry keys are loaded."""
+    from aimnet.calculators import resolve
+
+    names = []
+
+    def load(path, device):
+        names.append(path)
+        model = _model(len(names), family=None)
+        return model, model._metadata
+
+    monkeypatch.setattr(resolve, "get_model_path", lambda name: name)
+    monkeypatch.setattr(resolve, "_load_registry_model", load)
+    return names
+
+
+@pytest.mark.parametrize("name", ["aimnet2", "aimnet2_wb97m", FAMILY])
+def test_family_name_expands_to_all_members(loaded, name):
+    ensemble = AIMNet2EnsembleCalculator(name, device="cpu")
+    assert loaded == [f"aimnet2-wb97m-d3_{i}" for i in range(4)]
+    assert len(ensemble.calculators) == 4
+    assert ensemble.metadata["family"] == FAMILY
+
+
+def test_members_select_by_index(loaded):
+    AIMNet2EnsembleCalculator("aimnet2_2025", members=[2, 0], device="cpu", nb_threshold=7)
+    assert loaded == ["aimnet2-b973c-2025-d3_2", "aimnet2-b973c-2025-d3_0"]
+
+
+def test_calculator_kwargs_reach_every_member(loaded):
+    ensemble = AIMNet2EnsembleCalculator("aimnet2", members=[0, 1], device="cpu", nb_threshold=7, needs_coulomb=False)
+    assert [calc.nb_threshold for calc in ensemble.calculators] == [7, 7]
+    assert not any(calc.has_external_coulomb for calc in ensemble.calculators)
+
+
+@pytest.mark.parametrize("name", ["aimnet2-wb97m-d3_2", "aimnet2_wb97m_d3_2", "aimnet2-wb97m-d3_0"])
+def test_single_member_name_raises(loaded, name):
+    with pytest.raises(ValueError, match=rf"names a single model\. Pass a list .* models='{FAMILY}'"):
+        AIMNet2EnsembleCalculator(name)
+    assert loaded == []
+
+
+@pytest.mark.parametrize(
+    ("models", "kwargs", "error", "message"),
+    [
+        ("aimnet2", {"members": [1]}, ValueError, "at least two members .* got 1"),
+        ("aimnet2", {"members": []}, ValueError, "at least two members .* got 0"),
+        ("aimnet2", {"members": [0, 4]}, ValueError, "index 4 is out of range .* 0 to 3"),
+        ("aimnet2", {"members": [0, -1]}, ValueError, "index -1 is out of range"),
+        ("aimnet2", {"members": [1, 1]}, ValueError, "Duplicate ensemble members"),
+        ("aimnet2", {"members": [0, True]}, TypeError, "must contain integers"),
+        ("aimnet2", {"members": [0, 1.0]}, TypeError, "must contain integers"),
+        ("aimnet2", {"members": "01"}, TypeError, "sequence of integers"),
+        ("aimnet2", {"members": 2}, TypeError, "sequence of integers"),
+        ("aimnet2", {"ensemble_member": 1}, ValueError, "use members="),
+        ("missing", {}, ValueError, "not a registry family"),
+        ("./missing.pt", {}, ValueError, "single model file"),
+        (["aimnet2", "aimnet2-wb97m-d3_1"], {"members": [0, 1]}, ValueError, "with a sequence"),
+        ([], {}, ValueError, "at least two members"),
+        (["aimnet2"], {}, ValueError, "at least two members"),
+        (["aimnet2", "aimnet2-wb97m-d3_0"], {}, ValueError, "Duplicate ensemble members"),
+        (["aimnet2", FAMILY], {}, ValueError, "is the family tag"),
+        (["aimnet2", "org/repo"], {}, ValueError, "Hugging Face repo or directory"),
+        (["aimnet2", "missing"], {}, ValueError, "neither a registry model nor"),
+        (["aimnet2", 3], {}, TypeError, "Member 1 is a int"),
+        ({"aimnet2"}, {}, TypeError, "string or a sequence"),
+        (["aimnet2", "aimnet2-b973c"], {}, ValueError, "must belong to one family"),
+        (["aimnet2", "aimnet2-b973c"], {"allow_unknown_family": True}, ValueError, "must belong to one family"),
+    ],
+)
+def test_invalid_sources_raise_before_loading(loaded, models, kwargs, error, message):
+    with pytest.raises(error, match=message):
+        AIMNet2EnsembleCalculator(models, **kwargs)
+    assert loaded == []
+
+
+def test_bare_module_or_calculator_raises():
+    with pytest.raises(TypeError, match="single AIMNet2;"):
+        AIMNet2EnsembleCalculator(_model(1))
+    with pytest.raises(TypeError, match="single AIMNet2Calculator;"):
+        AIMNet2EnsembleCalculator(_calc(1))
+
+
+def _write_file(path, seed: int, **changes) -> str:
+    model = _model(seed)
+    metadata = {**_metadata(needs_coulomb=False, has_embedded_lr=False), "d3_params": None, **changes}
+    config = yaml.safe_dump(_model_config(), sort_keys=False)
+    torch.save({"format_version": 2, "model_yaml": config, "state_dict": model.state_dict(), **metadata}, path)
+    return str(path)
+
+
+def test_duplicate_members_raise(tmp_path, monkeypatch):
+    model, calc = _model(1), _calc(2)
+    path = _write_file(tmp_path / "a.pt", 1)
+    (tmp_path / "link.pt").symlink_to(path)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv("AIMNET_CACHE_DIR", str(cache))
+    pairs = [
+        [model, model],
+        [calc, calc],
+        [calc, calc.model],  # the module inside the calculator
+        [path, str(tmp_path / "link.pt")],
+        ["aimnet2", str(cache / "aimnet2_wb97m_d3_0.pt")],  # the cached file of that registry model
+    ]
+    for models in pairs:
+        with pytest.raises(ValueError, match="Duplicate ensemble members"):
+            AIMNet2EnsembleCalculator(models)
+
+
+@pytest.mark.parametrize("options", [{"device": "cpu"}, {"nb_threshold": 5}])
+def test_options_for_built_calculators_raise(options):
+    with pytest.raises(ValueError, match=rf"{next(iter(options))} cannot be applied to member 1"):
+        AIMNet2EnsembleCalculator([_model(1), _calc(2)], **options)
+
+
+def test_local_files_as_members(tmp_path):
+    paths = [_write_file(tmp_path / f"{seed}.pt", seed) for seed in (1, 2)]
+    ensemble = AIMNet2EnsembleCalculator(paths, device="cpu")
+    values = torch.stack([AIMNet2Calculator(path, device="cpu")(_single(0))["energy"] for path in paths])
+    torch.testing.assert_close(ensemble(_single(0))["energy"], values.mean(0))
+
+
+# --- Hugging Face repos and directories -----------------------------------------------------------------------------
+
+
+def _write_repo(path, seeds, **config):
+    save_file = pytest.importorskip("safetensors.torch").save_file
+    path.mkdir(parents=True)
+    for index, seed in enumerate(seeds):
+        save_file(_model(seed).state_dict(), str(path / f"ensemble_{index}.safetensors"))
+    metadata = {"format_version": 2, **_metadata(needs_coulomb=False, family=None)}
+    metadata = {
+        "model_yaml": yaml.safe_dump(_model_config(), sort_keys=False),
+        "ensemble_size": len(seeds),
+        **metadata,
+        **config,
+    }
+    (path / "config.json").write_text(json.dumps({k: v for k, v in metadata.items() if v is not None}))
+    return str(path)
+
+
+def _energies(seeds) -> torch.Tensor:
+    return torch.stack([_calc(seed, needs_coulomb=False)(_single(0))["energy"] for seed in seeds])
+
+
+@pytest.mark.hf
+def test_local_directory_expands_to_the_declared_members(tmp_path):
+    source = _write_repo(tmp_path / "repo", [1, 2, 3], family_name="aimnet2-wb97m-d3")
+    out = AIMNet2EnsembleCalculator(source, device="cpu")(_single(0))
+    torch.testing.assert_close(out["energy"], _energies([1, 2, 3]).mean(0))
+    out = AIMNet2EnsembleCalculator(source, members=[0, 2], device="cpu")(_single(0))
+    torch.testing.assert_close(out["energy"], _energies([1, 3]).mean(0))
+    with pytest.raises(ValueError, match="index 3 is out of range"):
+        AIMNet2EnsembleCalculator(source, members=[0, 3])
+    with pytest.raises(ValueError, match="Duplicate ensemble members"):
+        AIMNet2EnsembleCalculator(source, members=[1, 1])
+
+
+@pytest.mark.hf
+@pytest.mark.parametrize(
+    ("config", "kwargs", "message"),
+    [
+        ({}, {}, "family of .* is unknown"),
+        ({"ensemble_size": None, "family_name": "x"}, {}, "declares neither"),
+        ({"member_names": ["a", "b", "c"]}, {}, "ensemble_size 2 but lists 3"),
+        ({"ensemble_size": True}, {}, "positive integer"),
+        ({"member_names": ["aimnet2", "aimnet2-b973c"]}, {"allow_unknown_family": True}, "mixes model families"),
+        ({"member_names": ["aimnet2", "aimnet2-wb97m-d3_1"], "family": "nse"}, {}, "mixes model families"),
+        ({"member_names": ["aimnet2", "other"], "family_name": "x"}, {}, "family of .* is unknown"),
+    ],
+)
+def test_inconsistent_repo_declarations_raise(tmp_path, config, kwargs, message):
+    source = _write_repo(tmp_path / "repo", [1, 2], **config)
+    with pytest.raises(ValueError, match=message):
+        AIMNet2EnsembleCalculator(source, device="cpu", **kwargs)
+
+
+@pytest.fixture
+def moving_hub(tmp_path, monkeypatch):
+    """A Hub whose main branch advances to other weights every time it is resolved."""
+    from aimnet.calculators import hf_hub
+
+    commits = [f"{i:040x}" for i in range(1, 9)]
+    for i, commit in enumerate(commits):
+        _write_repo(tmp_path / "snapshots" / commit, [10 * i + 1, 10 * i + 2, 10 * i + 3], family_name="x")
+    requested = []
+
+    def snapshot_download(repo_id, allow_patterns, revision, token):
+        requested.append((revision, token))
+        moving = sum(entry[0] in (None, "main") for entry in requested) - 1
+        return str(tmp_path / "snapshots" / (revision if revision in commits else commits[moving]))
+
+    monkeypatch.setattr(hf_hub, "_snapshot_download", snapshot_download)
+    return commits, requested
+
+
+@pytest.mark.hf
+@pytest.mark.parametrize("revision", [None, "main"])
+def test_repo_members_come_from_one_revision(moving_hub, revision):
+    commits, requested = moving_hub
+    options = {"token": "hub", **({} if revision is None else {"revision": revision})}
+    out = AIMNet2EnsembleCalculator("org/repo", device="cpu", **options)(_single(0))
+    torch.testing.assert_close(out["energy"], _energies([1, 2, 3]).mean(0))
+    assert requested[0] == (revision, "hub")
+    assert set(requested[1:]) == {(commits[0], "hub")}
+
+
+@pytest.mark.hf
+def test_repo_without_a_known_commit_raises(tmp_path, monkeypatch):
+    from aimnet.calculators import hf_hub
+
+    path = _write_repo(tmp_path / "plain", [1, 2], family_name="x")
+    monkeypatch.setattr(hf_hub, "_snapshot_download", lambda **_: path)
+    with pytest.raises(ValueError, match="Could not determine the commit"):
+        AIMNet2EnsembleCalculator("org/repo", device="cpu")
+
+
+# --- compatibility --------------------------------------------------------------------------------------------------
+
+
+def test_different_families_raise_even_with_opt_out():
+    # These two families agree in species, Coulomb and dispersion settings, so only the tag tells them apart.
+    models = [_calc(1, family="b973c-d3"), _calc(2, family="b973c-2025-d3")]
+    for allow in (False, True):
+        with pytest.raises(ValueError, match=r"one family.*b973c-d3.*b973c-2025-d3"):
+            AIMNet2EnsembleCalculator(models, allow_unknown_family=allow)
+
+
+@pytest.mark.parametrize("families", [(None, None), (FAMILY, None)])
+def test_unknown_family_needs_the_opt_out(families):
+    models = [_calc(seed, family=family) for seed, family in enumerate(families)]
+    with pytest.raises(ValueError, match=r"family of .*member 1 .* is unknown.*allow_unknown_family=True"):
+        AIMNet2EnsembleCalculator(models)
+    assert "energy_std" in AIMNet2EnsembleCalculator(models, allow_unknown_family=True)(_single(0))
+
+
+def test_module_without_metadata_needs_the_opt_out():
+    models = [_model(1), _model(2, metadata={}), _model(3)]
+    del models[1]._metadata
+    with pytest.raises(ValueError, match=r"family of member 1 .* is unknown"):
+        AIMNet2EnsembleCalculator(models, device="cpu", needs_coulomb=False)
+    ensemble = AIMNet2EnsembleCalculator(models, device="cpu", needs_coulomb=False, allow_unknown_family=True)
+    assert ensemble.implemented_species == tuple(SPECIES)
+    assert ensemble.metadata is None
+
+
+def test_different_species_raise():
+    with pytest.raises(ValueError, match=r"same elements: member 1 .*implemented_species \[1, 6\]"):
+        AIMNet2EnsembleCalculator([_calc(1), _calc(2, implemented_species=[6, 1])], allow_unknown_family=True)
+    with pytest.raises(ValueError, match=r"member 1 .*declares no implemented_species"):
+        AIMNet2EnsembleCalculator([_calc(1), _calc(2, implemented_species=[])])
+    shuffled = AIMNet2EnsembleCalculator([_calc(1), _calc(2, implemented_species=[8, 7, 6, 1])])
+    assert shuffled.implemented_species == (1, 6, 7, 8)
+
+
+def test_closed_shell_and_spin_polarized_members_raise():
+    with pytest.raises(ValueError, match=r"is_nse is False for member 0 .* True for member 1"):
+        AIMNet2EnsembleCalculator([_calc(1), _calc(2, channels=2)])
+
+
+def _dispersion(seed, **params):
+    return _calc(seed, needs_dispersion=True, d3_params={**D3_PARAMS, **params})
+
+
+@pytest.mark.parametrize(
+    ("make", "setting"),
+    [
+        (lambda: [_calc(1), _calc(2, cutoff=4.5)], "cutoff"),
+        (lambda: [_calc(1), _calc(2, options={"nb_threshold": 5})], "nb_threshold"),
+        (lambda: [_calc(1), _calc(2, needs_coulomb=False)], "external Coulomb short-range part"),
+        (lambda: [_calc(1), _calc(2, coulomb_sr_rc=4.2)], "external Coulomb short-range part"),
+        (lambda: [_dispersion(1), _calc(2)], "DFT-D3 parameters"),
+        (lambda: [_dispersion(1), _dispersion(2, a1=0.37)], "DFT-D3 parameters"),
+    ],
+)
+def test_different_settings_raise(make, setting):
+    models = make()
+    if setting == "cutoff":  # a raw module's cutoff attribute sets the neighbor list
+        models[1].cutoff = 4.5
+    with pytest.raises(ValueError, match=rf"but .*{setting}.* is .* for member 0 .* for member 1"):
+        AIMNet2EnsembleCalculator(models)
+
+
+@pytest.mark.parametrize(
+    ("change", "setting"),
+    [
+        (lambda calc: calc.set_lrcoulomb_method("dsf"), "coulomb_method"),
+        (lambda calc: calc.set_lr_cutoff(9.0), "coulomb_cutoff"),
+        (lambda calc: calc.set_dftd3_cutoff(9.0), "dftd3_cutoff"),
+        (lambda calc: calc.set_dftd3_cutoff(15.0, 0.4), "DFT-D3 smoothing range"),
+    ],
+)
+def test_changing_one_member_later_raises_on_the_next_call(change, setting):
+    ensemble = AIMNet2EnsembleCalculator([_dispersion(1), _dispersion(2)])
+    ensemble(_single(0))
+    change(ensemble.calculators[1])
+    with pytest.raises(ValueError, match=f"but {setting} is"):
+        ensemble(_single(0))
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "setting"),
+    [
+        ({"method": "dsf"}, {"method": "dsf", "dsf_alpha": 0.25}, "dsf_alpha"),
+        ({"method": "dsf"}, {"method": "dsf", "cutoff": 12.0}, "coulomb_cutoff"),
+        ({"method": "ewald"}, {"method": "ewald", "ewald_accuracy": 1e-4}, "ewald_accuracy"),
+    ],
+)
+def test_different_coulomb_parameters_raise(first, second, setting):
+    calcs = [_calc(1), _calc(2)]
+    for calc, options in zip(calcs, (first, second), strict=True):
+        calc.set_lrcoulomb_method(**options)
+    with pytest.raises(ValueError, match=f"but {setting} is"):
+        AIMNet2EnsembleCalculator(calcs)
+
+
+def test_embedded_long_range_modules_must_match():
+    from aimnet.modules import LRCoulomb, SRCoulomb
+
+    def calc(seed, module):
+        model = _model(seed, needs_coulomb=False)
+        model.outputs["extra"] = module
+        return AIMNet2Calculator(model, device="cpu")
+
+    def coulomb(**options):
+        return LRCoulomb(key_in="charges", key_out="energy", **options)
+
+    def short_range(rc):
+        return SRCoulomb(rc=rc, key_in="charges", key_out="energy")
+
+    for first, second in (
+        (coulomb(method="simple"), coulomb(method="dsf")),
+        (coulomb(method="dsf"), coulomb(method="dsf", dsf_rc=12.0)),
+        (short_range(4.6), short_range(4.2)),
+        (short_range(4.6), torch.nn.Identity()),
+    ):
+        with pytest.raises(ValueError, match="long-range modules inside the model"):
+            AIMNet2EnsembleCalculator([calc(1, first), calc(2, second)])
+    AIMNet2EnsembleCalculator([calc(1, short_range(4.6)), calc(2, short_range(4.599999904632568))])
+
+
+# --- passthrough ----------------------------------------------------------------------------------------------------
+
+
+def test_set_lrcoulomb_method_reaches_every_member():
+    ensemble = AIMNet2EnsembleCalculator([_calc(1), _calc(2)])
+    ensemble.set_lrcoulomb_method("dsf", cutoff=9.0, dsf_alpha=0.3)
+    for calc in ensemble.calculators:
+        assert (calc.coulomb_method, calc.coulomb_cutoff) == ("dsf", 9.0)
+        assert (calc.external_coulomb.dsf_rc, calc.external_coulomb.dsf_alpha) == (9.0, 0.3)
+    assert (ensemble.coulomb_method, ensemble.coulomb_cutoff, ensemble.cutoff_lr) == ("dsf", 9.0, 9.0)
+    ensemble.set_lrcoulomb_method("ewald", ewald_accuracy=1e-4)
+    assert [calc.external_coulomb.ewald_accuracy for calc in ensemble.calculators] == [1e-4, 1e-4]
+
+
+def test_attributes_and_signatures_match_the_single_calculator(ensemble):
+    calc = ensemble.calculators[0]
+    assert isinstance(ensemble.calculators, tuple)
+    with pytest.raises(AttributeError):
+        ensemble.calculators = ()
+    for name in (
+        *("device", "is_nse", "cutoff", "cutoff_lr", "nb_threshold", "coulomb_method", "coulomb_cutoff"),
+        *("dftd3_cutoff", "has_external_coulomb", "has_external_dftd3"),
+        *("keys_in", "keys_in_optional", "keys_out", "atom_feature_keys"),
+    ):
+        assert getattr(ensemble, name) == getattr(calc, name), name
+    assert ensemble.implemented_species == tuple(SPECIES)
+    assert dict(ensemble.metadata) == dict(calc.metadata)
+
+    def parameters(cls, method):
+        return [(p.name, p.kind, p.default) for p in inspect.signature(getattr(cls, method)).parameters.values()]
+
+    for method in ("eval", "set_lrcoulomb_method"):
+        assert parameters(AIMNet2EnsembleCalculator, method) == parameters(AIMNet2Calculator, method)
+
+
+def test_species_validation_follows_the_single_calculator(ensemble):
+    data = {**_single(0), "numbers": torch.tensor([9, 1, 1])}
+    with pytest.raises(ValueError, match="implemented_species"):
+        ensemble(data)
+    assert torch.isfinite(ensemble(data, validate_species=False)["energy"]).all()
+
+
+# --- CUDA -----------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_cuda_matches_cpu(ensemble):
+    cuda = AIMNet2EnsembleCalculator([_model(seed) for seed in (1, 2, 3)], device="cuda")
+    built = [AIMNet2Calculator(_model(seed), device=device) for seed, device in ((1, "cuda"), (2, "cuda:0"))]
+    assert AIMNet2EnsembleCalculator(built).device == "cuda"
+    with pytest.raises(ValueError, match=r"device is 'cuda:0' for member 0 .* 'cpu' for member 1"):
+        AIMNet2EnsembleCalculator([built[0], _calc(2)])
+    skipped = {**_flat(order=(0, 2), mol_idx=(0, 2)), "charge": torch.zeros(3)}
+    layouts = [_single(2), _padded(), _flat(), skipped, {**_flat(), "cell": torch.eye(3) * 12.0}]
+    for data in layouts:
+        expected = ensemble(data, forces=True, stress="cell" in data)
+        out = cuda(data, forces=True, stress="cell" in data)
+        assert out.keys() == expected.keys()
+        for key, value in out.items():
+            assert value.device == torch.device("cuda:0"), key
+            assert value.shape == expected[key].shape, key
+            torch.testing.assert_close(value.cpu(), expected[key], atol=2e-5, rtol=1e-4)
+    out = cuda(_flat(), forces=True, hessian=True)
+    assert all(tensor.device.type == "cuda" for value in out.values() for tensor in value)
+
+
+# --- released models ------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.network
+def test_registry_family_loads_and_disagrees_slightly():
+    ensemble = AIMNet2EnsembleCalculator("aimnet2", device="cpu")
+    assert len(ensemble.calculators) == len(get_family_policy(FAMILY).members) == 4
+    out = ensemble(_single(0), forces=True)
+    energies = [calc(_single(0))["energy"].item() for calc in ensemble.calculators]
+    assert out["energy"].item() == pytest.approx(sum(energies) / 4, abs=1e-6)
+    assert 1e-5 < out["energy_std"].item() < 0.1
+    assert 1e-5 < out["max_force_std"].item() < 0.5
+
+
+@pytest.mark.network
+def test_released_models_of_two_families_raise():
+    with pytest.raises(ValueError, match="must belong to one family"):
+        AIMNet2EnsembleCalculator(["aimnet2-wb97m-d3_0", "aimnet2-b973c-d3_0"], device="cpu")
+    built = [AIMNet2Calculator(name, device="cpu") for name in ("aimnet2-b973c-d3_0", "aimnet2-b973c-2025-d3_0")]
+    with pytest.raises(ValueError, match="must belong to one family"):
+        AIMNet2EnsembleCalculator(built)
+
+
+@pytest.mark.network
+@pytest.mark.hf
+def test_released_repo_matches_the_registry_family():
+    repo = AIMNet2EnsembleCalculator("isayevlab/aimnet2-wb97m-d3", members=[0, 1], device="cpu")
+    registry = AIMNet2EnsembleCalculator("aimnet2", members=[0, 1], device="cpu")
+    for key, value in repo(_single(0), forces=True).items():
+        torch.testing.assert_close(value, registry(_single(0), forces=True)[key], atol=1e-5, rtol=1e-5)
