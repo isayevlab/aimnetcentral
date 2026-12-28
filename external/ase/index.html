@@ -2126,7 +2126,8 @@
 <li><a href="../../calculator/">Calculator API reference</a></li>
 </ul>
 <h2 id="implemented-properties">Implemented properties<a class="headerlink" href="#implemented-properties" title="Permanent link">&para;</a></h2>
-<p><code>energy</code>, <code>forces</code>, <code>free_energy</code>, <code>charges</code>, <code>stress</code>, <code>dipole_moment</code>, plus <code>spin_charges</code> for NSE models. With an <a href="../../tutorials/ensembles/#ase">ensemble</a> as the base calculator, also <code>energy_std</code>, <code>forces_std</code> and <code>max_force_std</code>.</p>
+<p><code>energy</code>, <code>forces</code>, <code>free_energy</code>, <code>charges</code>, <code>stress</code>, <code>dipole</code>, plus <code>spin_charges</code> for NSE models. With an <a href="../../tutorials/ensembles/#ase">ensemble</a> as the base calculator, also <code>energy_std</code>, <code>forces_std</code> and <code>max_force_std</code>.</p>
+<p>The dipole moment is in e·Å, computed from the atomic charges. <code>dipole_moment</code>, the name used up to 0.2.6, still works in <code>calc.results</code> and <code>calc.get_property</code>. ASE does not define <code>dipole_moment</code>, <code>spin_charges</code> and the ensemble names, so <code>calc.export_properties()</code> and <code>atoms.get_properties([...])</code> leave them out; read them from <code>calc.results</code>.</p>
 <h2 id="model-coverage">Model coverage<a class="headerlink" href="#model-coverage" title="Permanent link">&para;</a></h2>
 <p>All AIMNet2 model families are accessible via <code>AIMNet2ASE("&lt;name&gt;")</code>: wb97m-d3, b97-3c, NSE (open-shell), rxn (reactive PES, no net charge), Pd. Pick the right family for the system -- see <a href="../../models/guide/">Models / Selection Guide</a>.</p>
 

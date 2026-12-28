@@ -2497,8 +2497,8 @@
 <span class="n">charge</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">])</span>
 </code></pre></div>
 <div class="admonition note">
-<p class="admonition-title">Hessian is single-molecule only</p>
-<p>Hessian calculation (<code>hessian=True</code>) is not supported for batched inputs. If you need Hessians, compute them one molecule at a time. Hessian computation also requires O(N^2) memory, so it is impractical for large molecules.</p>
+<p class="admonition-title">Hessians are evaluated one molecule at a time</p>
+<p><code>hessian=True</code> accepts batched input, periodic or not, but evaluates the molecules in turn, so batching does not make it faster. A <code>(B, N, 3)</code> batch returns a stacked <code>(B, N, 3, N, 3)</code> tensor, and flat <code>mol_idx</code> input returns a list with one Hessian per molecule. Hessian computation also requires O(N^2) memory, so it is impractical for large molecules.</p>
 </div>
 <h2 id="whats-next">What's Next<a class="headerlink" href="#whats-next" title="Permanent link">&para;</a></h2>
 <ul>

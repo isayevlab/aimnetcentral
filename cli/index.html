@@ -3058,13 +3058,13 @@ aimnet<span class="w"> </span>train<span class="w"> </span><span class="se">\</s
 <li>Loads model architecture from YAML</li>
 <li>Strips LRCoulomb/DFTD3 modules</li>
 <li>Adds SRCoulomb if LRCoulomb was present</li>
-<li>Loads trained weights</li>
+<li>Loads trained weights and checks that none are missing or left over</li>
 <li>Bakes SAE into atomic_shift as float64</li>
 <li>Masks unimplemented species</li>
 <li>Validates the complete artifact with canonical distribution rules</li>
 <li>Serializes to a sibling temporary file and atomically replaces the output</li>
 </ol>
-<p><code>--no-coulomb</code> is rejected when an embedded short-range Coulomb subtraction requires an external full-Coulomb correction. Enabled dispersion requires complete <code>s8</code>, <code>a1</code>, and <code>a2</code> parameters. A validation or serialization failure leaves an existing output file unchanged.</p>
+<p><code>--no-coulomb</code> is rejected when an embedded short-range Coulomb subtraction requires an external full-Coulomb correction. Enabled dispersion requires complete <code>s8</code>, <code>a1</code>, and <code>a2</code> parameters. If the weights do not match the YAML, the command exits with a nonzero status, lists the keys that are missing or left over, and writes no file; see <a href="../model_format/#weights-that-do-not-match">Weights That Do Not Match</a>. Any failure leaves an existing output file unchanged.</p>
 <h3 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h3>
 <p><strong>Basic export:</strong></p>
 <div class="highlight"><pre><span></span><code>aimnet<span class="w"> </span><span class="nb">export</span><span class="w"> </span><span class="se">\</span>
@@ -3084,7 +3084,7 @@ aimnet<span class="w"> </span><span class="nb">export</span><span class="w"> </s
 </code></pre></div>
 <p><code>--model-import-path</code> is an explicit trust decision for local export. It extends the default constructor allowlist; it does not weaken safe YAML parsing, forbidden-key checks, metadata validation, or state-dict validation.</p>
 <p><strong>Export without dispersion:</strong></p>
-<div class="highlight"><pre><span></span><code><span class="c1"># Model without DFTD3 correction</span>
+<div class="highlight"><pre><span></span><code><span class="c1"># Model trained without DFTD3 correction</span>
 aimnet<span class="w"> </span><span class="nb">export</span><span class="w"> </span>weights.pt<span class="w"> </span>model_no_d3.pt<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>--model<span class="w"> </span>config_no_d3.yaml<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>--sae<span class="w"> </span>sae.yaml

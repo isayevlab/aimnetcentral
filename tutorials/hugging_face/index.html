@@ -1058,6 +1058,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#model-family" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Model family
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2216,6 +2227,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#model-family" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Model family
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2419,7 +2441,7 @@ ensemble_3.safetensors      # weights for member 3
 <tr>
 <td><code>family</code></td>
 <td>no</td>
-<td>Released model family tag</td>
+<td>Registry family tag, such as <code>"rxn"</code>; see <a href="#model-family">Model family</a></td>
 </tr>
 <tr>
 <td><code>supports_charged_systems</code></td>
@@ -2430,6 +2452,15 @@ ensemble_3.safetensors      # weights for member 3
 </table>
 <p><em>For complete configs, <code>cutoff</code> is required. The loader validates the selected ensemble index, YAML imports, metadata schema, and intrinsic model consistency before resolving weights. For <code>coulomb_mode="sr_embedded"</code>, omitted <code>coulomb_sr_rc</code> or <code>coulomb_sr_envelope</code> can be derived from exactly one distinct complete <code>SRCoulomb</code> parameter pair in <code>model_yaml</code>; conflicting or ambiguous values are rejected.</em></p>
 <p><em>If <code>model_yaml</code> is absent, the loader falls back through the official registry using <code>member_names</code> or the registered family members. The digest-verified registry YAML and metadata are authoritative and receive canonical validation. Family-level HF fields are used only for routing; any repeated artifact metadata must exactly match the registry value. A warning is issued for this fallback.</em></p>
+<h3 id="model-family">Model family<a class="headerlink" href="#model-family" title="Permanent link">&para;</a></h3>
+<p>The calculator reports the family in <code>calc.metadata["family"]</code> and applies the defaults of that family. For <code>rxn</code> these are the post-hoc DFT-D3 correction and the restriction to neutral systems; the other families have none.</p>
+<ul>
+<li><strong><code>family</code> is recorded in <code>config.json</code>:</strong> the calculator uses it. Record the exact tag, for example <code>"family": "rxn"</code>.</li>
+<li><strong><code>isayevlab</code> repositories without a <code>family</code> field:</strong> the family is taken from <code>member_names</code>, <code>family_name</code>, or the repository name, so the result is the same as for the registry model. This also holds for old revisions. Contradictory names raise <code>ValueError</code>.</li>
+<li><strong>Other repositories, and all local directories, without a <code>family</code> field:</strong> the model loads with <code>family=None</code> and without family defaults. If the names in <code>config.json</code>, or the name of the repository or directory, stand for a registry family, for example <code>someone/aimnet2-rxn</code>, a warning says that the family is not recorded and lists the family defaults that the model lacks. AIMNet does not apply them by itself, because a retrained model may not need them. A downloaded copy of an <code>isayevlab</code> repository is a local directory, too.</li>
+</ul>
+<p>To run offline with the family defaults, load the model once by its repository ID while online. Then set <code>HF_HUB_OFFLINE=1</code> before starting Python and pass the same repository ID, <code>ensemble_member</code> and <code>revision</code>, not the path of the cached directory.</p>
+<p>Only names that the registry knows are recognized: a family tag, a model name or alias, or <code>aimnet2-&lt;tag&gt;</code>. A name such as <code>aimnet2-rxn-finetuned</code> gives no family and no warning.</p>
 <div class="admonition note">
 <p class="admonition-title">Custom architectures</p>
 <p><code>model_yaml</code> may name Python classes or functions that are imported during

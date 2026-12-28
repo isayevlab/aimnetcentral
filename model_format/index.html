@@ -1936,6 +1936,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#weights-that-do-not-match" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Weights That Do Not Match
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2934,6 +2945,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#weights-that-do-not-match" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Weights That Do Not Match
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -3510,7 +3532,7 @@
 <h2 id="dispersion-modes">Dispersion Modes<a class="headerlink" href="#dispersion-modes" title="Permanent link">&para;</a></h2>
 <h3 id="external-dftd3-needs_dispersiontrue">External DFTD3 (<code>needs_dispersion=True</code>)<a class="headerlink" href="#external-dftd3-needs_dispersiontrue" title="Permanent link">&para;</a></h3>
 <ul>
-<li>DFTD3/D3BJ module removed from model during export</li>
+<li>DFTD3/D3BJ module removed from model during export, whatever its output is called</li>
 <li>D3 parameters (<code>s6</code>, <code>s8</code>, <code>a1</code>, <code>a2</code>) stored in <code>d3_params</code> metadata</li>
 <li>Calculator creates external DFTD3 module</li>
 <li>Cutoff can be configured via <code>set_dftd3_cutoff()</code> for external DFTD3 only</li>
@@ -3518,10 +3540,12 @@
 <p><strong>Note:</strong> DFTD3 cutoff/smoothing values are not currently stored in metadata. External DFTD3 defaults to 15.0 Å cutoff and 0.8 smoothing fraction unless overridden at runtime.</p>
 <h3 id="embedded-d3ts">Embedded D3TS<a class="headerlink" href="#embedded-d3ts" title="Permanent link">&para;</a></h3>
 <ul>
-<li>D3TS (learned parameters) remains embedded in model</li>
-<li><code>needs_dispersion=False</code> for D3TS models</li>
+<li>D3TS (learned parameters) remains embedded in model, whatever its output is called</li>
+<li><code>needs_dispersion=False</code> and <code>has_embedded_d3ts=True</code> for D3TS models</li>
 <li>Cannot be modified at runtime</li>
 </ul>
+<p>Versions 0.2.5 and 0.2.6 refuse to load a file with <code>has_embedded_d3ts=True</code> if the output has any other name than <code>d3ts</code>. Use the name <code>d3ts</code> for a model that has to load there.</p>
+<p>Export and conversion refuse a model that has both kinds of dispersion, which would count it twice, or more than one DFTD3/D3BJ output.</p>
 <h3 id="no-dispersion">No Dispersion<a class="headerlink" href="#no-dispersion" title="Permanent link">&para;</a></h3>
 <ul>
 <li><code>needs_dispersion=False</code> and no D3TS</li>
@@ -3565,7 +3589,7 @@
 <li>Strip LRCoulomb/DFTD3 modules from config</li>
 <li>Add SRCoulomb if LRCoulomb was present (requires determinable <code>rc</code>)</li>
 <li>Build core model from modified config</li>
-<li>Load weights (with <code>strict=False</code> for module changes)</li>
+<li>Load weights and check that none are missing or left over (see <a href="#weights-that-do-not-match">Weights That Do Not Match</a>)</li>
 <li>Bake SAE into <code>atomic_shift.shifts.weight</code> as float64</li>
 <li>Mask unimplemented species (set NaN in <code>afv.weight</code>)</li>
 <li>Save with metadata</li>
@@ -3579,6 +3603,15 @@
 </code></pre></div>
 <p>Explicit flags override auto-detection from config, subject to canonical consistency: <code>--no-coulomb</code> is invalid when <code>sr_embedded</code> is detected, and enabled dispersion requires <code>s8</code>, <code>a1</code>, and <code>a2</code>. For a trusted local custom constructor, repeat <code>--model-import-path</code> with each exact dotted path or trusted namespace pattern required by the model YAML.</p>
 <p>Export validates the complete canonical artifact before serialization. It writes a sibling temporary file and atomically replaces the destination only after serialization succeeds, so validation or save failures preserve an existing output file.</p>
+<h3 id="weights-that-do-not-match">Weights That Do Not Match<a class="headerlink" href="#weights-that-do-not-match" title="Permanent link">&para;</a></h3>
+<p>If the weights file lacks a tensor that the model needs, or has one with no place in the model built from the YAML, the command lists the keys, exits with a nonzero status, and writes no file. Only these differences are accepted:</p>
+<ul>
+<li>Weights of the <code>LRCoulomb</code> and <code>DFTD3</code>/<code>D3BJ</code> outputs, which export replaces by metadata, and the cutoff of the <code>SRCoulomb</code> that it adds.</li>
+<li>The mass table (<code>outputs.dipole.mass</code>, <code>outputs.quadrupole.mass</code>) of a <code>dipole</code> or <code>quadrupole</code> output that only the weights file or only the YAML has.</li>
+<li>The reference data of a <code>DispParam</code> with a <code>ptfile</code>, which is read from that file.</li>
+</ul>
+<p>If the weights contain a tabulated DFT-D3 output that the YAML does not list, export stops as well, because the model would lose its dispersion energy. Add the output to the YAML, or pass <code>--no-dispersion</code> to export the model without it.</p>
+<p>Models exported with version 0.2.6 or earlier may contain untrained weights if the command printed <code>WARNING: Unexpected missing keys</code>. Export those again.</p>
 <h2 id="converting-legacy-models">Converting Legacy Models<a class="headerlink" href="#converting-legacy-models" title="Permanent link">&para;</a></h2>
 <p>Use the <code>aimnet convert</code> CLI command:</p>
 <div class="highlight"><pre><span></span><code>aimnet<span class="w"> </span>convert<span class="w"> </span>model.jpt<span class="w"> </span>config.yaml<span class="w"> </span>model_v2.pt
@@ -3610,11 +3643,7 @@
 <td>Removed</td>
 </tr>
 <tr>
-<td><code>outputs.dftd3.*</code></td>
-<td>Removed</td>
-</tr>
-<tr>
-<td><code>outputs.d3bj.*</code></td>
+<td><code>DFTD3</code>/<code>D3BJ</code> output</td>
 <td>Removed</td>
 </tr>
 <tr>
@@ -3670,7 +3699,7 @@
 </tbody>
 </table>
 <p>Only what the archive exposes can be checked. If it does not expose a setting, the converter gives a warning that names the setting, and the value is used without a check. If the warning names a D3 parameter (<code>s6</code>, <code>s8</code>, <code>a1</code> or <code>a2</code>), check <code>d3_params</code> in the metadata, because a default may have been recorded. Settings that only the archive has are not reported, and the <code>envelope</code> of <code>LRCoulomb</code> is not checked: the converter always uses <code>exp</code>. Values stored as weights or buffers, such as the <code>rc</code> of <code>SRRep</code>, come from the archive, and so do the Coulomb cutoff and the D3 parameters in the metadata.</p>
-<p>For archives with named outputs, only the names and shapes of the weights are checked. Differences in classes and settings are not detected, so compare energies as described in <a href="#3-validate-conversion">Validate Conversion</a>.</p>
+<p>For archives with named outputs, only the names and shapes of the weights are checked, and that a dispersion output is tabulated or learned in both the archive and the YAML. Other differences in classes and settings are not detected, so compare energies as described in <a href="#3-validate-conversion">Validate Conversion</a>.</p>
 <h2 id="loading-models">Loading Models<a class="headerlink" href="#loading-models" title="Permanent link">&para;</a></h2>
 <div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">aimnet.models.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">load_model</span>
 
@@ -3976,6 +4005,7 @@
 <li>For outputs numbered <code>0</code>, <code>1</code>, ..., list the same classes in the same order under names of your choice, subject to the rules in <a href="#unnamed-outputs">Unnamed Outputs</a>.</li>
 </ul>
 <p>Files converted with version 0.2.6 or earlier may contain untrained weights if the converter printed <code>WARNING: Unexpected missing keys</code>. Convert those archives again.</p>
+<p>In some legacy archives the learned dispersion module has the class name <code>D3BJ</code>. The YAML must list it as <code>D3TS</code>. The converter now stops if the YAML omits this output or lists it as <code>DFTD3</code> or <code>D3BJ</code>, but version 0.2.6 and earlier replaced it by an external DFT-D3 with the wrong parameters. Convert a model again if it was made that way. The converted file no longer contains the module, so loading it gives no error.</p>
 <h4 id="issue-implemented-species-mismatch">Issue: Implemented Species Mismatch<a class="headerlink" href="#issue-implemented-species-mismatch" title="Permanent link">&para;</a></h4>
 <p><strong>Problem:</strong> Converted model has wrong <code>implemented_species</code>.</p>
 <p><strong>Solution:</strong> Species are auto-detected from non-NaN entries in <code>afv.weight</code>. Verify:</p>

@@ -2079,6 +2079,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#non-finite-input" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Non-finite Input
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#zero-padding" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3542,6 +3553,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#non-finite-input" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Non-finite Input
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#zero-padding" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4160,7 +4182,7 @@
 <span class="p">)</span>
 </code></pre></div>
 <p>The helper does not reorder slots. If exclusions are interleaved, the producer must repack both the neighbor matrix and its aligned shifts together; moving indices alone would assign the wrong periodic image. This is an intentional API break for callers that previously supplied local 3D mode-2 indices.</p>
-<p>Mode-2 input is validated before any neighbor tensor is narrowed or handed to a kernel: index bounds, per-system ownership, packed sentinel tails, shift alignment, finite coordinates, and the dummy-row layout. A plain evaluation validates once: the calculator validates its converted batch and marks it so the model's <code>prepare_input</code> does not repeat the work (the mark never reaches the caller's dict). A standalone model validates on every call. A Hessian request on a batch validates the batch once before splitting it and each subsystem once more in its own evaluation. Layout errors that need no tensor read (a wrong rank, dtype, or shape) raise <code>ValueError</code> in eager code; inside a <code>fullgraph=True</code> trace they surface as the compiler's error instead. Content errors depend on where they are detected: eager CPU raises <code>ValueError</code>; CUDA and any <code>torch.compile</code> trace queue a device-side assertion that raises <code>RuntimeError</code> without a host synchronization, and on CUDA the assertion poisons the context, so restart the CUDA process after a validation failure there. Partial or mixed periodicity is a content error and follows the same rule.</p>
+<p>Mode-2 input is validated before any neighbor tensor is narrowed or handed to a kernel: index bounds, per-system ownership, packed sentinel tails, shift alignment, finite coordinates, and the dummy-row layout. A plain evaluation validates once: the calculator validates its converted batch and marks it so the model's <code>prepare_input</code> does not repeat the work (the mark never reaches the caller's dict). A standalone model validates on every call. A Hessian request on a batch validates the batch once before splitting it and each subsystem once more in its own evaluation. Layout errors that need no tensor read (a wrong rank, dtype, or shape) raise <code>ValueError</code> in eager code; inside a <code>fullgraph=True</code> trace they surface as the compiler's error instead. Content errors depend on where they are detected: eager CPU raises <code>ValueError</code>; CUDA and any <code>torch.compile</code> trace queue a device-side assertion that raises <code>RuntimeError</code> without a host synchronization, and on CUDA the assertion poisons the context, so restart the CUDA process after a validation failure there. The calculator checks the coordinates of real atoms and the cell for <a href="#non-finite-input">non-finite values</a> first and raises <code>ValueError</code> for those on CUDA too. Partial or mixed periodicity is a content error and follows the same rule.</p>
 <h3 id="changing-coulomb-methods">Changing Coulomb Methods<a class="headerlink" href="#changing-coulomb-methods" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="n">calc</span><span class="o">.</span><span class="n">set_lrcoulomb_method</span><span class="p">(</span><span class="s2">&quot;dsf&quot;</span><span class="p">,</span> <span class="n">cutoff</span><span class="o">=</span><span class="mf">15.0</span><span class="p">,</span> <span class="n">dsf_alpha</span><span class="o">=</span><span class="mf">0.2</span><span class="p">)</span>
 
@@ -4225,6 +4247,7 @@
 </tr>
 </tbody>
 </table>
+<p>For Hugging Face sources, see <a href="../tutorials/hugging_face/#model-family">Model family</a> for how the family and its defaults, such as the DFT-D3 correction of <code>aimnet2-rxn</code>, are determined.</p>
 <p>For <code>torch.nn.Module</code>, metadata is read from <code>model.metadata</code> attribute if available (v2 models).</p>
 <h3 id="custom-serialized-models">Custom serialized models<a class="headerlink" href="#custom-serialized-models" title="Permanent link">&para;</a></h3>
 <p>Direct local v2 files and complete Hugging Face repositories can extend or replace the trusted model-YAML import paths, or use unsafe loading for locally trusted artifacts. See <a href="../model_format/#model-yaml-import-policy">Model YAML import policy</a> for the default allowlist, modes, examples, and security boundaries.</p>
@@ -4492,7 +4515,7 @@
 <tbody>
 <tr>
 <td><code>"simple"</code></td>
-<td><code>inf</code> (all pairs)</td>
+<td><code>inf</code> (all pairs), or the value given to <code>set_lr_cutoff()</code></td>
 </tr>
 <tr>
 <td><code>"dsf"</code></td>
@@ -4527,7 +4550,7 @@
 <p>When neighbor lists are shared, all keys point to the same array.</p>
 <p><strong>Modifying cutoffs:</strong></p>
 <ul>
-<li><code>set_lr_cutoff(cutoff)</code>: Updates both Coulomb and DFTD3 cutoffs (skips Ewald/PME, which manage their own real-space cutoff)</li>
+<li><code>set_lr_cutoff(cutoff)</code>: Updates both Coulomb and DFTD3 cutoffs, including the DSF radius and the DFTD3 smoothing window (skips Ewald/PME, which manage their own real-space cutoff)</li>
 <li><code>set_lrcoulomb_method(method, cutoff, ewald_accuracy)</code>: Updates Coulomb method/cutoff (and Ewald/PME accuracy)</li>
 <li><code>set_dftd3_cutoff(cutoff)</code>: Updates DFTD3 cutoff only</li>
 </ul>
@@ -4702,14 +4725,20 @@
 <tr>
 <td><code>cutoff</code></td>
 <td><code>float</code></td>
-<td>Cutoff distance (Å) for LR neighbor lists</td>
+<td>Cutoff distance (Å) for the LR neighbor lists and the external modules that read them; must be positive</td>
 </tr>
 </tbody>
 </table>
 <p><strong>Notes:</strong></p>
 <ul>
-<li>Updates both Coulomb and DFTD3 cutoffs</li>
+<li>Updates both Coulomb and DFTD3 cutoffs, with the same effect as the two specific setters</li>
+<li>With DSF, the cutoff radius of the DSF potential changes too. DSF needs a finite cutoff, so <code>inf</code> raises <code>ValueError</code></li>
+<li>The DFTD3 smoothing window moves to end at the new cutoff and keeps its width as a fraction of the cutoff, for example one set with <code>set_dftd3_cutoff(..., smoothing_fraction=0.1)</code></li>
+<li>With <code>"simple"</code>, a finite cutoff leaves out the Coulomb pairs beyond it only for inputs evaluated with neighbor lists, and <code>inf</code> includes all pairs again. A dense <code>(B, N, 3)</code> batch on CUDA with <code>N</code> up to <code>nb_threshold</code> keeps all Coulomb pairs, and only its DFTD3 range changes</li>
+<li>With <code>"simple"</code>, a periodic input is still evaluated with DSF at its default cutoff of 15 Å; call <code>set_lrcoulomb_method("dsf", cutoff=...)</code> to choose it</li>
+<li>With <code>inf</code>, dispersion (external or embedded in the model) keeps a finite cutoff: its present one, or the default of 15 Å if that is larger</li>
 <li>Ewald and PME ignore this cutoff (they manage their own real-space cutoff)</li>
+<li>Modules embedded in the model cannot be changed. A warning is given if an embedded DSF Coulomb or DFTD3 module has a cutoff larger than the new one. Other embedded long-range terms (<code>"simple"</code> Coulomb, learned D3TS) lose the pairs beyond the new cutoff, wherever neighbor lists are used, without a warning</li>
 <li>Automatically rebuilds neighbor lists</li>
 </ul>
 <p><strong>Example:</strong></p>
@@ -4791,14 +4820,14 @@
 <tr>
 <td><code>cell</code></td>
 <td><code>float32</code></td>
-<td><code>(3, 3)</code> or <code>(B, 3, 3)</code></td>
-<td>Unit cell vectors</td>
+<td><code>(3, 3)</code>, <code>(1, 3, 3)</code>, or <code>(B, 3, 3)</code></td>
+<td>Unit cell vectors; a single cell is shared by every system</td>
 </tr>
 <tr>
 <td><code>pbc</code></td>
 <td><code>bool</code></td>
 <td><code>(3,)</code> or <code>(B, 3)</code></td>
-<td>Periodic directions (mode 2 requires all three)</td>
+<td>Periodic directions, shared or per system (mode 2 requires all three)</td>
 </tr>
 <tr>
 <td><code>nbmat</code></td>
@@ -4889,6 +4918,8 @@
 <li>All tensors → Correct dtype and device</li>
 </ul>
 <p>Any keys not listed in required/optional tables are ignored during input conversion.</p>
+<h3 id="non-finite-input">Non-finite Input<a class="headerlink" href="#non-finite-input" title="Permanent link">&para;</a></h3>
+<p>NaN or infinite coordinates raise <code>ValueError</code> in <code>eval</code>, its wrappers, and <code>hessian_vector_product</code>. Without the check such an atom would drop out of every neighbor list, and the energy and forces would be finite and wrong. The error names the atoms by their position in the input. The one exception is a call answered by <a href="../cuda_graph/#non-finite-coordinates">CUDA-graph replay</a> (<code>cuda_graph=True</code>), which returns NaN energy, forces, and charges for the affected structure instead of raising. A non-finite <code>cell</code> raises as well. The check does not depend on <code>validate_species</code>. Zero-number padding may have any coordinates, as described below, and a structure made only of padding may have any cell of its own. <code>extract_features</code> is stricter and also refuses non-finite padding coordinates. A non-finite <code>charge</code> does not raise in <code>eval</code>: the energy, charges, and forces of that structure are <code>nan</code>, and in a batch those of other structures can be as well.</p>
 <h3 id="zero-padding">Zero Padding<a class="headerlink" href="#zero-padding" title="Permanent link">&para;</a></h3>
 <p>Atoms with <code>numbers == 0</code> are padding, so structures of different sizes can share one <code>(B, N, 3)</code> batch. Padding is also accepted in a single <code>(N, 3)</code> structure and in flat <code>mol_idx</code> input. It may sit anywhere in a structure, in any amount and with any coordinates (including <code>NaN</code>), and it never affects the real atoms: a padded structure gives the same result as the structure alone, on CPU and CUDA, with or without a cell.</p>
 <div class="highlight"><pre><span></span><code><span class="n">result</span> <span class="o">=</span> <span class="n">calc</span><span class="p">({</span>
@@ -4903,7 +4934,7 @@
 <li><strong>A structure made only of padding</strong> returns zero energy, stress, and per-atom outputs, whatever its <code>charge</code> entry and cell. This allows batches of a fixed size. Gradients with respect to its inputs are zero, also when no structure of the input has a real atom. Such structures are left out before the packed model call, so with <code>compile_model=True</code>, batches whose number of non-empty structures varies can compile additional graphs. Unless every structure shares one value, a structure made only of padding still needs its own entry in <code>charge</code>, <code>mult</code>, <code>cell</code>, and <code>pbc</code>.</li>
 <li><strong>Flat <code>mol_idx</code> input:</strong> padding rows may carry any valid system index. The number of systems is the largest index of any row plus one, so a system tagged only by padding rows keeps its place in the per-system outputs, and so does an index that no row uses (in a Hessian request its per-atom outputs are empty tensors; an Ewald or PME evaluation of unpadded input needs an atom for every index). A <code>mol_idx</code> of the wrong length, negative indices, real atoms that are not in ascending system order, and per-system inputs of the wrong length raise <code>ValueError</code>, with or without <code>hessian=True</code>.</li>
 </ul>
-<p>A caller-supplied <code>nbmat</code> follows its own contract instead. In <a href="#batched-sparse-neighbor-matrices-mode-2">mode 2</a> the caller marks the padding, which must be a contiguous tail with finite coordinates, and the Hessian covers the real atoms only: <code>(R, 3, R, 3)</code> per system. In a flat (mode 1) <code>nbmat</code>, only the final row may be padding.</p>
+<p>A caller-supplied <code>nbmat</code> follows its own contract instead. In <a href="#batched-sparse-neighbor-matrices-mode-2">mode 2</a> the caller marks the padding, which must be a contiguous tail with finite coordinates, and the Hessian covers the real atoms only: <code>(R, 3, R, 3)</code> per system. A flat (mode 1) <code>nbmat</code> has one row per atom plus a final row for a dummy atom. Pass either the <code>N</code> real atoms with <code>N + 1</code> rows, and the calculator adds the dummy atom, or <code>N + 1</code> atoms whose last one has <code>numbers == 0</code>. A zero-number atom in any other row, or lists without the dummy row, raise <code>ValueError</code>: the lists refer to the caller's rows, so padding cannot be dropped from them. Input on the CPU is checked on every call. A CUDA <code>numbers</code> tensor is checked again only after it changes; mutations through <code>.data</code>, raw pointers, or external kernels can bypass its version counter and are not detected, so pass a new tensor after such a change. A Hessian request for several <code>mol_idx</code> systems builds new lists for each system and so accepts padding anywhere.</p>
 <h3 id="autograd-graph-preservation">Autograd Graph Preservation<a class="headerlink" href="#autograd-graph-preservation" title="Permanent link">&para;</a></h3>
 <p>When <code>coord</code> is passed as a PyTorch tensor with <code>requires_grad=True</code>, the calculator preserves the full autograd graph from <code>coord</code> to the output energy. This allows external higher-order differentiation — for example, computing a Hessian via <code>torch.autograd.functional.hessian()</code> without using the built-in <code>hessian=True</code> flag:</p>
 <div class="highlight"><pre><span></span><code><span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
@@ -5011,7 +5042,7 @@
 <li>Coordinates wrapped into unit cell via <code>move_coord_to_cell()</code></li>
 <li>Neighbor lists include periodic image shifts</li>
 <li>Coulomb method auto-switches to <code>"dsf"</code> if <code>"simple"</code> (with warning). For legacy JIT models the embedded Coulomb method cannot be changed at runtime; the warning indicates that only the calculator’s external setting was updated.</li>
-<li>Multiple molecules with PBC: raises <code>NotImplementedError</code> for a dense 3D batch; a global mode-2 batch is supported (see <a href="#batched-sparse-neighbor-matrices-mode-2">Batched sparse neighbor matrices</a>)</li>
+<li>Several periodic systems can be evaluated in one call, as a <code>(B, N, 3)</code> batch, as flat <code>mol_idx</code> input, or as a global mode-2 batch (see <a href="#batched-sparse-neighbor-matrices-mode-2">Batched sparse neighbor matrices</a>). They share one cell and one <code>pbc</code> or have one row each, also with <code>hessian=True</code>, which evaluates every system with its own cell and <code>pbc</code></li>
 </ol>
 <h3 id="coulomb-method-for-pbc">Coulomb Method for PBC<a class="headerlink" href="#coulomb-method-for-pbc" title="Permanent link">&para;</a></h3>
 <table>
@@ -5124,7 +5155,7 @@
 <ul>
 <li><strong>Coulomb</strong>: <code>set_lrcoulomb_method()</code> selects the method and updates the Coulomb cutoff (<code>inf</code> for <code>"simple"</code>, finite for <code>"dsf"</code>, <code>None</code> for <code>"ewald"</code>/<code>"pme"</code>).</li>
 <li><strong>DFTD3</strong>: <code>set_dftd3_cutoff()</code> updates the DFTD3 cutoff and smoothing window.</li>
-<li><strong>Unified control</strong>: <code>set_lr_cutoff()</code> sets both Coulomb and DFTD3 cutoffs to the same value.</li>
+<li><strong>Unified control</strong>: <code>set_lr_cutoff()</code> sets both Coulomb and DFTD3 cutoffs to the same value, and keeps the DFTD3 smoothing fraction.</li>
 <li><strong>Ewald/PME</strong>: Use per-call real-space neighbor lists estimated from <code>ewald_accuracy</code>; calculator cutoffs do not apply.</li>
 </ul>
 <h2 id="default-values">Default Values<a class="headerlink" href="#default-values" title="Permanent link">&para;</a></h2>
@@ -5215,8 +5246,8 @@
 </tr>
 <tr>
 <td><code>set_lr_cutoff()</code></td>
-<td>No effect on embedded modules</td>
-<td>Updates <code>cutoff_lr</code> for all LR modules</td>
+<td>Changes the neighbor lists only; warns if an embedded DSF Coulomb or DFTD3 module has a larger cutoff. Embedded <code>"simple"</code> Coulomb and D3TS are cut at the new cutoff without a warning</td>
+<td>Updates the neighbor lists, the DSF radius, and the DFTD3 smoothing window</td>
 </tr>
 <tr>
 <td><code>set_dftd3_cutoff()</code></td>
@@ -5258,6 +5289,14 @@
 </tr>
 <tr>
 <td>Negative, unsorted, or wrong-length <code>mol_idx</code> (without a caller-supplied <code>nbmat</code>)</td>
+<td><code>ValueError</code></td>
+</tr>
+<tr>
+<td>NaN or infinite coordinates of a real atom, or a NaN or infinite <code>cell</code></td>
+<td><code>ValueError</code> (a replayed CUDA graph returns NaN for the structure instead)</td>
+</tr>
+<tr>
+<td>Flat <code>nbmat</code> with a zero-number atom before the final row, or without a final dummy row</td>
 <td><code>ValueError</code></td>
 </tr>
 <tr>
@@ -5394,7 +5433,7 @@
 <span class="n">result2</span> <span class="o">=</span> <span class="n">calc</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="n">forces</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>  <span class="c1"># Reuses cached lists</span>
 </code></pre></div>
 <p><strong>For custom workflows, provide nbmat explicitly:</strong></p>
-<div class="highlight"><pre><span></span><code><span class="c1"># Compute once</span>
+<div class="highlight"><pre><span></span><code><span class="c1"># Compute once: one row per atom plus a final dummy row, unused entries = number of atoms</span>
 <span class="n">nbmat</span><span class="p">,</span> <span class="n">_</span><span class="p">,</span> <span class="n">shifts</span> <span class="o">=</span> <span class="n">compute_neighbor_list</span><span class="p">(</span><span class="n">coords</span><span class="p">,</span> <span class="n">cutoff</span><span class="o">=</span><span class="mf">5.0</span><span class="p">)</span>
 
 <span class="c1"># Use many times</span>
