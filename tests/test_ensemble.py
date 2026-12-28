@@ -251,6 +251,13 @@ def test_flat_mol_idx_with_padding_and_a_skipped_index(ensemble):
     assert out["forces_std"][-1] == 0
 
 
+def test_nonfinite_coordinates_raise(ensemble):
+    data = _single(0)
+    data["coord"][1, 0] = float("nan")
+    with pytest.raises(ValueError, match="Coordinates must be finite"):
+        ensemble(data, forces=True)
+
+
 @pytest.mark.parametrize("with_padding_row", [False, True])
 def test_flat_input_with_explicit_nbmat(ensemble, with_padding_row):
     # Two water molecules; each atom lists the other two, and row 6 is the padding row.
@@ -902,6 +909,104 @@ def test_the_registry_has_a_family_with_rules():
 
 
 @pytest.fixture
+def fake_hub(tmp_path, monkeypatch):
+    """A Hub with one repository, which answers to every id; returns a function that writes it."""
+    from aimnet.calculators import hf_hub
+
+    path = tmp_path / "snapshots" / ("a" * 40)
+    monkeypatch.setattr(hf_hub, "_snapshot_download", lambda **_: str(path))
+    return lambda **config: _write_repo(path, [1, 2], **config)
+
+
+@pytest.mark.hf
+@pytest.mark.parametrize("family", FAMILIES_WITH_RULES)
+@pytest.mark.parametrize("named", [False, True])
+def test_official_repo_follows_the_rules_of_its_family(fake_hub, family, named):
+    members = get_family_policy(family).members[:2]
+    fake_hub(**({"family_name": f"aimnet2-{family}", "member_names": list(members)} if named else {}))
+    ensemble = AIMNet2EnsembleCalculator(f"isayevlab/aimnet2-{family}", device="cpu")
+    policy = get_family_policy(family)
+    assert ensemble.metadata["family"] == family
+    assert ensemble.metadata["supports_charged_systems"] is policy.supports_charged_systems
+    assert ensemble.has_external_dftd3 == (policy.posthoc_d3_params is not None)
+
+
+@pytest.mark.hf
+def test_calculators_from_an_official_repo_can_be_listed(fake_hub):
+    fake_hub(family_name="aimnet2-pd")
+    repo = "isayevlab/aimnet2-pd"
+    built = [AIMNet2Calculator(repo, ensemble_member=i, device="cpu") for i in (0, 1)]
+    assert AIMNet2EnsembleCalculator(built).metadata["family"] == "pd"
+
+
+@pytest.mark.hf
+def test_calculators_from_official_repos_of_two_families_are_refused(fake_hub):
+    fake_hub()  # without names in config.json, the repository name decides
+    built = [AIMNet2Calculator(f"isayevlab/aimnet2-{tag}", device="cpu") for tag in ("pd", "wb97m-d3")]
+    with pytest.raises(ValueError, match="must belong to one family"):
+        AIMNet2EnsembleCalculator(built, allow_unknown_family=True)
+
+
+@pytest.mark.hf
+@pytest.mark.parametrize("repo", ["aimnet2-pd", "AIMNet2-PD"])
+def test_official_repo_name_makes_the_family_known(fake_hub, repo):
+    fake_hub()
+    assert AIMNet2EnsembleCalculator(f"isayevlab/{repo}", device="cpu").metadata["family"] == "pd"
+
+
+@pytest.mark.hf
+def test_official_repo_with_contradictory_names_is_refused_before_loading(fake_hub, monkeypatch):
+    from aimnet.calculators import hf_hub
+
+    fake_hub(family_name="aimnet2-pd")
+    monkeypatch.setattr(hf_hub, "_load_safetensors_file", lambda *_, **__: pytest.fail("weights were read"))
+    monkeypatch.setattr(hf_hub, "load_from_hf_repo", lambda *_, **__: pytest.fail("a member was loaded"))
+    with pytest.raises(ValueError, match="ambiguous energy scale"):
+        AIMNet2EnsembleCalculator("isayevlab/aimnet2-wb97m-d3", device="cpu")
+
+
+@pytest.mark.hf
+@pytest.mark.parametrize("family", FAMILIES_WITH_RULES)
+@pytest.mark.parametrize("local", [False, True], ids=["hub", "directory"])
+@pytest.mark.parametrize("config", [{}, {"family_name": "my-models"}])
+def test_other_repo_named_after_a_family_must_follow_its_rules(fake_hub, tmp_path, family, local, config):
+    name = f"someone/aimnet2-{family}"
+    source = _write_repo(tmp_path / name, [1, 2], **config) if local else name
+    if not local:
+        fake_hub(**config)
+    for allow in (False, True):
+        with pytest.raises(ValueError, match=rf"names the family '{family}' but does not record the rules"):
+            AIMNet2EnsembleCalculator(source, device="cpu", allow_unknown_family=allow)
+
+
+@pytest.mark.hf
+def test_other_repo_name_alone_does_not_make_the_family_known(fake_hub):
+    fake_hub()
+    with pytest.raises(ValueError, match=r"family of .* is unknown"):
+        AIMNet2EnsembleCalculator("someone/aimnet2-pd", device="cpu")
+    ensemble = AIMNet2EnsembleCalculator("someone/aimnet2-pd", device="cpu", allow_unknown_family=True)
+    assert ensemble.metadata["family"] is None
+
+
+@pytest.mark.hf
+@pytest.mark.parametrize("family", FAMILIES_WITH_RULES)
+def test_recorded_family_decides_over_the_name_of_another_repo(fake_hub, family):
+    fake_hub(family="my-models")
+    ensemble = AIMNet2EnsembleCalculator(f"someone/aimnet2-{family}", device="cpu", allow_unknown_family=True)
+    assert ensemble.metadata["family"] == "my-models"
+    assert not ensemble.has_external_dftd3
+
+
+@pytest.mark.hf
+def test_local_copy_of_an_official_repo_is_accepted_with_a_warning(tmp_path):
+    names = {"family_name": "aimnet2-pd", "member_names": ["aimnet2-pd_0", "aimnet2-pd_1"]}
+    source = _write_repo(tmp_path / "isayevlab" / "aimnet2-pd", [1, 2], **names)
+    with pytest.warns(UserWarning, match="does not record a family"):
+        ensemble = AIMNet2EnsembleCalculator(source, device="cpu")
+    assert ensemble.metadata["family"] is None
+
+
+@pytest.fixture
 def moving_hub(tmp_path, monkeypatch):
     """A Hub whose main branch advances to other weights every time it is resolved."""
     from aimnet.calculators import hf_hub
@@ -1086,12 +1191,17 @@ def test_different_coulomb_parameters_raise(first, second, setting):
 
 def _dsf_then_cutoff(calc):
     calc.set_lrcoulomb_method("dsf")
-    calc.set_lr_cutoff(9.0)  # changes the neighbor list, not the radius in the DSF energy
+    calc.set_lr_cutoff(9.0)
 
 
 def _cutoff_then_dsf(calc):
     calc.set_lr_cutoff(9.0)
     calc.set_lrcoulomb_method("dsf", cutoff=9.0)
+
+
+def _other_dsf_radius(calc):
+    _dsf_then_cutoff(calc)
+    calc.external_coulomb.dsf_rc = 8.0  # only the radius in the energy; coulomb_cutoff stays 9
 
 
 def _ewald_then_cutoff(calc):
@@ -1112,7 +1222,7 @@ def _wider_smoothing(calc):
 @pytest.mark.parametrize(
     ("first", "second", "setting"),
     [
-        (_cutoff_then_dsf, _dsf_then_cutoff, "dsf_rc"),
+        (_cutoff_then_dsf, _other_dsf_radius, "dsf_rc"),
         (_cutoff_then_ewald, _ewald_then_cutoff, "cutoff_lr"),
         (lambda calc: calc.set_lr_cutoff(15.0), _wider_smoothing, "DFT-D3 smoothing range"),
     ],
@@ -1126,6 +1236,13 @@ def test_setter_order_that_leaves_one_setting_different_raises(first, second, se
         ensemble(_single(0))
     with pytest.raises(ValueError, match=f"but {setting} is"):
         AIMNet2EnsembleCalculator(calcs)
+
+
+def test_order_of_the_dsf_and_cutoff_setters_does_not_matter():
+    calcs = [_dispersion(1), _dispersion(2)]
+    _cutoff_then_dsf(calcs[0])
+    _dsf_then_cutoff(calcs[1])
+    AIMNet2EnsembleCalculator(calcs)(_single(0))
 
 
 def test_unused_dsf_radius_may_differ():
@@ -1340,6 +1457,13 @@ def _ase_atoms(base_calc, index: int = 2, cell: float | None = None, **options):
     return atoms
 
 
+def _ase_atoms_like(atoms):
+    """A copy of ``atoms`` with a new calculator that has no results."""
+    copy = atoms.copy()
+    copy.calc = type(atoms.calc)(atoms.calc.base_calc, charge=atoms.calc.charge)
+    return copy
+
+
 def _ase_input(atoms, charge: float = 0.0, mult: float = 1.0) -> dict:
     """The input that AIMNet2ASE builds for ``atoms``."""
     coord = torch.tensor(atoms.positions, dtype=torch.float32)
@@ -1416,6 +1540,81 @@ def test_ase_periodic_ensemble():
     assert molecule.get_potential_energy() != results["energy"]
 
 
+def _ase_base(kind: str):
+    if kind == "single":
+        return _calc(1)
+    channels = 2 if kind == "spin-polarized ensemble" else 1
+    return AIMNet2EnsembleCalculator([_model(seed, channels=channels) for seed in (1, 2)], device="cpu")
+
+
+@pytest.mark.ase
+@pytest.mark.parametrize("cell", [None, 9.0])
+@pytest.mark.parametrize("kind", ["single", "ensemble", "spin-polarized ensemble"])
+def test_ase_exports_only_the_properties_ase_defines(kind, cell):
+    atoms = _ase_atoms(_ase_base(kind), index=0, cell=cell)
+    calc = atoms.calc
+    atoms.get_forces()
+    names = {"energy", "forces", "charges", "dipole"}
+    if cell:
+        atoms.get_stress()
+        names.add("stress")
+    exported = calc.export_properties()
+    assert set(exported) == {*names, "natoms"}  # ASE adds natoms
+    for name in names - {"stress"}:
+        np.testing.assert_array_equal(exported[name], calc.results[name])
+    if cell:
+        assert calc.results["stress"].shape == (3, 3)
+        np.testing.assert_allclose(exported["stress"], atoms.get_stress(), rtol=1e-6)
+        assert atoms.get_properties(["stress"])["stress"].shape == (6,)
+    assert atoms.get_properties(["energy"])["energy"] == calc.results["energy"]
+    # The values that ASE does not define stay readable.
+    np.testing.assert_array_equal(calc.results["dipole_moment"], calc.results["dipole"])
+    extra = [] if kind == "single" else DISAGREEMENT
+    extra = [*extra, "spin_charges"] if calc.base_calc.is_nse else extra
+    for name in ["dipole_moment", *extra]:
+        np.testing.assert_array_equal(calc.get_property(name, atoms), calc.results[name])
+
+
+@pytest.mark.ase
+def test_ase_dipole_follows_moved_atoms():
+    atoms = _ase_atoms(_calc(1))
+    atoms.get_potential_energy()
+    atoms.positions[1] += [0.0, 0.0, 0.3]
+    dipole = atoms.get_dipole_moment()  # first, so that nothing else recalculates the charges
+    np.testing.assert_array_equal(dipole, _ase_atoms_like(atoms).get_dipole_moment())
+    np.testing.assert_allclose(dipole, atoms.get_charges() @ atoms.positions, atol=1e-6)
+
+
+@pytest.mark.ase
+def test_ase_get_properties_drops_the_results_of_the_old_geometry():
+    atoms = _ase_atoms(_calc(1))
+    old = atoms.get_forces()
+    atoms.calc.calculate(atoms, ["energy"], [])  # nothing changed, so the forces stay valid
+    np.testing.assert_array_equal(atoms.calc.results["forces"], old)
+    atoms.positions[1] += [0.0, 0.0, 0.3]
+    assert "forces" not in atoms.get_properties(["energy"])
+    np.testing.assert_array_equal(atoms.get_forces(), _ase_atoms_like(atoms).get_forces())
+    assert not np.array_equal(atoms.get_forces(), old)
+
+
+@pytest.mark.ase
+@pytest.mark.parametrize("suffix", ["traj", "extxyz"])
+@pytest.mark.parametrize("cell", [None, 9.0])
+@pytest.mark.parametrize("kind", ["single", "ensemble"])
+def test_ase_files_store_the_dipole(kind, cell, suffix, tmp_path):
+    from ase.io import read, write
+
+    atoms = _ase_atoms(_ase_base(kind), index=0, cell=cell)
+    atoms.get_forces()
+    if cell:
+        atoms.get_stress()
+    write(tmp_path / f"frame.{suffix}", atoms)
+    frame = read(tmp_path / f"frame.{suffix}")
+    assert frame.calc.results.keys() == {"energy", "forces", "charges", "dipole"} | ({"stress"} if cell else set())
+    np.testing.assert_allclose(frame.get_dipole_moment(), atoms.get_dipole_moment(), atol=1e-7)
+    np.testing.assert_allclose(frame.get_forces(), atoms.get_forces(), atol=1e-7)
+
+
 @pytest.mark.ase
 def test_ase_hessian_of_an_ensemble(ensemble):
     atoms = _ase_atoms(ensemble)
@@ -1458,11 +1657,11 @@ def test_ase_single_calculator_has_no_disagreement(cell):
     atoms = _ase_atoms(calc, cell=cell)
     expected = calc(_ase_input(atoms))
     assert atoms.get_potential_energy() == expected["energy"].item()
-    assert atoms.calc.results.keys() == {"energy", "charges", "dipole_moment"}
+    assert atoms.calc.results.keys() == {"energy", "charges", "dipole", "dipole_moment"}
     expected = calc(_ase_input(atoms), forces=True)
     np.testing.assert_array_equal(atoms.get_forces(), expected["forces"].detach().reshape(-1, 3))
     np.testing.assert_array_equal(atoms.get_charges(), expected["charges"].detach().reshape(-1))
-    assert atoms.calc.results.keys() == {"energy", "charges", "dipole_moment", "forces"}
+    assert atoms.calc.results.keys() == {"energy", "charges", "dipole", "dipole_moment", "forces"}
     assert atoms.calc.implemented_properties == type(atoms.calc).implemented_properties
     assert not set(DISAGREEMENT) & set(type(atoms.calc).implemented_properties)
     assert atoms.calc.implemented_species.tolist() == SPECIES

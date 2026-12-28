@@ -1,5 +1,9 @@
 """GPU checks of graph fallback warnings, padded-graph reuse validation, release and capture side effects."""
 
+import collections
+import ctypes
+import gc
+import types
 import warnings
 
 import pytest
@@ -9,6 +13,7 @@ from conftest import CAFFEINE_FILE, load_mol
 
 from aimnet.calculators import AIMNet2Calculator
 from aimnet.calculators.cuda_graph import _capture, dense
+from aimnet.calculators.cuda_graph import cache as cache_module
 
 pytestmark = [pytest.mark.gpu, pytest.mark.weights]
 
@@ -148,16 +153,93 @@ def test_clear_cuda_graphs_is_a_no_op_without_graphs(regular):
     regular.clear_cuda_graphs()
 
 
-def test_warm_up_returns_cached_blocks_but_does_not_synchronize(monkeypatch):
-    """Blocks cached for the caller's stream cannot serve the capture stream: they are returned first (as the capture
-    itself does), so warm-up memory does not stack on them. Ordering is stream-scoped, never a device sync."""
+@pytest.mark.parametrize("outlive", [False, True])
+def test_warm_up_keeps_blas_workspaces_out_of_reach_of_other_graphs(monkeypatch, outlive):
+    """Where destroying a graph frees the workspaces of its stream, that stream is not used before the capture: they
+    are allocated in the graph pool. On torch 2.10 and 2.11 they outlive every graph, so the warm-up allocates them in
+    the regular pool. Ordering is stream-scoped, never a device sync."""
     calls = []
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: calls.append("synchronize"))
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda *a, **k: calls.append("empty_cache"))
+    monkeypatch.setattr(_capture, "_workspaces_outlive_graphs", lambda version: outlive)
     x = torch.ones(4, device="cuda")
-    stream = _capture.warm_up(lambda t: t * 2, x, 2)
-    assert calls == ["empty_cache"]
-    assert stream is _capture.capture_stream(x.device)
+    caller, stream = torch.cuda.current_stream(), _capture.acquire_stream(x.device)
+    used = []
+    _capture.warm_up(lambda t: used.append(torch.cuda.current_stream()), x, 2, stream)
+    assert used == [stream if outlive else caller] * 2
+    assert calls == (["empty_cache"] if outlive else [])
+    assert torch.cuda.current_stream() == caller
+
+
+def test_capture_streams_are_exclusive_and_reused_only_without_workspaces(monkeypatch):
+    """No two pools share a stream, nor does a pool share one with ``torch.cuda.Stream()``, which returns the same few
+    streams again and again. The stream of a retired pool is taken over once nothing is allocated in that pool."""
+    monkeypatch.setattr(_capture, "_RETIRED_STREAMS", collections.defaultdict(collections.deque))
+    device = torch.device("cuda")
+    generations = [cache_module._Generation(device) for _ in range(40)]
+    owned = {generation.stream.cuda_stream for generation in generations}
+    assert len(owned) == 40
+    assert not owned & {torch.cuda.Stream().cuda_stream for _ in range(100)}
+    # Work for the device's default stream is allowed while a pool's stream is captured, as it is for a stream of
+    # PyTorch. PyTorch 2.12 needs that in every capture; a blocking stream would refuse it.
+    default, x = torch.cuda.default_stream(), torch.ones(4, device="cuda")
+    with torch.cuda.graph(torch.cuda.CUDAGraph(), pool=generations[0].id, stream=generations[0].stream):
+        x.add_(1)
+        default.record_event()
+
+    first, second = generations[:2]
+    streams = first.stream.cuda_stream, second.stream.cuda_stream
+    with torch.cuda.use_mem_pool(first.pool):
+        left_over = torch.ones(1 << 20, device="cuda")  # as a workspace that a failed capture leaves behind
+    first.retire()
+    with pytest.raises(RuntimeError, match="retired"):
+        _ = first.stream
+    third = cache_module._Generation(device)
+    assert third.stream.cuda_stream not in owned
+    del left_over
+    assert cache_module._Generation(device).stream.cuda_stream == streams[0]
+    del generations[:2], second  # deleted without ``retire``, as with its calculator
+    gc.collect()
+    reused = {cache_module._Generation(device).stream.cuda_stream for _ in range(2)}
+    assert streams[1] in reused
+
+
+@pytest.mark.parametrize("fault", ["no-library", "no-symbol", "create-fails"])
+def test_no_capture_stream_falls_back_to_the_regular_path(graph, regular, monkeypatch, fault):
+    """Without a stream from the CUDA driver nothing is captured: regular results, one warning, no pool left. Another
+    layout is captured once the driver answers again."""
+    load = ctypes.CDLL
+    functions = {"cuCtxPushCurrent_v2": lambda *a: 0, "cuCtxPopCurrent_v2": lambda *a: 0}
+    if fault == "create-fails":
+        functions["cuStreamCreate"] = lambda *a: 2  # out of memory
+
+    def faulty_load(name, *args, **kwargs):
+        if name not in ("libcuda.so.1", "nvcuda.dll"):
+            return load(name, *args, **kwargs)
+        if fault == "no-library":
+            raise OSError(f"{name}: cannot open shared object file")
+        return types.SimpleNamespace(**functions)
+
+    cache = graph._cuda_graph
+    monkeypatch.setattr(_capture, "_RETIRED_STREAMS", collections.defaultdict(collections.deque))
+    layouts = _water(), _water(2)
+    references = [regular(dict(data), forces=True) for data in layouts]
+    with monkeypatch.context() as patch, warnings.catch_warnings(record=True) as record:
+        patch.setattr(ctypes, "CDLL", faulty_load)
+        warnings.simplefilter("always")
+        for data, reference in zip(layouts, references, strict=True):
+            for _ in range(3):
+                _assert_close(graph(dict(data), forces=True), reference)
+    (message,) = _graph_warnings(record)
+    expected = {"no-library": "cannot open", "no-symbol": "cuStreamCreate", "create-fails": "CUDA driver error 2"}
+    assert expected[fault] in message and "using the regular code path" in message
+    (warning,) = (w for w in record if str(w.message) == message)
+    assert warning.category is RuntimeWarning and warning.filename == __file__
+    assert cache.captures == 0 and not cache._engines and cache._gen is None
+    for _ in range(3):
+        result = graph(_water(3), forces=True)
+    assert cache.captures == 1 and len(cache._engines) == 1
+    _assert_close(result, regular(_water(3), forces=True))
 
 
 def _warp_releases_memory():

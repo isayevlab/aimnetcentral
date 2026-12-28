@@ -17,6 +17,7 @@ import torch
 from conftest import CAFFEINE_FILE, load_mol
 
 from aimnet.calculators import AIMNet2Calculator
+from aimnet.calculators.cuda_graph import _capture as capture_module
 from aimnet.calculators.cuda_graph import cache as cache_module
 from aimnet.calculators.cuda_graph import dense, sparse
 
@@ -376,6 +377,22 @@ class TestBudget:
         _settle()
         assert cache._gen is None and not cache._engines and pid not in _live_pools()
 
+    def test_accounting_covers_everything_a_capture_keeps(self, make_pair, caffeine):
+        """The cuBLAS workspaces of the capture stream (two of 8.1 MiB) are part of the pool, not of the regular one,
+        where neither the budget nor ``memory_stats`` would see them."""
+        if capture_module._workspaces_outlive_graphs(torch.__version__):
+            pytest.skip("this PyTorch keeps the workspaces in the regular pool")
+        graph, regular = make_pair()
+        for data in (caffeine, _water_cluster(4)):
+            graph(data, forces=True)  # first sighting: loads whatever the regular path keeps
+            regular(data, forces=True)
+            _settle()
+            before, retained = torch.cuda.memory_reserved(), graph._cuda_graph.memory_stats()["retained"]
+            graph(data, forces=True)
+            _settle()
+            growth = graph._cuda_graph.memory_stats()["retained"] - retained
+            assert torch.cuda.memory_reserved() - before <= growth + 2 * SEGMENT
+
 
 class TestSparseRebuild:
     @pytest.mark.parametrize("budget", ["normal", "tight"])
@@ -520,7 +537,7 @@ class TestAccountingHelpers:
             with pytest.raises(RuntimeError, match=text):
                 cache_module._failure(RuntimeError(text))
 
-    def test_pool_measure_without_a_per_pool_snapshot(self, make_pair, caffeine, monkeypatch):
+    def test_pool_measure_with_a_snapshot_that_takes_no_arguments(self, make_pair, caffeine, monkeypatch):
         graph, _ = make_pair()
         for _ in range(2):
             graph(caffeine, forces=True)
@@ -535,3 +552,26 @@ class TestAccountingHelpers:
 
         monkeypatch.setattr(torch.cuda, "memory_snapshot", full_snapshot_only)
         assert sum(int(s["total_size"]) for s in gen.measure()) == expected == gen.pool_bytes > 0
+
+    def test_pool_id_is_never_passed_to_the_allocator_snapshot(self, make_pair, caffeine, monkeypatch):
+        """PyTorch 2.11 to 2.14 release a reference to each number of a pool id passed to ``memory_snapshot``.
+
+        Past the 256th pool of a process that frees the id while it is in use. The crash that follows is not
+        deterministic (3 of 5 runs of 200 ``clear_cuda_graphs()`` cycles on the old code), so the calls are checked
+        here and the reference counts in ``test_shared_graph_architecture.py``."""
+        calls = []
+        snapshot = torch.cuda.memory_snapshot
+
+        def recorded(*args, **kwargs):
+            calls.append((args, kwargs))
+            return snapshot(*args, **kwargs)
+
+        monkeypatch.setattr(torch.cuda, "memory_snapshot", recorded)
+        graph, _ = make_pair()
+        for data in (caffeine, _batch(caffeine, 4)):
+            for _ in range(2):
+                graph(data, forces=True)
+        gen = graph._cuda_graph._gen
+        assert gen.measure() and gen.pool_bytes > 0
+        graph.clear_cuda_graphs()
+        assert calls and all(not args and "mempool_id" not in kwargs for args, kwargs in calls)

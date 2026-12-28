@@ -2,7 +2,7 @@ import copy
 import math
 import warnings
 import weakref
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from types import MappingProxyType
 from typing import Any, ClassVar, Literal, NamedTuple, Self, cast
 
@@ -221,7 +221,9 @@ class AIMNet2Calculator:
         disabled. Requested replay that cannot apply warns once per
         calculator and reason (CPU device, ``deterministic=True``,
         unsupported model, ``nvalchemi-toolkit-ops < 0.5.0`` or
-        ``warp-lang < 1.16``, ROCm, or one of the call-level reasons above).
+        ``warp-lang < 1.16``, ROCm, on torch 2.10 and 2.11 a compile mode that
+        records CUDA graphs itself, such as ``reduce-overhead``, or one of the
+        call-level reasons above).
         With ``compile_model=True``, replayed calls run the eager model, not
         the compiled forward. :meth:`clear_cuda_graphs` releases the
         captured graphs and their memory pool.
@@ -333,6 +335,7 @@ class AIMNet2Calculator:
         # ``self.model`` makes checkpoints and higher derivatives operate on a
         # Dynamo wrapper instead of the AIMNet2 instance.
         self._compiled_forward: Callable[[dict[str, Tensor]], dict[str, Tensor]] | None = None
+        self._compile_kwargs: dict[str, Any] | None = None  # as passed to torch.compile; None without compilation
         if compile_model:
             if isinstance(self.model, torch.jit.ScriptModule):
                 raise ValueError("compile_model=True is not supported for legacy TorchScript .jpt models.")
@@ -342,6 +345,7 @@ class AIMNet2Calculator:
                 raise ValueError(
                     "compile_kwargs['fullgraph']=False is not supported; compiled inference requires a full graph."
                 )
+            self._compile_kwargs = kwargs
             self._compiled_forward = cast(
                 Callable[[dict[str, Tensor]], dict[str, Tensor]],
                 torch.compile(self.model, **kwargs),
@@ -452,6 +456,9 @@ class AIMNet2Calculator:
         # evals on the same buffer (MD/optimization loops) skip the per-step
         # D2H tolist() + set-diff in _validate_species_and_charge.
         self._species_validation_cache: tuple[tuple[Any, ...], Any, Any] | None = None
+        # Last CUDA numbers tensor (identity + version), weakref and nbmat row
+        # count that passed the mode-1 dummy-row check.
+        self._mode1_rows_cache: tuple[tuple[Any, ...], Any, int] | None = None
 
         # Create adaptive neighbor list instances
         self._nblist = AdaptiveNeighborList(cutoff=self.cutoff)
@@ -1021,22 +1028,97 @@ class AIMNet2Calculator:
         Parameters
         ----------
         cutoff : float
-            Cutoff distance in Angstroms for LR neighbor lists.
+            Cutoff distance in Angstroms, for the LR neighbor lists and for the
+            external modules that read them. ``inf`` keeps all Coulomb pairs and
+            is not allowed with DSF.
 
         Notes
         -----
-        This updates both _coulomb_cutoff and _dftd3_cutoff.
-        Ewald/PME use their own per-call neighbor lists and ignore this cutoff.
+        Has the same effect as setting the Coulomb and the DFTD3 cutoff separately:
+
+        - With DSF, the cutoff radius of the DSF potential changes too.
+        - The smoothing window of an external DFTD3 module moves to end at
+          ``cutoff``. Its width stays the same fraction of the cutoff, so a
+          ``smoothing_fraction`` given to ``set_dftd3_cutoff()`` is kept.
+        - With ``inf``, dispersion (external or embedded in the model) keeps a
+          finite cutoff: its present one, or the default of 15 if that is larger.
+        - Ewald/PME use their own per-call neighbor lists and ignore this cutoff.
+        - With ``"simple"``, a finite cutoff leaves out the Coulomb pairs beyond
+          it only for inputs evaluated with neighbor lists. A dense
+          ``(B, N, 3)`` batch on CUDA with ``N`` up to ``nb_threshold`` keeps
+          all Coulomb pairs, and only its DFTD3 range changes.
+        - With ``"simple"``, a periodic input is still evaluated with DSF at its
+          default cutoff of 15; call ``set_lrcoulomb_method("dsf", cutoff=...)``
+          to choose it.
+
+        Modules embedded in the model cannot be changed. A warning is given if
+        an embedded DSF Coulomb or DFTD3 module has a radius larger than
+        ``cutoff``. Other embedded long-range terms (``"simple"`` Coulomb, D3TS)
+        lose the pairs beyond ``cutoff``, wherever neighbor lists are used,
+        without a warning.
         """
+        if not cutoff > 0:  # also catches NaN
+            raise ValueError(f"cutoff must be positive, got {cutoff}")
+        external_dsf = self.external_coulomb is not None and self._coulomb_method == "dsf"
+        if external_dsf and not math.isfinite(cutoff):
+            raise ValueError(
+                "DSF Coulomb needs a finite cutoff; call set_lrcoulomb_method('simple') to include all pairs."
+            )
+        self._warn_embedded_lr_cutoff(cutoff)
+
         # Update both cutoffs (but not for ewald/pme which manage their own)
         if self._coulomb_method not in ("ewald", "pme"):
             self._coulomb_cutoff = cutoff
-        self._dftd3_cutoff = cutoff
+        if external_dsf:
+            assert self.external_coulomb is not None
+            self.external_coulomb.dsf_rc = cutoff
+        self._dftd3_cutoff = cutoff if math.isfinite(cutoff) else self._finite_dftd3_cutoff()
+        if self.external_dftd3 is not None:
+            d3 = self.external_dftd3
+            has_window = 0 < d3.smoothing_off < math.inf
+            fraction = 1 - d3.smoothing_on / d3.smoothing_off if has_window else self._default_dftd3_smoothing
+            d3.set_smoothing(self._dftd3_cutoff, fraction)
         self.cutoff_lr = cutoff
+        if self._coulomb_method in ("ewald", "pme") and not math.isfinite(cutoff):
+            # No list has an infinite cutoff here; same value as in set_lrcoulomb_method().
+            self.cutoff_lr = self._dftd3_cutoff if self.external_dftd3 is not None else None
         # Cutoffs changed; the memoized auto-switch DSF state is stale.
         self._auto_dsf_state = None
         self._update_lr_nblists()
         self._clear_static_nbmat_cache()
+
+    def _finite_dftd3_cutoff(self) -> float:
+        """Dispersion cutoff for an infinite LR cutoff: the largest finite one in use, at least the default."""
+        cutoffs = [self._default_dftd3_cutoff, self._dftd3_cutoff]
+        if self.external_dftd3 is not None:
+            cutoffs.append(self.external_dftd3.smoothing_off)
+        cutoffs += [radius for name, radius in self._embedded_lr_radii() if name == "DFTD3"]
+        return max(c for c in cutoffs if math.isfinite(c))
+
+    def _embedded_lr_radii(self) -> Iterator[tuple[str, float]]:
+        """Class name and fixed radius of each DSF Coulomb and DFTD3 module inside the model."""
+        for module in self.model.modules():
+            # TorchScript keeps the class name of a scripted module in ``original_name``.
+            name = getattr(module, "original_name", type(module).__name__)
+            if name == "LRCoulomb" and getattr(module, "method", None) == "dsf":
+                radius = getattr(module, "dsf_rc", None)
+            elif name == "DFTD3":
+                radius = getattr(module, "smoothing_off", None)
+            else:
+                continue
+            if radius is not None:
+                yield name, radius
+
+    def _warn_embedded_lr_cutoff(self, cutoff: float) -> None:
+        """Warn about modules inside the model whose own radius reaches beyond a new neighbor-list cutoff."""
+        for name, radius in self._embedded_lr_radii():
+            if radius > cutoff:
+                warnings.warn(
+                    f"The model has an embedded {name} module with a fixed cutoff of {radius:g} Angstrom. "
+                    f"set_lr_cutoff({cutoff:g}) removes neighbors that this module needs, so its energy is cut off "
+                    "without its shift or smoothing.",
+                    stacklevel=3,
+                )
 
     def set_dftd3_cutoff(self, cutoff: float | None = None, smoothing_fraction: float | None = None) -> None:
         """Set DFTD3 cutoff and smoothing.
@@ -1165,6 +1247,71 @@ class AIMNet2Calculator:
             version,
         )
 
+    def _validate_finite(self, data: dict[str, Any]) -> None:
+        """Raise ``ValueError`` for NaN or infinite coordinates or cell, which the model does not pass on.
+
+        Distances to a non-finite atom fail every cutoff comparison, so the
+        atom drops out of the neighbor lists and the energy and forces come
+        out finite and wrong. The values are read in the model's precision on
+        the device the caller keeps them on. A finite sum proves that every
+        term is finite, so all-finite input costs one reduction and one host
+        read. Otherwise a second reduction leaves out the padding, on the same
+        device, and only an error (or ``numbers`` on another device) copies the
+        input to the host.
+        """
+        if data.get("coord") is None:
+            return  # to_input_tensors reports the missing key
+        coord = torch.as_tensor(data["coord"], dtype=self.keys_in["coord"]).detach()
+        cell = data.get("cell")
+        total = coord.sum()
+        if cell is not None:
+            cell = torch.as_tensor(cell, dtype=self.keys_in_optional["cell"]).detach()
+            total = total + cell.sum().to(total.device)
+        if math.isfinite(total.item()):
+            return
+        numbers = None if data.get("numbers") is None else torch.as_tensor(data["numbers"])
+        if numbers is not None and numbers.device == coord.device and numbers.shape == coord.shape[:-1]:
+            # x - x is zero for every finite x, so this sum cannot overflow.
+            total = torch.where((numbers != 0).unsqueeze(-1), coord - coord, 0.0).sum()
+            if cell is not None:
+                total = total + (cell - cell).sum().to(total.device)
+            if math.isfinite(total.item()):
+                return
+        self._reject_nonfinite(data, coord.cpu(), None if cell is None else cell.cpu())
+
+    @staticmethod
+    def _reject_nonfinite(data: dict[str, Any], coord: Tensor, cell: Tensor | None) -> None:
+        """Raise if a non-finite value belongs to a real atom or to the cell of a system that has one.
+
+        Zero-number padding may have any coordinates, and a system made only
+        of padding any cell.
+        """
+        real = torch.ones(coord.shape[:-1], dtype=torch.bool)
+        if data.get("numbers") is not None:
+            numbers = torch.as_tensor(data["numbers"]).cpu()
+            if numbers.shape == real.shape:
+                real = numbers != 0
+        bad = (real & ~torch.isfinite(coord).all(dim=-1)).nonzero().squeeze(-1).tolist()
+        if bad:
+            more = f" and {len(bad) - 5} more" if len(bad) > 5 else ""
+            raise ValueError(f"Coordinates must be finite; got NaN or infinity for atoms {bad[:5]}{more}")
+        if cell is None:
+            return
+        bad_cells = (~torch.isfinite(cell)).flatten(-2).any(dim=-1)
+        if bad_cells.numel() > 1:  # one cell per system
+            mol_idx = data.get("mol_idx")
+            if real.ndim == 2:
+                systems = real.nonzero()[:, 0]
+            elif mol_idx is not None and len(mol_idx) == len(real):
+                systems = torch.as_tensor(mol_idx).cpu()[real]
+            else:
+                systems = torch.arange(bad_cells.numel())
+            hit = torch.isin(bad_cells.nonzero(), systems).any()
+        else:
+            hit = bad_cells.any() and real.any()
+        if hit:
+            raise ValueError("The cell must be finite; got NaN or infinity")
+
     def _reject_embedded_tabulated_dftd3(self, quantity: str) -> None:
         """Refuse a derivative an embedded tabulated DFT-D3 module cannot contribute to.
 
@@ -1195,7 +1342,10 @@ class AIMNet2Calculator:
         requests the output is collected per structure: a 3D ``coord`` batch
         (B, N, 3) yields values with a new leading batch dim (stacked), while a
         multi-molecule ``mol_idx`` input yields a per-molecule ``list[Tensor]``
-        for each key (molecules are independent and generally ragged).
+        for each key (molecules are independent and generally ragged). Each
+        structure is evaluated with its own ``charge``, ``mult``, ``cell`` and
+        ``pbc``; a single value, ``(3, 3)`` or ``(1, 3, 3)`` cell, or ``(3,)``
+        ``pbc`` applies to every structure.
 
         Atoms with ``numbers == 0`` are padding. They may sit anywhere in a
         structure, with any coordinates, and never affect the real atoms.
@@ -1204,7 +1354,18 @@ class AIMNet2Calculator:
         one structure, stacked ``(B, N, 3, N, 3)`` for a padded batch. A
         structure made only of padding returns zeros, whatever its charge.
         This differs from an explicit ``(B, N, M)`` ``nbmat`` (mode 2), whose
-        Hessians cover the real atoms only.
+        Hessians cover the real atoms only. A flat ``(rows, M)`` ``nbmat``
+        (mode 1) reserves its final row for a dummy atom, and every earlier
+        row must be a real atom; any other layout raises ``ValueError``.
+
+        NaN or infinite coordinates of a real atom, or such a ``cell``, raise
+        ``ValueError``, whatever ``validate_species`` is. The one exception is
+        a call replayed as a captured CUDA graph (``cuda_graph=True``): there
+        the energy, forces and charges of the affected structure are ``nan``.
+        The dense graph engine makes no host read per replay, and both graph
+        engines return ``nan``, so that a replay behaves the same whichever
+        engine a layout uses. A non-finite ``charge`` gives ``nan`` results on
+        every path.
         """
         graphs = getattr(self, "_cuda_graph", None)
         if graphs is not None:
@@ -1214,6 +1375,7 @@ class AIMNet2Calculator:
                 out = graphs.eval(data, forces=forces, validate_species=validate_species)
                 if out is not None:
                     return out
+        self._validate_finite(data)
         # Species validation — opt-out via validate_species=False.
         if validate_species:
             self._validate_species_and_charge(data)
@@ -1227,11 +1389,6 @@ class AIMNet2Calculator:
         if hessian:
             subsystems = self._split_hessian_batch(data)
             if subsystems is not None:
-                # Reject invalid mode-2 input before any re-indexed subsystem
-                # runs; a single structure is validated by prepare_input below.
-                # The converted dict is built only to validate and is discarded:
-                # each subsystem is converted again on its own recursive call.
-                nbops.validate_mode2_input(self.to_input_tensors(data))
                 stack = torch.as_tensor(data["coord"]).ndim == 3
                 return self._eval_hessian_batched(
                     subsystems, forces=forces, stress=stress, validate_species=validate_species, stack=stack
@@ -1385,25 +1542,53 @@ class AIMNet2Calculator:
             if not bool((real_per_system > 0).all()):
                 raise ValueError("Each mol_idx system must contain a real atom")
         if nbmat is not None and nbmat.ndim == 2:
-            # The model treats the final nbmat row as its dummy atom, whatever
-            # the caller's numbers say. Accept only layouts where every earlier
-            # row is a real atom: either the calculator appends the dummy
-            # (atoms == rows - 1) or the caller supplies it as a final zero.
             if coord.ndim != 2:
                 raise ValueError("Explicit mode-1 neighbors need flat (N, 3) coordinates; use a (B, N, M) nbmat")
-            rows, n_atoms = nbmat.shape[0], numbers.numel()
-            if n_atoms == rows - 1:
-                aligned_dummy = all_real
-            elif n_atoms == rows:
-                aligned_dummy = bool(mask[:-1].all() & ~mask[-1])
-            else:
-                aligned_dummy = False
-            if not aligned_dummy:
-                raise ValueError(
-                    "Explicit mode-1 neighbors must list every real atom before one final dummy row; "
-                    f"got {n_atoms} atoms ({int(mask.sum())} real) for {rows} nbmat rows"
-                )
+            self._check_mode1_rows(numbers, nbmat.shape[0])
         return mask, all_real
+
+    @staticmethod
+    def _check_mode1_rows(numbers: Tensor, rows: int) -> None:
+        """Raise unless flat ``numbers`` fit a caller's ``nbmat`` of ``rows`` rows (costs a D2H sync).
+
+        The model treats the final row as its dummy atom, whatever the
+        caller's numbers say, and every earlier row as a real atom.
+        """
+        mask = numbers > 0
+        n_atoms = numbers.numel()
+        if n_atoms == rows - 1:  # the calculator appends the dummy
+            aligned = mask.all()
+        elif n_atoms == rows and rows > 0:  # the caller supplies it
+            aligned = mask[:-1].all() & ~mask[-1]
+        else:
+            aligned = None
+        if aligned is None or not bool(aligned):
+            raise ValueError(
+                "Explicit mode-1 neighbors must list every real atom before one final dummy row; "
+                f"got {n_atoms} atoms ({int(mask.sum())} real) for {rows} nbmat rows"
+            )
+
+    def _validate_mode1_rows(self, raw_numbers: Any, data: dict[str, Tensor]) -> None:
+        """:meth:`_check_mode1_rows` for ``eval``, once per unchanged CUDA ``raw_numbers`` tensor and row count.
+
+        The lists index the caller's rows, so padding cannot be packed away as
+        it is when the calculator builds the lists. ``data`` is the flattened
+        input; a rectangular batch counts all its rows.
+
+        Only a CUDA tensor is remembered, to save the host read. Mutations of
+        it through ``.data``, raw pointers, or external kernels can bypass its
+        version counter and are not detected. CPU input is checked on every
+        call, because an edit through a shared numpy array bypasses it too.
+        """
+        rows = data["nbmat"].shape[0]
+        on_cuda = isinstance(raw_numbers, Tensor) and raw_numbers.is_cuda
+        key = self._numbers_validation_key(raw_numbers) if on_cuda else None
+        cached = self._mode1_rows_cache
+        if cached is not None and cached[0] == key and cached[1]() is raw_numbers and cached[2] == rows:
+            return
+        self._check_mode1_rows(data["numbers"], rows)
+        if key is not None:
+            self._mode1_rows_cache = (key, weakref.ref(raw_numbers), rows)
 
     @staticmethod
     def _align_features(
@@ -1652,6 +1837,8 @@ class AIMNet2Calculator:
         nbops.validate_mode2_input(data)
         nbops.mark_mode2_validated(data)
         data = self.mol_flatten(data, hessian=hessian)
+        if not features_only and caller_had_nbmat and data["nbmat"].ndim == 2 and data["coord"].ndim == 2:
+            self._validate_mode1_rows(raw_data["numbers"], data)
         if not features_only and data.get("cell") is not None and self._coulomb_method == "simple":
             warnings.warn(
                 "Switching to DSF Coulomb for PBC for this evaluation; "
@@ -1910,41 +2097,56 @@ class AIMNet2Calculator:
           * 3D ``coord`` of shape (B, N, 3) with B > 1, and
           * flat 2D ``coord`` with a ``mol_idx`` spanning more than one molecule.
 
-        Without a caller ``nbmat``, the input passes the same checks as a plain
-        evaluation before it is split; afterwards no subsystem could tell that,
-        for example, the batch had more cells than systems.
+        The input passes the same checks and broadcasts as a plain evaluation
+        before it is split. Afterwards no subsystem could tell that, for
+        example, the batch had more cells than systems.
         """
         coord = torch.as_tensor(data["coord"])
         flat = coord.ndim == 2 and data.get("mol_idx") is not None
         if not flat and (coord.ndim != 3 or coord.shape[0] <= 1):
             return None
         mol_idx = torch.as_tensor(data["mol_idx"]) if flat else None
-        if data.get("nbmat") is None:
-            tensors = self.to_input_tensors(data)  # converted for the checks only
-            n_systems = coord.shape[0] if mol_idx is None else self._read_mol_idx(tensors)[0]
-            self._broadcast_per_system(tensors, n_systems)
-            self._check_periodic_counts(tensors, n_systems)
-        elif mol_idx is None:
+        tensors = self.to_input_tensors(data)
+        if mol_idx is None:
             n_systems = coord.shape[0]
+        elif data.get("nbmat") is None:
+            n_systems = self._read_mol_idx(tensors)[0]
         else:
             n_systems = int(mol_idx.max()) + 1 if mol_idx.numel() else 0
         if n_systems <= 1:
-            return None
+            return None  # prepare_input runs the same checks
+        # Reject invalid mode-2 input before any re-indexed subsystem runs.
+        nbops.validate_mode2_input(tensors)
+        data = {**data, **self._per_system_rows(tensors, n_systems)}
         return self._split_batch_dim(data, n_systems) if mol_idx is None else self._split_mol_idx(data, mol_idx)
 
-    @staticmethod
-    def _select_for_structure(value: Any, index: int, n_struct: int) -> Any:
-        """Pick the per-structure slice when ``value`` is batched along structures,
-        else return it unchanged (shared across structures).
+    def _per_system_rows(self, tensors: dict[str, Tensor], n_systems: int) -> dict[str, Tensor | None]:
+        """Return ``charge``, ``mult``, ``cell`` and ``pbc`` with one row per system, or None where absent.
 
-        Note: the ``shape[0] == n_struct`` test is a heuristic valid only for
-        per-structure scalar quantities (charge/mult), not general per-atom tensors.
+        The Hessian split indexes the rows without looking at their shapes, so
+        it cannot take a shared ``(3,)`` ``pbc`` of three systems for three
+        rows. The checks and broadcasts are those of ``mol_flatten``; a wrong
+        row count raises. ``pbc`` is ignored without a cell. ``tensors`` is
+        modified in place.
         """
-        t = torch.as_tensor(value)
-        return t[index] if t.ndim >= 1 and t.shape[0] == n_struct else t
+        self._broadcast_per_system(tensors, n_systems)
+        self._check_periodic_counts(tensors, n_systems)
+        self._broadcast_cell(tensors, n_systems)
+        cell, pbc = tensors.get("cell"), tensors.get("pbc")
+        if cell is None:
+            pbc = None
+        elif pbc is not None:
+            if pbc.ndim == 2 and pbc.shape[0] == 1:
+                pbc = pbc[0]  # shared, also when every system has its own cell
+            pbc = normalize_pbc(pbc, cell, self.device)
+        return {"charge": tensors["charge"], "mult": tensors.get("mult"), "cell": cell, "pbc": pbc}
 
     def _split_batch_dim(self, data: dict[str, Any], B: int) -> list[dict[str, Any]]:
-        """Slice a (B, ...) batched input into B single-structure dicts."""
+        """Slice a (B, ...) batched input into B single-structure dicts.
+
+        ``charge``, ``mult``, ``cell`` and ``pbc`` must have one row per
+        structure, see :meth:`_per_system_rows`.
+        """
         subs: list[dict[str, Any]] = []
         primary_nbmat = data.get("nbmat")
         mode2 = primary_nbmat is not None and torch.as_tensor(primary_nbmat).ndim == 3
@@ -1956,17 +2158,11 @@ class AIMNet2Calculator:
             for k, v in data.items():
                 if v is None:
                     continue
-                if k in ("coord", "numbers"):
+                if k in ("coord", "numbers", "cell", "pbc"):
                     value = torch.as_tensor(v)
                     sub[k] = value[b : b + 1] if mode2 else value[b]
                 elif k in ("charge", "mult"):
-                    sub[k] = self._select_for_structure(v, b, B)
-                elif k == "cell":
-                    t = torch.as_tensor(v)
-                    sub[k] = t[b : b + 1] if mode2 and t.ndim == 3 else (t[b] if t.ndim == 3 else t)
-                elif k == "pbc":
-                    t = torch.as_tensor(v)
-                    sub[k] = t[b : b + 1] if mode2 and t.ndim == 2 else (t[b] if t.ndim == 2 else t)
+                    sub[k] = v[b]
                 elif k.startswith(("nbmat", "shifts")):
                     memo = next((value for previous, value in sliced if v is previous), None)
                     if memo is not None:
@@ -1992,24 +2188,20 @@ class AIMNet2Calculator:
         return subs
 
     def _split_mol_idx(self, data: dict[str, Any], mol_idx: Tensor) -> list[dict[str, Any]]:
-        """Split a flat, ``mol_idx``-tagged input into one dict per molecule."""
+        """Split a flat, ``mol_idx``-tagged input into one dict per molecule.
+
+        ``charge``, ``mult``, ``cell`` and ``pbc`` must have one row per
+        molecule, see :meth:`_per_system_rows`.
+        """
         coord = torch.as_tensor(data["coord"])
         numbers = torch.as_tensor(data["numbers"])
-        cell = torch.as_tensor(data["cell"]) if data.get("cell") is not None else None
+        per_system = {key: data[key] for key in ("charge", "mult", "cell", "pbc") if data.get(key) is not None}
         num_molecules = int(mol_idx.max()) + 1
         subs: list[dict[str, Any]] = []
         for m in range(num_molecules):
             sel = mol_idx == m
-            sub: dict[str, Any] = {"coord": coord[sel], "numbers": numbers[sel]}
-            if data.get("charge") is not None:
-                sub["charge"] = self._select_for_structure(data["charge"], m, num_molecules)
-            if data.get("mult") is not None:
-                sub["mult"] = self._select_for_structure(data["mult"], m, num_molecules)
-            if cell is not None:
-                sub["cell"] = cell[m] if cell.ndim == 3 else cell
-            if data.get("pbc") is not None:
-                sub["pbc"] = data["pbc"]
-            subs.append(sub)
+            rows = {key: value[m] for key, value in per_system.items()}
+            subs.append({"coord": coord[sel], "numbers": numbers[sel], **rows})
         return subs
 
     def _snapshot_coulomb_state(self) -> dict[str, Any]:
@@ -2070,6 +2262,8 @@ class AIMNet2Calculator:
             "_static_input_cache_key",
             "_static_input_cache_refs",
             "_saved_for_grad",
+            # set without a warning by the subsystems of a CUDA Hessian batch
+            "_mult_ignored_checked",
             "_coulomb_method",
             "_coulomb_cutoff",
             "cutoff_lr",
@@ -2817,6 +3011,7 @@ class AIMNet2Calculator:
                 DeprecationWarning,
                 stacklevel=2,
             )
+        self._validate_finite(data)
         # Same species/charge validation contract as `eval` (opt-out via
         # validate_species=False); otherwise unsupported elements / charged
         # systems would yield undefined output silently.

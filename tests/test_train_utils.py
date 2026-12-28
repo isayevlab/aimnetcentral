@@ -5,6 +5,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from aimnet.models.utils import LRSplit
+
 pytestmark = pytest.mark.train
 
 
@@ -154,8 +156,8 @@ def test_export_model_rejects_conflicting_coulomb_flag_before_building(monkeypat
 
     monkeypatch.setattr(
         export_module,
-        "strip_lr_modules_from_yaml",
-        Mock(return_value=({"class": "aimnet.models.AIMNet2"}, "sr_embedded", False, None, 4.6, "exp", None)),
+        "split_lr_modules",
+        Mock(return_value=LRSplit({"class": "aimnet.models.AIMNet2"}, "sr_embedded", False, None, 4.6, "exp", None)),
     )
     build_module = Mock(side_effect=AssertionError("model must not be built"))
     monkeypatch.setattr(export_module, "build_module", build_module)
@@ -183,8 +185,8 @@ def test_export_model_rejects_enabled_dispersion_without_complete_d3(monkeypatch
     output.write_bytes(b"original artifact")
     monkeypatch.setattr(
         export_module,
-        "strip_lr_modules_from_yaml",
-        Mock(return_value=({"class": "aimnet.models.AIMNet2"}, "none", True, {"s8": 1.0}, None, "exp", None)),
+        "split_lr_modules",
+        Mock(return_value=LRSplit({"class": "aimnet.models.AIMNet2"}, "none", True, {"s8": 1.0}, None, "exp", None)),
     )
     build_module = Mock(side_effect=AssertionError("model must not be built"))
     monkeypatch.setattr(export_module, "build_module", build_module)
@@ -261,14 +263,13 @@ def test_export_model_validates_canonical_artifact_before_replacing_output(monke
 
     monkeypatch.setattr(
         export_module,
-        "strip_lr_modules_from_yaml",
-        Mock(return_value=({"class": "aimnet.models.AIMNet2"}, "none", False, None, None, "exp", None)),
+        "split_lr_modules",
+        Mock(return_value=LRSplit({"class": "aimnet.models.AIMNet2"}, "none", False, None, None, "exp", None)),
     )
     monkeypatch.setattr(export_module, "build_module", Mock(return_value=torch.nn.Identity()))
     monkeypatch.setattr(export_module, "bake_sae_into_model", lambda model, _sae: model)
     monkeypatch.setattr(export_module, "mask_not_implemented_species", lambda model, _species: model)
     monkeypatch.setattr(export_module, "extract_cutoff", Mock(return_value=5.0))
-    monkeypatch.setattr(export_module, "validate_state_dict_keys", Mock(return_value=([], [])))
     validate = Mock(side_effect=ValueError("invalid canonical artifact"))
     monkeypatch.setattr(export_module, "validate_v2_artifact_with_policy", validate)
 
@@ -329,14 +330,11 @@ kwargs:
     d3ts:
       class: custom.D3TS
 """
-    # The mocked core_config below stands in for what strip_lr_modules_from_yaml
-    # actually returns: a "d3ts"-keyed output entry passes through unchanged
-    # (aimnet/models/utils.py's rebuild-outputs loop only special-cases
-    # "lrcoulomb"/"dftd3"/"d3bj"). It must keep a D3TS entry -- using the
+    # The mocked core_config below stands in for what split_lr_modules actually
+    # returns: a D3TS output passes through unchanged. It uses the
     # allowlisted class spelling, since the real exported model_yaml goes
-    # through the artifact-validation import policy -- so this stays
-    # consistent with the has_embedded_d3ts flag the export computes from the
-    # original (unmocked) model_config above.
+    # through the artifact-validation import policy. The export computes the
+    # has_embedded_d3ts flag from this config.
     core_config = {
         "class": "aimnet.modules.AtomicSum",
         "kwargs": {
@@ -354,8 +352,8 @@ kwargs:
     output = tmp_path / "export.pt"
     monkeypatch.setattr(
         export_module,
-        "strip_lr_modules_from_yaml",
-        Mock(return_value=(core_config, "none", False, None, None, "exp", None)),
+        "split_lr_modules",
+        Mock(return_value=LRSplit(core_config, "none", False, None, None, "exp", None)),
     )
     monkeypatch.setattr(export_module, "build_module", Mock(return_value=torch.nn.Identity()))
     _patch_minimal_export_model(monkeypatch)
@@ -390,9 +388,9 @@ kwargs:
     _patch_minimal_export_model(monkeypatch)
     monkeypatch.setattr(
         export_module,
-        "strip_lr_modules_from_yaml",
+        "split_lr_modules",
         Mock(
-            return_value=(
+            return_value=LRSplit(
                 {"class": "aimnet.modules.AtomicSum", "kwargs": {"key_in": "energy", "key_out": "energy"}},
                 "none",
                 False,
@@ -429,8 +427,8 @@ def test_export_custom_constructor_requires_explicit_import_round_trip(monkeypat
     _patch_minimal_export_model(monkeypatch)
     monkeypatch.setattr(
         export_module,
-        "strip_lr_modules_from_yaml",
-        Mock(return_value=({"class": "torch.nn.Identity"}, "none", False, None, None, "exp", None)),
+        "split_lr_modules",
+        Mock(return_value=LRSplit({"class": "torch.nn.Identity"}, "none", False, None, None, "exp", None)),
     )
 
     with pytest.raises(ValueError, match="Untrusted"):

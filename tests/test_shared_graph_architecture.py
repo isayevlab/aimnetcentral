@@ -2,7 +2,9 @@
 
 import ast
 import copy
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -10,7 +12,7 @@ from torch import nn
 
 import aimnet
 from aimnet.calculators import AIMNet2Calculator
-from aimnet.calculators.cuda_graph.cache import CUDAGraphCache
+from aimnet.calculators.cuda_graph.cache import CUDAGraphCache, _Generation
 from aimnet.calculators.cuda_graph.contracts import ModelContract
 from aimnet.calculators.cuda_graph.dense import StaticDenseAIMNet2
 from aimnet.calculators.cuda_graph.sparse import StaticSparseAIMNet2
@@ -137,11 +139,11 @@ def test_d3_neighbor_cutoff_changes_graph_key_without_changing_smoothing(model):
     calc.external_coulomb = None
     calc.external_dftd3 = DFTD3(1.0, 0.4, 4.5)
     calc.set_lr_cutoff(20.0)
+    calc.external_dftd3.set_smoothing(15.0)  # the setter moves the smoothing window with the list
     cache = CUDAGraphCache(calc)
     before = cache._settings()
-    smoothing = calc.external_dftd3.smoothing_off
     calc.set_lr_cutoff(25.0)
-    assert calc.external_dftd3.smoothing_off == smoothing
+    calc.external_dftd3.set_smoothing(15.0)
     assert before is not None and cache._settings() is not None
     assert cache._settings() != before
 
@@ -309,3 +311,41 @@ def test_a_warp_capture_that_cannot_be_closed_is_reported(capture_still_valid, r
     else:
         assert len(reported) == 1
         assert "Until this process exits" in reported[0]
+
+
+@pytest.mark.parametrize(
+    ("version", "outlive"),
+    [
+        ("2.10.0+cu126", True),
+        ("2.11.0", True),
+        ("2.12.0", False),
+        ("2.12.0a0+git1234567", False),
+        ("2.14.1+cu130", False),
+        ("3.0.0", False),
+        ("unknown", False),
+    ],
+)
+def test_torch_versions_whose_blas_workspaces_outlive_graphs(version, outlive):
+    """Only 2.10 and 2.11 keep the cuBLAS workspaces of a destroyed graph's stream. An unreadable version counts as
+    newer: the capture then allocates them in the graph pool, which is safe on every version."""
+    from aimnet.calculators.cuda_graph import _capture
+
+    assert _capture._workspaces_outlive_graphs(version) is outlive
+
+
+def test_measuring_a_pool_keeps_the_references_to_its_id():
+    """PyTorch 2.11 to 2.14 release a reference to each number of a pool id passed to ``memory_snapshot``.
+
+    Ids past 256 are ordinary integers, which Python frees with their last reference: a process then crashed some
+    time after its 256th pool. ``measure`` must not pass the id."""
+    if not hasattr(torch._C, "_cuda_memorySnapshot"):
+        pytest.skip("this PyTorch build has no CUDA allocator")
+    numbers = (int("70001"), int("70002"))  # built at run time: not shared with constants of this module
+    spare = [number for number in numbers for _ in range(50)]  # the numbers outlive the references a failure takes
+    gen = _Generation.__new__(_Generation)
+    gen.pool, gen.pool_bytes = SimpleNamespace(id=numbers), 0
+    before = [sys.getrefcount(number) for number in numbers]
+    for _ in range(20):
+        assert gen.measure() == [] and gen.pool_bytes == 0
+    assert [sys.getrefcount(number) for number in numbers] == before
+    del spare

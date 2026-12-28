@@ -159,13 +159,13 @@ The export process:
 1. Loads model architecture from YAML
 2. Strips LRCoulomb/DFTD3 modules
 3. Adds SRCoulomb if LRCoulomb was present
-4. Loads trained weights
+4. Loads trained weights and checks that none are missing or left over
 5. Bakes SAE into atomic_shift as float64
 6. Masks unimplemented species
 7. Validates the complete artifact with canonical distribution rules
 8. Serializes to a sibling temporary file and atomically replaces the output
 
-`--no-coulomb` is rejected when an embedded short-range Coulomb subtraction requires an external full-Coulomb correction. Enabled dispersion requires complete `s8`, `a1`, and `a2` parameters. A validation or serialization failure leaves an existing output file unchanged.
+`--no-coulomb` is rejected when an embedded short-range Coulomb subtraction requires an external full-Coulomb correction. Enabled dispersion requires complete `s8`, `a1`, and `a2` parameters. If the weights do not match the YAML, the command exits with a nonzero status, lists the keys that are missing or left over, and writes no file; see [Weights That Do Not Match](model_format.md#weights-that-do-not-match). Any failure leaves an existing output file unchanged.
 
 ### Examples
 
@@ -196,7 +196,7 @@ aimnet export weights.pt model.pt \
 **Export without dispersion:**
 
 ```bash
-# Model without DFTD3 correction
+# Model trained without DFTD3 correction
 aimnet export weights.pt model_no_d3.pt \
   --model config_no_d3.yaml \
   --sae sae.yaml

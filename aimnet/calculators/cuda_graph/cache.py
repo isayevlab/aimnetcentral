@@ -35,6 +35,11 @@ Policy:
   (``contracts.py``) is checked on every call while the GPU replays; a changed model's result is discarded unread
   (the regular path answers). Detached views keep replaced parameter/buffer storage alive, while the address/size
   guard prevents replay after ``resize_`` reallocates a still-live storage;
+* a call that records a graph, or that is checked against the regular path, raises ``ValueError`` for NaN or infinite
+  coordinates before anything is recorded, as the regular path does. A plain replay does not raise: the graph itself
+  turns the energy, forces and charges of the affected structure into NaN (``_nonfinite.py``). The dense engine has no
+  host read per replay, which a check would add. The neighbor-list engine already reads its overflow flag, but returns
+  NaN too, so that a replay behaves the same whichever engine a layout uses;
 * a failure while building, checking or running an engine sends that layout back to the regular path (warned once);
   CUDA errors that leave the context unusable (illegal address, device-side assert, ...) are raised.
 
@@ -42,7 +47,9 @@ Memory:
 
 * the graphs of a calculator share one memory pool (a *generation*, ``_Generation``), created by the first capture:
   graphs are replayed one at a time and their outputs are copied before another replay, so their intermediates can
-  share memory. The pool holds what its graphs use and keeps the blocks of dropped graphs reserved for later captures;
+  share memory. The pool holds what its graphs use, their cuBLAS workspaces included, and keeps the blocks of dropped
+  graphs reserved for later captures. It has its own capture stream, so dropping a graph never touches memory that a
+  graph of another calculator uses;
 * the cache retains the pool's reserved segments plus the engines' own buffers outside it (static inputs, masks,
   neighbor buffers), both measured from the allocator when a graph is captured or rebuilt (never on replay). An
   engine is admitted only if this total stays within ``cache_memory_fraction`` of the device memory; otherwise its
@@ -78,6 +85,8 @@ from .._graph_options import (
     cuda_graph_platform_problem,
     external_stacklevel,
 )
+from ._capture import acquire_stream, compiled_forward_invalidates_graphs, release_stream
+from ._nonfinite import NonfiniteCoordinatesError
 from .contracts import ModelContract
 from .dense import GraphedEF, StaticDenseAIMNet2, check_dense_model
 from .sparse import AutoGraphedSparseEF, check_sparse_model
@@ -122,17 +131,25 @@ def _failure(exc: Exception) -> str:
 
 
 class _Generation:
-    """Owner of the graph memory pool (``torch.cuda.MemPool``) the cached graphs are captured into.
+    """Owner of the graph memory pool (``torch.cuda.MemPool``) the cached graphs are captured into, and of the stream
+    they are captured on (``_capture.acquire_stream``).
 
     PyTorch keeps a pool while its owner or a graph captured into it is alive, so graphs can be dropped and
     recaptured into the same pool. ``retire`` drops the owner; once its graphs are gone too, the pool's segments are
-    released (``empty_cache`` returns them to the device). A retired generation is never captured into again."""
+    released (``empty_cache`` returns them to the device). A retired generation is never captured into again.
 
-    __slots__ = ("pool", "pool_bytes")
+    Dropping one graph frees the cuBLAS workspaces that all graphs of the stream use. They are blocks of this pool, so
+    the remaining graphs keep writing to memory that the pool owns, as they do with their other intermediates. (Torch
+    2.10 and 2.11 differ, and ``max_split_size_mb`` makes an exception: see ``warm_up`` and ``acquire_stream``.)"""
+
+    __slots__ = ("__weakref__", "_release", "_stream", "pool", "pool_bytes")
 
     def __init__(self, device: torch.device):
         with torch.cuda.device(device):
             self.pool: torch.cuda.MemPool | None = torch.cuda.MemPool()
+        self._stream = acquire_stream(device)
+        # Runs once: on ``retire``, or when a calculator is deleted without it.
+        self._release = weakref.finalize(self, release_stream, self._stream, self.pool.id)
         self.pool_bytes = 0  # reserved segments, as of the last ``measure``
 
     @property
@@ -141,15 +158,32 @@ class _Generation:
             raise RuntimeError("the CUDA-graph memory pool was retired")
         return self.pool.id
 
+    @property
+    def stream(self) -> torch.cuda.Stream:
+        if self.pool is None:
+            raise RuntimeError("the CUDA-graph memory pool was retired")
+        return self._stream
+
     def measure(self) -> list:
-        """The pool's segments from the allocator snapshot (capture / rebuild / diagnostic boundaries only)."""
+        """The pool's segments from the allocator snapshot (capture / rebuild / diagnostic boundaries only).
+
+        Reads the snapshot of all pools and keeps the segments of this one. The pool id is never passed to
+        ``torch.cuda.memory_snapshot``: PyTorch 2.11 to 2.14 release one reference to each number of an id they are
+        given (2.10 too, where this method never passed one; 2.15 does not). Python never frees the integers up to
+        256, so nothing happened for the first 256 pools of a process, counting those of other code; the id of a
+        later pool was freed while still in use, and the process could end in a segmentation fault in that call or
+        some time after it.
+
+        Without an id, the same PyTorch versions release references to ``0`` and ``False``. Python 3.12 and later
+        never free those. Python 3.11 would after about 200,000 calls (extrapolated from their reference counts in
+        a process that has imported this package), which is not reached at these boundaries."""
         if self.pool is None:
             self.pool_bytes = 0
             return []
         pid = tuple(self.pool.id)
         try:
-            segments = torch.cuda.memory_snapshot(pid, include_traces=False)
-        except TypeError:  # no per-pool snapshot: filter the full one
+            segments = torch.cuda.memory_snapshot(include_traces=False)
+        except TypeError:  # a PyTorch whose snapshot takes no ``include_traces``
             segments = torch.cuda.memory_snapshot()
         segments = [s for s in segments if tuple(s.get("segment_pool_id", ())) == pid]
         self.pool_bytes = sum(int(s["total_size"]) for s in segments)
@@ -157,6 +191,7 @@ class _Generation:
 
     def retire(self) -> None:
         self.pool = None
+        self._release()
         self.pool_bytes = 0
 
 
@@ -292,6 +327,11 @@ class CUDAGraphCache:
             return "train=True"
         if isinstance(calc.model, torch.jit.ScriptModule):
             return "TorchScript (.jpt) models are not supported"
+        if compiled_forward_invalidates_graphs(getattr(calc, "_compile_kwargs", None)):
+            return (
+                "compile_model=True with a torch.compile mode that records CUDA graphs itself, such as reduce-overhead, "
+                "invalidates captured graphs on torch 2.10 and 2.11; use torch >= 2.12 or another compile mode"
+            )
         try:
             check_dense_model(calc.model)
             check_sparse_model(calc.model, None)
@@ -514,7 +554,7 @@ class CUDAGraphCache:
             if padded is not None:
                 z, q = padded
                 engine = StaticDenseAIMNet2(calc, z.to(torch.int64), q, padded=True)
-                runner = GraphedEF(engine, x, forces=forces, pool=gen.id)
+                runner = GraphedEF(engine, x, forces=forces, pool=gen)
             else:
                 # The key owns a value snapshot, so the runner must own the same immutable
                 # snapshot, never caller storage (including already-CUDA same-dtype inputs).
@@ -524,7 +564,7 @@ class CUDAGraphCache:
                 if calc.nb_threshold >= N:
                     d3_cutoff = _packed_d3_cutoff(calc) if packed else None
                     engine = StaticDenseAIMNet2(calc, z, q, d3_cutoff=d3_cutoff)
-                    runner = GraphedEF(engine, x, forces=forces, pool=gen.id)
+                    runner = GraphedEF(engine, x, forces=forces, pool=gen)
                 else:
                     runner = AutoGraphedSparseEF(calc, z, q, x, forces=forces, pool=gen)
             self.captures += 1
@@ -689,6 +729,8 @@ class CUDAGraphCache:
         if entry is None and (not self._model_supported() or self._count(key) < self.capture_after):
             return None  # unsupported model state, first sighting, or a layout kept on the regular path
         calc = self._calc
+        if entry is None:
+            calc._validate_finite(data)
         if validate_species and (entry is None or not entry.validated):
             calc._validate_species_and_charge(data)
         calc._maybe_warn_mult_ignored(data)
@@ -718,6 +760,9 @@ class CUDAGraphCache:
                     self._check(entry, x, data, forces, B, N)
                     if self._retained(entry) > self._budget():
                         failure = "RuntimeError: rebuilt sparse engine exceeds the cache memory budget"
+            except NonfiniteCoordinatesError:
+                calc._validate_finite(data)  # the usual error, which names the atoms
+                raise
             except Exception as exc:
                 failure = _failure(exc)
             if failure is not None:
@@ -781,6 +826,8 @@ class CUDAGraphCache:
         key = ("padded", cap, N, forces, settings)
         if entry is None and (not self._model_supported() or self._count(key) < self.capture_after):
             return None
+        if entry is None or B not in entry.rows:  # a capture, or the first reuse for this row count
+            calc._validate_finite(data)
         if validate_species:  # the species can change on every call
             calc._validate_species_and_charge(data)
         calc._maybe_warn_mult_ignored(data)

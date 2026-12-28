@@ -58,6 +58,24 @@ class TestBasicCalculator:
         assert dm.shape == (3,)
         assert np.isfinite(dm).all()
 
+    def test_dipole_uses_the_ase_property_name(self):
+        """The calls of issue 180, and the older name of the dipole."""
+        pytest.importorskip("ase", reason="ASE not installed")
+        from ase import Atoms
+
+        from aimnet.calculators import AIMNet2ASE
+
+        atoms = Atoms("OH2", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]])
+        atoms.calc = AIMNet2ASE("aimnet2")
+        atoms.get_potential_energy()
+
+        dipole = atoms.get_charges() @ atoms.positions
+        np.testing.assert_allclose(atoms.calc.get_property("dipole", atoms), dipole, atol=1e-6)
+        np.testing.assert_allclose(atoms.get_dipole_moment(), dipole, atol=1e-6)
+        np.testing.assert_allclose(atoms.calc.export_properties()["dipole"], dipole, atol=1e-6)
+        assert atoms.get_properties(["energy"])["energy"] == atoms.get_potential_energy()
+        np.testing.assert_array_equal(atoms.calc.results["dipole_moment"], atoms.calc.results["dipole"])
+
 
 class TestForces:
     """Tests for force calculations."""

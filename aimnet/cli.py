@@ -91,18 +91,22 @@ def train_cmd(config, model, load=None, save=None, args=None, no_default_config=
 def export_cmd(weights, output, model, sae, needs_coulomb, needs_dispersion, model_import_paths):
     """Export trained model to distributable state dict format."""
     try:
+        from .models.utils import WeightsMismatchError
         from .train.export_model import export_model
     except ImportError as exc:
         _missing_train_deps(exc)
-    export_model.callback(  # type: ignore[union-attr]
-        weights,
-        output,
-        model,
-        sae,
-        needs_coulomb,
-        needs_dispersion,
-        model_import_paths,
-    )
+    try:
+        export_model.callback(  # type: ignore[union-attr]
+            weights,
+            output,
+            model,
+            sae,
+            needs_coulomb,
+            needs_dispersion,
+            model_import_paths,
+        )
+    except WeightsMismatchError as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @cli.command(name="calc_sae")

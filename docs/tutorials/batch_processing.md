@@ -308,9 +308,9 @@ charge = 0.0
 charge = torch.tensor([0.0, 0.0, 0.0])
 ```
 
-!!! note "Hessian is single-molecule only"
+!!! note "Hessians are evaluated one molecule at a time"
 
-    Hessian calculation (`hessian=True`) is not supported for batched inputs. If you need Hessians, compute them one molecule at a time. Hessian computation also requires O(N^2) memory, so it is impractical for large molecules.
+    `hessian=True` accepts batched input, periodic or not, but evaluates the molecules in turn, so batching does not make it faster. A `(B, N, 3)` batch returns a stacked `(B, N, 3, N, 3)` tensor, and flat `mol_idx` input returns a list with one Hessian per molecule. Hessian computation also requires O(N^2) memory, so it is impractical for large molecules.
 
 ## What's Next
 

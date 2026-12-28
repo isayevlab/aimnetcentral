@@ -89,9 +89,10 @@ class AIMNet2EnsembleCalculator:
         apart, because they are fitted separately for each member. Unknown
         members are therefore refused by default. Pass True only if you know
         that all members were trained on the same reference data. Members of
-        different known families are always refused, and so is a Hugging Face
-        config that names a family with rules of its own (such as ``rxn``)
-        without recording it as ``family``. Default is False.
+        different known families are always refused, and so is a local
+        directory or a Hugging Face repo outside the ``isayevlab``
+        organization whose name or config names a family with rules of its
+        own (such as ``rxn``) without recording it as ``family``. Default is False.
     **calculator_kwargs
         Passed to every ``AIMNet2Calculator`` that is built here, for example
         ``nb_threshold`` or ``revision``. Neither these nor ``device`` are
@@ -470,7 +471,7 @@ def _describe(model: Any, index: int) -> _Member:
         raise ValueError(
             f"Member {index} is '{model}': {missing}a Hugging Face repo or directory, which can hold several models. "
             f"Pass models='{model}' with members=[...], or list calculators built with ensemble_member=<index>; "
-            "these need allow_unknown_family=True when the repo does not record a family."
+            "these need allow_unknown_family=True when their metadata do not name a family."
         )
     raise ValueError(f"Member {index}: '{model}' is neither a registry model nor an existing file.")
 
@@ -606,15 +607,17 @@ def _recorded_family(calc: AIMNet2Calculator) -> str | None:
 def _built_family(calc: AIMNet2Calculator, spec: _Member) -> str | None:
     """Family of a built member, after checking that the member follows the rules of that family."""
     recorded = _recorded_family(calc)
-    # The calculator applies the rules of a family only if the metadata record its exact tag.
+    # The calculator applies the rules of a family only if the metadata record its exact tag, which the loader adds
+    # for the repositories of the official organization.
     for family in spec.mentioned_families:
         policy = dataclasses.replace(get_family_policy(family), family=None, members=())
         if family != recorded and policy != FamilyPolicy():
             raise ValueError(
-                f"config.json for {spec.label} names models of the family '{family}' but does not record the rules "
-                "of that family (dispersion correction, charge support), so its results would be wrong. "
+                f"The repository name or config.json for {spec.label} names the family '{family}' but does not record the "
+                "rules of that family (dispersion correction, charge support), so its results may be wrong. "
                 f"Pass models='{family}' to load the family from the registry, or use a revision of the repository "
-                f"whose config.json records 'family': '{family}'."
+                f"whose config.json records 'family': '{family}'. If the models belong to another family, record that "
+                "one in config.json instead."
             )
     if spec.identity[0] == "hf" and get_family_policy(recorded).family is None:
         recorded = None  # a tag that only this repository uses says nothing about the energy scale
@@ -654,7 +657,7 @@ def _adjustable_settings(calc: AIMNet2Calculator) -> dict[str, Any]:
     coulomb, dispersion = calc.external_coulomb, calc.external_dftd3
     if coulomb is not None and coulomb.method == "dsf":
         settings["dsf_alpha"] = coulomb.dsf_alpha
-        # The radius in the energy; coulomb_cutoff is that of the neighbor list, and set_lr_cutoff() changes only it.
+        # The radius in the energy; coulomb_cutoff is that of the neighbor list. The setters keep the two equal.
         settings["dsf_rc"] = coulomb.dsf_rc
     if coulomb is not None and coulomb.method in ("ewald", "pme"):
         settings["ewald_accuracy"] = coulomb.ewald_accuracy
