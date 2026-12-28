@@ -452,8 +452,8 @@ class AIMNet2Calculator:
         # evals on the same buffer (MD/optimization loops) skip the per-step
         # D2H tolist() + set-diff in _validate_species_and_charge.
         self._species_validation_cache: tuple[tuple[Any, ...], Any, Any] | None = None
-        # Last numbers tensor (identity + version), weakref and nbmat row count
-        # that passed the mode-1 dummy-row check.
+        # Last CUDA numbers tensor (identity + version), weakref and nbmat row
+        # count that passed the mode-1 dummy-row check.
         self._mode1_rows_cache: tuple[tuple[Any, ...], Any, int] | None = None
 
         # Create adaptive neighbor list instances
@@ -1478,14 +1478,20 @@ class AIMNet2Calculator:
             )
 
     def _validate_mode1_rows(self, raw_numbers: Any, data: dict[str, Tensor]) -> None:
-        """:meth:`_check_mode1_rows` for ``eval``, skipped when ``raw_numbers`` already passed for this row count.
+        """:meth:`_check_mode1_rows` for ``eval``, once per unchanged CUDA ``raw_numbers`` tensor and row count.
 
         The lists index the caller's rows, so padding cannot be packed away as
         it is when the calculator builds the lists. ``data`` is the flattened
         input; a rectangular batch counts all its rows.
+
+        Only a CUDA tensor is remembered, to save the host read. Mutations of
+        it through ``.data``, raw pointers, or external kernels can bypass its
+        version counter and are not detected. CPU input is checked on every
+        call, because an edit through a shared numpy array bypasses it too.
         """
         rows = data["nbmat"].shape[0]
-        key = self._numbers_validation_key(raw_numbers)
+        on_cuda = isinstance(raw_numbers, Tensor) and raw_numbers.is_cuda
+        key = self._numbers_validation_key(raw_numbers) if on_cuda else None
         cached = self._mode1_rows_cache
         if cached is not None and cached[0] == key and cached[1]() is raw_numbers and cached[2] == rows:
             return

@@ -2,6 +2,7 @@
 
 import functools
 
+import numpy as np
 import pytest
 import torch
 
@@ -150,8 +151,22 @@ def test_batched_hessian_with_flat_nbmat_rebuilds_the_lists(calc):
         calc(data)
 
 
-def test_flat_nbmat_check_runs_once_per_numbers_tensor(calc, monkeypatch):
+@pytest.mark.parametrize("edit", ["numpy", "data", "in place"])
+def test_flat_nbmat_check_sees_every_edit_of_cpu_numbers(calc, edit):
+    """Edits through a shared numpy array or ``.data`` leave the tensor's version unchanged."""
+    array = np.array([*SPECIES, 0])
+    numbers = torch.from_numpy(array)
+    data = {**_with_rows(_methane(), 5), "numbers": numbers, **_neighbors([range(5)], 6)}
+    calc(data)
+    {"numpy": array, "data": numbers.data, "in place": numbers}[edit][4] = 0
+    with pytest.raises(ValueError, match="got 6 atoms \\(4 real\\) for 6 nbmat rows"):
+        calc(data)
+
+
+@pytest.mark.gpu
+def test_flat_nbmat_check_runs_once_per_cuda_tensor(monkeypatch):
     """The check reads the device, so an unchanged tensor is checked once; other rows or contents check again."""
+    calc = _shared_calc("cuda", False)
     checked = []
     original = AIMNet2Calculator._check_mode1_rows
 
@@ -160,13 +175,13 @@ def test_flat_nbmat_check_runs_once_per_numbers_tensor(calc, monkeypatch):
         return original(numbers, rows)
 
     monkeypatch.setattr(AIMNet2Calculator, "_check_mode1_rows", staticmethod(spy))
-    data = _with_rows(_methane(), 5)
-    good = _neighbors([range(5)], 6)
+    data = _with_rows(_methane("cuda"), 5)
+    good = _neighbors([range(5)], 6, "cuda")
     calc({**data, **good})
     calc({**data, "coord": data["coord"] * 1.01, **good})
     assert checked == [6]
     with pytest.raises(ValueError, match="mode-1"):
-        calc({**data, **_neighbors([range(5)], 7)})
+        calc({**data, **_neighbors([range(5)], 7, "cuda")})
     calc({**data, **good})
     assert checked == [6, 7]
     data["numbers"][2] = 0
