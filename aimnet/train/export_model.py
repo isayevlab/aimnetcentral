@@ -40,11 +40,9 @@ from aimnet.models.artifact_validation import (
     validate_v2_artifact_with_policy,
 )
 from aimnet.models.utils import (
-    classify_dispersion_outputs,
-    classify_dispersion_weights,
     has_d3ts_in_config,
     load_state_dict_strict,
-    strip_lr_modules_from_yaml,
+    split_lr_modules,
 )
 
 
@@ -171,8 +169,9 @@ def export_model(
     source_sd = torch.load(weights, map_location="cpu", weights_only=True)
 
     # Strip LR modules and detect flags
+    split = split_lr_modules(model_config, source_sd)
     core_config, coulomb_mode, needs_dispersion_auto, d3_params, coulomb_sr_rc, coulomb_sr_envelope, disp_ptfile = (
-        strip_lr_modules_from_yaml(model_config, source_sd)
+        split[:7]
     )
 
     # Serialize YAML BEFORE building module (build_module mutates the dict)
@@ -205,22 +204,15 @@ def export_model(
                 f"(missing: {missing}). Provide s8, a1, and a2 or use --no-dispersion."
             )
 
-    # Only the weights of outputs that the export replaces by metadata may be left over.
-    yaml_dispersion = classify_dispersion_outputs((model_config.get("kwargs") or {}).get("outputs"))
-    weights_dispersion = classify_dispersion_weights(source_sd)
-    removed_outputs = {"lrcoulomb"}
-    for name, kind in yaml_dispersion.items():
-        # A learned module in the weights is not what the YAML calls tabulated.
-        if kind == "tabulated" and weights_dispersion.get(name) != "learned":
-            removed_outputs.add(name)
-    undeclared_d3 = [n for n, kind in weights_dispersion.items() if kind == "tabulated" and n not in yaml_dispersion]
-    if undeclared_d3:
+    removed_outputs = split.removed_outputs
+    if split.unlisted_dispersion:
         if needs_dispersion is not False:
             raise click.ClickException(
-                f"The weights contain tabulated DFT-D3 dispersion that the model YAML does not list: {undeclared_d3}. "
+                "The weights contain tabulated DFT-D3 dispersion that the model YAML does not list: "
+                f"{sorted(split.unlisted_dispersion)}. "
                 "Add it to the YAML outputs, or use --no-dispersion to export the model without it."
             )
-        removed_outputs.update(undeclared_d3)
+        removed_outputs |= split.unlisted_dispersion
 
     # Build model from modified config
     print("Building model...")

@@ -13,7 +13,7 @@ import contextlib
 import math
 import warnings
 from collections.abc import Collection, Iterator, Mapping
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import torch
 from torch import Tensor, nn
@@ -505,10 +505,37 @@ _DOUBLE_DISPERSION_MESSAGE = (
 )
 
 
+class LRSplit(NamedTuple):
+    """A model config without its long-range modules, and what was taken out of it."""
+
+    config: dict  # LR modules removed, SRCoulomb added
+    coulomb_mode: str  # "sr_embedded" if LRCoulomb was present, else "none"
+    needs_dispersion: bool  # True if DFTD3/D3BJ was present
+    d3_params: dict[str, float] | None
+    coulomb_sr_rc: float | None  # short-range Coulomb cutoff
+    coulomb_sr_envelope: str  # "exp" or "cosine"
+    disp_ptfile: str | None  # path to the DispParam ptfile, for loading its buffer
+    # Outputs replaced by metadata. Only their weights may be left over.
+    removed_outputs: frozenset[str] = frozenset()
+    # Tabulated dispersion that a source state dict holds and the YAML does not
+    # list. It is neither in the config nor in the metadata.
+    unlisted_dispersion: frozenset[str] = frozenset()
+
+
 def strip_lr_modules_from_yaml(
     config: dict,
     source: dict | nn.Module,
 ) -> tuple[dict, str, bool, dict[str, float] | None, float | None, str, str | None]:
+    """Remove LRCoulomb and DFTD3 from YAML config, add SRCoulomb.
+
+    Returns the first seven fields of :func:`split_lr_modules`, see there for
+    the parameters and errors: ``(config, coulomb_mode, needs_dispersion,
+    d3_params, coulomb_sr_rc, coulomb_sr_envelope, disp_ptfile)``.
+    """
+    return split_lr_modules(config, source)[:7]
+
+
+def split_lr_modules(config: dict, source: dict | nn.Module) -> LRSplit:
     """Remove LRCoulomb and DFTD3 from YAML config, add SRCoulomb.
 
     This is the unified function for both export (from state dict) and
@@ -524,15 +551,8 @@ def strip_lr_modules_from_yaml(
 
     Returns
     -------
-    tuple
-        (config, coulomb_mode, needs_dispersion, d3_params, coulomb_sr_rc, coulomb_sr_envelope, disp_ptfile):
-        - config: Modified config with LR modules removed and SRCoulomb added
-        - coulomb_mode: "sr_embedded" if LRCoulomb was present, else "none"
-        - needs_dispersion: True if DFTD3/D3BJ was present
-        - d3_params: D3 parameters dict or None
-        - coulomb_sr_rc: Short-range Coulomb cutoff or None
-        - coulomb_sr_envelope: Envelope function ("exp" or "cosine")
-        - disp_ptfile: Path to DispParam ptfile (if any) for loading buffer
+    LRSplit
+        The modified config, the metadata, and the names of the removed outputs.
 
     Raises
     ------
@@ -633,9 +653,21 @@ def strip_lr_modules_from_yaml(
     # LRCoulomb and DFTD3/D3BJ are added externally by the calculator. The YAML is
     # classified on its own here: it may list a DFTD3 that the source model lacks.
     yaml_dispersion = classify_dispersion_outputs(outputs)
-    new_outputs = {
-        key: value for key, value in outputs.items() if key != "lrcoulomb" and yaml_dispersion.get(key) != "tabulated"
-    }
+    stripped = {name for name, kind in yaml_dispersion.items() if kind == "tabulated"}
+    new_outputs = {key: value for key, value in outputs.items() if key != "lrcoulomb" and key not in stripped}
+
+    # The weights of a removed output may be left over, unless the source holds a
+    # learned module there: metadata does not replace that one.
+    unlisted: set[str] = set()
+    if source_model is not None:
+        found = dispersion
+        stripped.update(tabulated)  # with those that only the model has; their parameters are recorded
+    else:
+        found = classify_dispersion_weights(source_sd or {})
+        unlisted = {name for name, kind in found.items() if kind == "tabulated" and name not in yaml_dispersion}
+    removed = {name for name in stripped if found.get(name) != "learned"}
+    if has_coulomb:
+        removed.add("lrcoulomb")
 
     # Strip ptfile from DispParam configs but save the path
     # (raw training weights don't contain disp_param0 buffer, need to load from ptfile)
@@ -663,14 +695,16 @@ def strip_lr_modules_from_yaml(
     config["kwargs"]["outputs"] = new_outputs
     coulomb_mode = "sr_embedded" if has_coulomb else "none"
 
-    return (
-        config,
-        coulomb_mode,
-        needs_dispersion,
-        d3_params,
-        coulomb_sr_rc,
-        coulomb_sr_envelope if coulomb_sr_envelope else "exp",
-        disp_ptfile,
+    return LRSplit(
+        config=config,
+        coulomb_mode=coulomb_mode,
+        needs_dispersion=needs_dispersion,
+        d3_params=d3_params,
+        coulomb_sr_rc=coulomb_sr_rc,
+        coulomb_sr_envelope=coulomb_sr_envelope if coulomb_sr_envelope else "exp",
+        disp_ptfile=disp_ptfile,
+        removed_outputs=frozenset(removed),
+        unlisted_dispersion=frozenset(unlisted),
     )
 
 
@@ -1109,9 +1143,8 @@ def load_v1_model(
 
     # Strip LR modules from YAML and add SRCoulomb
     # Note: disp_ptfile is unused here because JIT model already has disp_param0 in its state dict
-    core_config, coulomb_mode, needs_dispersion, d3_params, coulomb_sr_rc, coulomb_sr_envelope, _disp_ptfile = (
-        strip_lr_modules_from_yaml(model_config, lr_source)
-    )
+    split = split_lr_modules(model_config, lr_source)
+    core_config, coulomb_mode, needs_dispersion, d3_params, coulomb_sr_rc, coulomb_sr_envelope = split[:6]
 
     has_embedded_d3ts = has_d3ts_in_config(core_config)
 
@@ -1174,9 +1207,7 @@ def load_v1_model(
         convert_atomic_shifts_to_float64(core_model)
         _check_output_settings(core_model, dict(indexed_outputs.values()))
         jit_sd = _rename_indexed_output_keys(jit_sd, {i: name for i, (name, _module) in indexed_outputs.items()})
-    dispersion = classify_dispersion_outputs(model_config.get("kwargs", {}).get("outputs"), lr_source)
-    removed_outputs = {"lrcoulomb", *(name for name, kind in dispersion.items() if kind == "tabulated")}
-    load_state_dict_strict(core_model, jit_sd, source=jpt_path, removed_outputs=removed_outputs)
+    load_state_dict_strict(core_model, jit_sd, source=jpt_path, removed_outputs=split.removed_outputs)
     if verbose:
         print("Loaded weights successfully")
 
