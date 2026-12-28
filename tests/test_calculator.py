@@ -3928,15 +3928,13 @@ def test_legacy_jpt_periodic_with_infinite_lr_cutoff_raises_value_error(tmp_path
     assert torch.isfinite(out_open["energy"]).all()
 
     # Cell with all-False PBC is non-periodic and remains allowed.
-    out_no_pbc = calc(
-        {
-            "coord": coord,
-            "numbers": numbers,
-            "charge": 0.0,
-            "cell": cell,
-            "pbc": torch.tensor([False, False, False]),
-        }
-    )
+    out_no_pbc = calc({
+        "coord": coord,
+        "numbers": numbers,
+        "charge": 0.0,
+        "cell": cell,
+        "pbc": torch.tensor([False, False, False]),
+    })
     assert torch.isfinite(out_no_pbc["energy"]).all()
 
     # Active PBC (default pbc=None or partial slab pbc) must raise ValueError cleanly.
@@ -3944,24 +3942,24 @@ def test_legacy_jpt_periodic_with_infinite_lr_cutoff_raises_value_error(tmp_path
         calc({"coord": coord, "numbers": numbers, "charge": 0.0, "cell": cell})
 
     with pytest.raises(ValueError, match="infinite embedded long-range cutoff"):
-        calc(
-            {
-                "coord": coord,
-                "numbers": numbers,
-                "charge": 0.0,
-                "cell": cell,
-                "pbc": torch.tensor([True, False, False]),
-            }
-        )
+        calc({
+            "coord": coord,
+            "numbers": numbers,
+            "charge": 0.0,
+            "cell": cell,
+            "pbc": torch.tensor([True, False, False]),
+        })
+
+    # Calculator remains usable for open-boundary evaluation after raising.
+    out_after = calc({"coord": coord, "numbers": numbers, "charge": 0.0})
+    assert torch.isfinite(out_after["energy"]).all()
 
     # Direct make_nbmat with active PBC must also fail closed.
     calc._max_mol_size = int(numbers.shape[0])
     with pytest.raises(ValueError, match="infinite embedded long-range cutoff"):
-        calc.make_nbmat(
-            {
-                "coord": coord,
-                "numbers": numbers,
-                "mol_idx": torch.zeros(numbers.shape[0], dtype=torch.long),
-                "cell": cell,
-            }
-        )
+        calc.make_nbmat({
+            "coord": coord,
+            "numbers": numbers,
+            "mol_idx": torch.zeros(numbers.shape[0], dtype=torch.long),
+            "cell": cell,
+        })

@@ -1879,13 +1879,13 @@ class AIMNet2Calculator:
                 "in the input data. Provide a (3,3) or (B,3,3) cell tensor, or switch "
                 "to a non-periodic method via set_lrcoulomb_method('simple' | 'dsf')."
             )
-        if not features_only and "nbmat" not in data:
-            self._reject_periodic_infinite_lr_cutoff(data.get("cell"), data.get("pbc"))
         # Nothing to build when the whole input is padding; the caller returns zeros.
         if data["coord"].ndim == 2 and not self._packed_empty:
             self._warn_deterministic_packed()
             # Skip neighbor list calculation if already provided
             if "nbmat" not in data:
+                if not features_only:
+                    self._reject_periodic_infinite_lr_cutoff(data.get("cell"), data.get("pbc"))
                 streaming = "_inference_atoms_per_system" in data and self._can_use_inference_kernels(
                     data, hessian=hessian
                 )
@@ -2733,7 +2733,7 @@ class AIMNet2Calculator:
                 "Periodic boundary conditions are not supported for models with an infinite "
                 "embedded long-range cutoff (such as legacy TorchScript .jpt models). "
                 "Use a v2 .pt model with externalized periodic Coulomb ('dsf', 'ewald', or 'pme'), "
-                "or set a finite cutoff_lr / disable pbc."
+                "or disable pbc."
             )
 
     def make_nbmat(self, data: dict[str, Tensor], *, streaming_coulomb: bool = False) -> dict[str, Tensor]:
