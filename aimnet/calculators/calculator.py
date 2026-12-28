@@ -452,6 +452,9 @@ class AIMNet2Calculator:
         # evals on the same buffer (MD/optimization loops) skip the per-step
         # D2H tolist() + set-diff in _validate_species_and_charge.
         self._species_validation_cache: tuple[tuple[Any, ...], Any, Any] | None = None
+        # Last numbers tensor (identity + version), weakref and nbmat row count
+        # that passed the mode-1 dummy-row check.
+        self._mode1_rows_cache: tuple[tuple[Any, ...], Any, int] | None = None
 
         # Create adaptive neighbor list instances
         self._nblist = AdaptiveNeighborList(cutoff=self.cutoff)
@@ -1204,7 +1207,9 @@ class AIMNet2Calculator:
         one structure, stacked ``(B, N, 3, N, 3)`` for a padded batch. A
         structure made only of padding returns zeros, whatever its charge.
         This differs from an explicit ``(B, N, M)`` ``nbmat`` (mode 2), whose
-        Hessians cover the real atoms only.
+        Hessians cover the real atoms only. A flat ``(rows, M)`` ``nbmat``
+        (mode 1) reserves its final row for a dummy atom, and every earlier
+        row must be a real atom; any other layout raises ``ValueError``.
         """
         graphs = getattr(self, "_cuda_graph", None)
         if graphs is not None:
@@ -1385,25 +1390,47 @@ class AIMNet2Calculator:
             if not bool((real_per_system > 0).all()):
                 raise ValueError("Each mol_idx system must contain a real atom")
         if nbmat is not None and nbmat.ndim == 2:
-            # The model treats the final nbmat row as its dummy atom, whatever
-            # the caller's numbers say. Accept only layouts where every earlier
-            # row is a real atom: either the calculator appends the dummy
-            # (atoms == rows - 1) or the caller supplies it as a final zero.
             if coord.ndim != 2:
                 raise ValueError("Explicit mode-1 neighbors need flat (N, 3) coordinates; use a (B, N, M) nbmat")
-            rows, n_atoms = nbmat.shape[0], numbers.numel()
-            if n_atoms == rows - 1:
-                aligned_dummy = all_real
-            elif n_atoms == rows:
-                aligned_dummy = bool(mask[:-1].all() & ~mask[-1])
-            else:
-                aligned_dummy = False
-            if not aligned_dummy:
-                raise ValueError(
-                    "Explicit mode-1 neighbors must list every real atom before one final dummy row; "
-                    f"got {n_atoms} atoms ({int(mask.sum())} real) for {rows} nbmat rows"
-                )
+            self._check_mode1_rows(numbers, nbmat.shape[0])
         return mask, all_real
+
+    @staticmethod
+    def _check_mode1_rows(numbers: Tensor, rows: int) -> None:
+        """Raise unless flat ``numbers`` fit a caller's ``nbmat`` of ``rows`` rows (costs a D2H sync).
+
+        The model treats the final row as its dummy atom, whatever the
+        caller's numbers say, and every earlier row as a real atom.
+        """
+        mask = numbers > 0
+        n_atoms = numbers.numel()
+        if n_atoms == rows - 1:  # the calculator appends the dummy
+            aligned = mask.all()
+        elif n_atoms == rows and rows > 0:  # the caller supplies it
+            aligned = mask[:-1].all() & ~mask[-1]
+        else:
+            aligned = None
+        if aligned is None or not bool(aligned):
+            raise ValueError(
+                "Explicit mode-1 neighbors must list every real atom before one final dummy row; "
+                f"got {n_atoms} atoms ({int(mask.sum())} real) for {rows} nbmat rows"
+            )
+
+    def _validate_mode1_rows(self, raw_numbers: Any, data: dict[str, Tensor]) -> None:
+        """:meth:`_check_mode1_rows` for ``eval``, skipped when ``raw_numbers`` already passed for this row count.
+
+        The lists index the caller's rows, so padding cannot be packed away as
+        it is when the calculator builds the lists. ``data`` is the flattened
+        input; a rectangular batch counts all its rows.
+        """
+        rows = data["nbmat"].shape[0]
+        key = self._numbers_validation_key(raw_numbers)
+        cached = self._mode1_rows_cache
+        if cached is not None and cached[0] == key and cached[1]() is raw_numbers and cached[2] == rows:
+            return
+        self._check_mode1_rows(data["numbers"], rows)
+        if key is not None:
+            self._mode1_rows_cache = (key, weakref.ref(raw_numbers), rows)
 
     @staticmethod
     def _align_features(
@@ -1652,6 +1679,8 @@ class AIMNet2Calculator:
         nbops.validate_mode2_input(data)
         nbops.mark_mode2_validated(data)
         data = self.mol_flatten(data, hessian=hessian)
+        if not features_only and caller_had_nbmat and data["nbmat"].ndim == 2 and data["coord"].ndim == 2:
+            self._validate_mode1_rows(raw_data["numbers"], data)
         if not features_only and data.get("cell") is not None and self._coulomb_method == "simple":
             warnings.warn(
                 "Switching to DSF Coulomb for PBC for this evaluation; "

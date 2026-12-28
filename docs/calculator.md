@@ -624,7 +624,7 @@ result["forces"]  # (2, 3, 3), zeros in the last row of the second structure
 - **A structure made only of padding** returns zero energy, stress, and per-atom outputs, whatever its `charge` entry and cell. This allows batches of a fixed size. Gradients with respect to its inputs are zero, also when no structure of the input has a real atom. Such structures are left out before the packed model call, so with `compile_model=True`, batches whose number of non-empty structures varies can compile additional graphs. Unless every structure shares one value, a structure made only of padding still needs its own entry in `charge`, `mult`, `cell`, and `pbc`.
 - **Flat `mol_idx` input:** padding rows may carry any valid system index. The number of systems is the largest index of any row plus one, so a system tagged only by padding rows keeps its place in the per-system outputs, and so does an index that no row uses (in a Hessian request its per-atom outputs are empty tensors; an Ewald or PME evaluation of unpadded input needs an atom for every index). A `mol_idx` of the wrong length, negative indices, real atoms that are not in ascending system order, and per-system inputs of the wrong length raise `ValueError`, with or without `hessian=True`.
 
-A caller-supplied `nbmat` follows its own contract instead. In [mode 2](#batched-sparse-neighbor-matrices-mode-2) the caller marks the padding, which must be a contiguous tail with finite coordinates, and the Hessian covers the real atoms only: `(R, 3, R, 3)` per system. In a flat (mode 1) `nbmat`, only the final row may be padding.
+A caller-supplied `nbmat` follows its own contract instead. In [mode 2](#batched-sparse-neighbor-matrices-mode-2) the caller marks the padding, which must be a contiguous tail with finite coordinates, and the Hessian covers the real atoms only: `(R, 3, R, 3)` per system. A flat (mode 1) `nbmat` has one row per atom plus a final row for a dummy atom. Pass either the `N` real atoms with `N + 1` rows, and the calculator adds the dummy atom, or `N + 1` atoms whose last one has `numbers == 0`. A zero-number atom in any other row, or lists without the dummy row, raise `ValueError`: the lists refer to the caller's rows, so padding cannot be dropped from them. A Hessian request for several `mol_idx` systems builds new lists for each system and so accepts padding anywhere.
 
 ### Autograd Graph Preservation
 
@@ -914,6 +914,7 @@ Their synthesized runtime metadata remains format version 1 and records `has_emb
 | `hessian_vector_product` with more than one structure (`B > 1` or a multi-system `mol_idx`) | `NotImplementedError` (`eval(..., hessian=True)` accepts both and evaluates each structure in turn) |
 | PME with nvalchemi-toolkit-ops < 0.4.1 | `RuntimeError` |
 | Negative, unsorted, or wrong-length `mol_idx` (without a caller-supplied `nbmat`) | `ValueError` |
+| Flat `nbmat` with a zero-number atom before the final row, or without a final dummy row | `ValueError` |
 | `charge`, `mult`, `cell`, or `pbc` with neither one entry nor one per system | `ValueError` |
 | Invalid Coulomb method | `ValueError` |
 | `needs_dispersion=True` without `d3_params` | `ValueError` |
@@ -1046,7 +1047,7 @@ result2 = calc(data, forces=False)  # Reuses cached lists
 **For custom workflows, provide nbmat explicitly:**
 
 ```python
-# Compute once
+# Compute once: one row per atom plus a final dummy row, unused entries = number of atoms
 nbmat, _, shifts = compute_neighbor_list(coords, cutoff=5.0)
 
 # Use many times
