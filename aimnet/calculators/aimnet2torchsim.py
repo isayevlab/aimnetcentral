@@ -35,6 +35,7 @@ except ImportError as exc:  # pragma: no cover - exercised by docs builds withou
 else:
     _TORCHSIM_IMPORT_ERROR = None
 
+from ._cuda_lock import cuda_work
 from .calculator import AIMNet2Calculator
 
 
@@ -105,10 +106,11 @@ class AIMNet2TorchSim(ModelInterface):
 
     def forward(self, state: SimState, **kwargs: Any) -> dict[str, Tensor]:
         """Compute AIMNet2 outputs for a TorchSim state."""
-        if state.device != self._device or state.dtype != self._dtype:
-            state = state.to(self._device, self._dtype)
+        with cuda_work(self._device):
+            if state.device != self._device or state.dtype != self._dtype:
+                state = state.to(self._device, self._dtype)
 
-        data = self._state_to_aimnet2_data(state)
+            data = self._state_to_aimnet2_data(state)
         results = self._base_calc(
             data,
             forces=self._compute_forces,

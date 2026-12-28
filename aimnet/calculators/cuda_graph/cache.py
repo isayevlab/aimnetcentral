@@ -79,6 +79,7 @@ import torch
 
 from aimnet.modules.lr import DFTD3, LRCoulomb
 
+from .._cuda_lock import cuda_work
 from .._graph_options import (
     cuda_graph_dependency_problem,
     cuda_graph_enabled,
@@ -449,10 +450,11 @@ class CUDAGraphCache:
                 and all(r is None or r() is o for r, o in zip(hit[1], (idn[1], idq[1]), strict=True))
             ):
                 return hit[2]
-        z = self._host(numbers, torch.int64).astype(np.int64)
-        if z.size != B * N or (z <= 0).any():
-            return None  # padded or inconsistent input: regular path
-        q = self._host(charge, torch.float64).astype(np.float64).reshape(-1)
+        with cuda_work(self._device):
+            z = self._host(numbers, torch.int64).astype(np.int64)
+            if z.size != B * N or (z <= 0).any():
+                return None  # padded or inconsistent input: regular path
+            q = self._host(charge, torch.float64).astype(np.float64).reshape(-1)
         if q.size == 1:
             q = np.repeat(q, B)
         if q.size != B:
@@ -491,15 +493,17 @@ class CUDAGraphCache:
     @contextlib.contextmanager
     def _ordered(self):
         """Order this call's graph work after every earlier replay, on any stream (see ``_replayed``)."""
-        if self._replayed is None:
-            self._replayed = torch.cuda.Event()
-        replayed = self._replayed
-        stream = torch.cuda.current_stream(self._device)
-        stream.wait_event(replayed)
+        with cuda_work(self._device):
+            if self._replayed is None:
+                self._replayed = torch.cuda.Event()
+            replayed = self._replayed
+            stream = torch.cuda.current_stream(self._device)
+            stream.wait_event(replayed)
         try:
             yield
         finally:
-            replayed.record(stream)
+            with cuda_work(self._device):
+                replayed.record(stream)
 
     def _drain(self) -> None:
         """Wait on the host for every enqueued replay before engines (buffers, graphs) are dropped. Waits for this
@@ -537,7 +541,8 @@ class CUDAGraphCache:
         ``padded``: the (species, charge) input buffers of a padded dense layout (``x`` holds its capacity rows).
         ``packed``: ``[N, 3]`` input (see ``_layout_key``)."""
         calc = self._calc
-        self._evict(self.cache_size - 1)
+        with cuda_work(self._device):
+            self._evict(self.cache_size - 1)
         failure, oom, checked, reference = None, False, None, None
         engine: Any = None
         runner: Any = None
@@ -547,40 +552,48 @@ class CUDAGraphCache:
             # Run the same-call reference before allocating a new private graph pool.
             # Only compact E/F/q outputs survive; warm-up can release its temporary cache.
             reference = self._reference(data, forces)
-            if self._gen is None:
-                self._gen = _Generation(self._device)
-                self.generations += 1
-            gen = self._gen
-            if padded is not None:
-                z, q = padded
-                engine = StaticDenseAIMNet2(calc, z.to(torch.int64), q, padded=True)
+            with cuda_work(self._device):
+                if self._gen is None:
+                    self._gen = _Generation(self._device)
+                    self.generations += 1
+                gen = self._gen
+                if padded is not None:
+                    z, q = padded
+                    engine = StaticDenseAIMNet2(calc, z.to(torch.int64), q, padded=True)
+                else:
+                    # The key owns a value snapshot, so the runner must own the same immutable
+                    # snapshot, never caller storage (including already-CUDA same-dtype inputs).
+                    z = torch.as_tensor(data["numbers"], device=x.device).to(torch.int64).reshape(B, N).detach().clone()
+                    q = (
+                        torch
+                        .as_tensor(data["charge"], dtype=torch.float32, device=x.device)
+                        .reshape(-1)
+                        .detach()
+                        .clone()
+                    )
+                    q = q.expand(B).contiguous() if q.numel() == 1 else q.reshape(B)
+                    if calc.nb_threshold >= N:
+                        d3_cutoff = _packed_d3_cutoff(calc) if packed else None
+                        engine = StaticDenseAIMNet2(calc, z, q, d3_cutoff=d3_cutoff)
+            if engine is not None:
                 runner = GraphedEF(engine, x, forces=forces, pool=gen)
             else:
-                # The key owns a value snapshot, so the runner must own the same immutable
-                # snapshot, never caller storage (including already-CUDA same-dtype inputs).
-                z = torch.as_tensor(data["numbers"], device=x.device).to(torch.int64).reshape(B, N).detach().clone()
-                q = torch.as_tensor(data["charge"], dtype=torch.float32, device=x.device).reshape(-1).detach().clone()
-                q = q.expand(B).contiguous() if q.numel() == 1 else q.reshape(B)
-                if calc.nb_threshold >= N:
-                    d3_cutoff = _packed_d3_cutoff(calc) if packed else None
-                    engine = StaticDenseAIMNet2(calc, z, q, d3_cutoff=d3_cutoff)
-                    runner = GraphedEF(engine, x, forces=forces, pool=gen)
-                else:
-                    runner = AutoGraphedSparseEF(calc, z, q, x, forces=forces, pool=gen)
+                runner = AutoGraphedSparseEF(calc, z, q, x, forces=forces, pool=gen)
             self.captures += 1
-            entry = _Entry(runner, gen, self._captured_state())
-            engine = runner = None
-            checked = self._check(
-                entry, x, data, forces, B, N, inputs=() if padded is None else padded, reference=reference
-            )
-            retained, budget = self._retained(entry), self._budget()
-            if gen.pool_bytes == 0:
-                failure = "RuntimeError: the allocator reports no segments for the graph pool (no pool accounting)"
-            elif retained > budget:
-                failure = (
-                    f"RuntimeError: engine needs {retained / 2**20:.0f} MiB with the cached graphs, over the cache "
-                    f"budget of {budget / 2**20:.0f} MiB"
+            with cuda_work(self._device):
+                entry = _Entry(runner, gen, self._captured_state())
+                engine = runner = None
+                checked = self._check(
+                    entry, x, data, forces, B, N, inputs=() if padded is None else padded, reference=reference
                 )
+                retained, budget = self._retained(entry), self._budget()
+                if gen.pool_bytes == 0:
+                    failure = "RuntimeError: the allocator reports no segments for the graph pool (no pool accounting)"
+                elif retained > budget:
+                    failure = (
+                        f"RuntimeError: engine needs {retained / 2**20:.0f} MiB with the cached graphs, over the cache "
+                        f"budget of {budget / 2**20:.0f} MiB"
+                    )
         except Exception as exc:  # never fail where the regular path works
             failure, oom = _failure(exc), isinstance(exc, torch.OutOfMemoryError)
         if failure is None:
@@ -641,27 +654,29 @@ class CUDAGraphCache:
         Waits for running replays; outputs returned earlier are copies and stay valid. The pool is returned with
         ``torch.cuda.empty_cache()``, which synchronizes the device and releases every unused cached block of the
         process. The next capture creates a new pool. Also required after deliberate .data/raw-storage mutation."""
-        self._retire()
-        self._seen.clear()
-        self._ident = None
-        torch.cuda.empty_cache()
+        with cuda_work(self._device):
+            self._retire()
+            self._seen.clear()
+            self._ident = None
+            torch.cuda.empty_cache()
 
     def memory_stats(self) -> dict[str, int]:
         """Bytes the cache retains: ``pool_reserved`` (graph pool segments) + ``engine_buffers`` (engine tensors
         outside the pool) = ``retained``, limited by ``budget`` at admission; counts of ``engines``, pools created
         (``generations``) and ``captures``. Walks the allocator (a diagnostic call)."""
-        retained = self._retained()
-        pool = 0 if self._gen is None else self._gen.pool_bytes
-        return {
-            "engines": len(self._engines),
-            "pool_reserved": pool,
-            "engine_buffers": retained - pool,
-            "retained": retained,
-            "budget": int(self._budget()),
-            "pool_alive": int(self._gen is not None),
-            "generations": self.generations,
-            "captures": self.captures,
-        }
+        with cuda_work(self._device):
+            retained = self._retained()
+            pool = 0 if self._gen is None else self._gen.pool_bytes
+            return {
+                "engines": len(self._engines),
+                "pool_reserved": pool,
+                "engine_buffers": retained - pool,
+                "retained": retained,
+                "budget": int(self._budget()),
+                "pool_alive": int(self._gen is not None),
+                "generations": self.generations,
+                "captures": self.captures,
+            }
 
     # --- dispatch -------------------------------------------------------------------------------------------------
     def _skip(self, reason: str) -> None:
@@ -729,22 +744,36 @@ class CUDAGraphCache:
         if entry is None and (not self._model_supported() or self._count(key) < self.capture_after):
             return None  # unsupported model state, first sighting, or a layout kept on the regular path
         calc = self._calc
-        if entry is None:
-            calc._validate_finite(data)
-        if validate_species and (entry is None or not entry.validated):
-            calc._validate_species_and_charge(data)
-        calc._maybe_warn_mult_ignored(data)
-        cached, entry = entry is not None, None  # hold no graph across the contract check: it may drop the cache
         dev = self._device
-        with torch.inference_mode(False), torch.cuda.device(dev), self._ordered():
-            x = torch.as_tensor(coord, dtype=torch.float32, device=dev).reshape(B, N, 3)
+        if entry is None or (validate_species and not entry.validated):
+            with cuda_work(dev):
+                if entry is None:
+                    calc._validate_finite(data)
+                if validate_species and (entry is None or not entry.validated):
+                    calc._validate_species_and_charge(data)
+        calc._maybe_warn_mult_ignored(data)
+        cached = entry is not None
+        # Dense cached replays never trigger a capture, so one shared lock covers the entire replay.
+        # Captures and sparse runners (which can rebuild on neighbor overflow) manage cuda_work / cuda_capture per step.
+        replay_lock = (
+            cuda_work(dev)
+            if entry is not None and not isinstance(entry.runner, AutoGraphedSparseEF)
+            else contextlib.nullcontext()
+        )
+        entry = None  # hold no graph across the contract check: it may drop the cache
+        with torch.inference_mode(False), torch.cuda.device(dev), replay_lock, self._ordered():
+            with cuda_work(dev):
+                x = torch.as_tensor(coord, dtype=torch.float32, device=dev).reshape(B, N, 3)
             checked = None
             if not cached:
                 checked = self._capture(key, B, N, x, data, forces, packed=single)
                 if checked is None:
                     return self._regular_answer()
-            elif not self._launch(key, x):
-                return None
+            else:
+                with cuda_work(dev):
+                    launched = self._launch(key, x)
+                if not launched:
+                    return None
             entry = self._engines[key]
             entry.validated = entry.validated or validate_species
             failure = None
@@ -757,11 +786,13 @@ class CUDAGraphCache:
                     # numerical acceptance gate and memory-budget accounting.
                     self.captures += rebuilds - entry.rebuilds
                     entry.rebuilds = rebuilds
-                    self._check(entry, x, data, forces, B, N)
-                    if self._retained(entry) > self._budget():
-                        failure = "RuntimeError: rebuilt sparse engine exceeds the cache memory budget"
+                    with cuda_work(dev):
+                        self._check(entry, x, data, forces, B, N)
+                        if self._retained(entry) > self._budget():
+                            failure = "RuntimeError: rebuilt sparse engine exceeds the cache memory budget"
             except NonfiniteCoordinatesError:
-                calc._validate_finite(data)  # the usual error, which names the atoms
+                with cuda_work(dev):
+                    calc._validate_finite(data)  # the usual error, which names the atoms
                 raise
             except Exception as exc:
                 failure = _failure(exc)
@@ -769,9 +800,10 @@ class CUDAGraphCache:
                 entry = checked = e = f = q = None
                 self._reject(key, failure)
                 return None
-            out = {"energy": e.clone(), "charges": (q[0] if single else q).clone()}
-            if forces:
-                out["forces"] = (f[0] if single else f).clone()
+            with cuda_work(dev):
+                out = {"energy": e.clone(), "charges": (q[0] if single else q).clone()}
+                if forces:
+                    out["forces"] = (f[0] if single else f).clone()
         return out
 
     def _launch(self, key, x, *inputs) -> bool:
@@ -826,22 +858,27 @@ class CUDAGraphCache:
         key = ("padded", cap, N, forces, settings)
         if entry is None and (not self._model_supported() or self._count(key) < self.capture_after):
             return None
-        if entry is None or B not in entry.rows:  # a capture, or the first reuse for this row count
-            calc._validate_finite(data)
-        if validate_species:  # the species can change on every call
-            calc._validate_species_and_charge(data)
+        dev = self._device
+        if entry is None or B not in entry.rows or validate_species:
+            with cuda_work(dev):
+                if entry is None or B not in entry.rows:  # a capture, or the first reuse for this row count
+                    calc._validate_finite(data)
+                if validate_species:  # the species can change on every call
+                    calc._validate_species_and_charge(data)
         calc._maybe_warn_mult_ignored(data)
         cached, entry = entry is not None, None  # hold no graph across the contract check: it may drop the cache
-        dev = self._device
-        with torch.inference_mode(False), torch.cuda.device(dev), self._ordered():
-            x = torch.as_tensor(coord, dtype=torch.float32, device=dev).reshape(B, N, 3)
-            z = torch.as_tensor(data["numbers"], device=dev).reshape(B, N)
-            q = torch.as_tensor(data["charge"], dtype=torch.float32, device=dev).reshape(-1)
-            q = q.expand(B) if q.numel() == 1 else q.reshape(B)
-            if cap > B:  # filler rows: copies of molecule 0, computed and discarded
-                x = torch.cat([x, x[:1].expand(cap - B, N, 3)])
-                z = torch.cat([z, z[:1].expand(cap - B, N)])
-                q = torch.cat([q, q[:1].expand(cap - B)])
+        # Padded dense replays never capture, so one shared lock covers the entire cached call.
+        replay_lock = cuda_work(dev) if cached else contextlib.nullcontext()
+        with torch.inference_mode(False), torch.cuda.device(dev), replay_lock, self._ordered():
+            with cuda_work(dev):
+                x = torch.as_tensor(coord, dtype=torch.float32, device=dev).reshape(B, N, 3)
+                z = torch.as_tensor(data["numbers"], device=dev).reshape(B, N)
+                q = torch.as_tensor(data["charge"], dtype=torch.float32, device=dev).reshape(-1)
+                q = q.expand(B) if q.numel() == 1 else q.reshape(B)
+                if cap > B:  # filler rows: copies of molecule 0, computed and discarded
+                    x = torch.cat([x, x[:1].expand(cap - B, N, 3)])
+                    z = torch.cat([z, z[:1].expand(cap - B, N)])
+                    q = torch.cat([q, q[:1].expand(cap - B)])
             checked = None
             if not cached:
                 checked = self._capture(key, B, N, x, data, forces, padded=(z, q))
@@ -856,10 +893,11 @@ class CUDAGraphCache:
                 checked = self._check_reuse(key, data, forces, B, N)
                 if checked is None:
                     return self._regular_answer()
-            e, f, qq = self._engines[key].runner.result() if checked is None else checked
-            out = {"energy": e[:B].clone(), "charges": qq[:B].clone()}
-            if forces:
-                out["forces"] = f[:B].clone()
+            with cuda_work(dev):
+                e, f, qq = self._engines[key].runner.result() if checked is None else checked
+                out = {"energy": e[:B].clone(), "charges": qq[:B].clone()}
+                if forces:
+                    out["forces"] = f[:B].clone()
         return out
 
     def _check_reuse(self, key, data, forces: bool, B: int, N: int) -> tuple | None:
@@ -891,14 +929,15 @@ class CUDAGraphCache:
 
         The generation is retired as well when asked (out of memory), when no engine is left in it, or when it is over
         the budget, so a rejected or failed capture leaves no pool behind."""
-        if key in self._engines:
-            self._drain()
-        self._engines.pop(key, None)
-        self._seen.pop(key, None)
-        self._seen[key] = _REGULAR_ONLY
-        if retire or not self._engines or self._retained() > self._budget():
-            self._retire()
-            torch.cuda.empty_cache()
+        with cuda_work(self._device):
+            if key in self._engines:
+                self._drain()
+            self._engines.pop(key, None)
+            self._seen.pop(key, None)
+            self._seen[key] = _REGULAR_ONLY
+            if retire or not self._engines or self._retained() > self._budget():
+                self._retire()
+                torch.cuda.empty_cache()
         self._warn_disabled(reason)
 
     def _warn_disabled(self, reason: str) -> None:
