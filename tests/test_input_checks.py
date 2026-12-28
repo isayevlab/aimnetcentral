@@ -502,6 +502,44 @@ def test_replay_gives_nan_for_the_affected_structure(replays, name, forces):
 
 
 @pytest.mark.gpu
+@pytest.mark.filterwarnings("error:AIMNet2Calculator. CUDA-graph")
+@pytest.mark.parametrize("kernels", [False, True], ids=["stock", "inference_kernels"])
+@pytest.mark.parametrize(("name", "host_reads"), [("single", 0), ("padded", 0), ("large batch", 1)])
+def test_replay_host_reads_and_input_types(replays, monkeypatch, name, host_reads, kernels):
+    """A replay adds no host read, whatever its coordinates, and marks every kind of input that it accepts."""
+    # One calculator for both settings, which are part of a graph's key: clearing the graphs of one of two graph
+    # calculators breaks the other one (#184).
+    monkeypatch.setattr(replays.calc, "inference_kernels", kernels)
+    monkeypatch.setattr(replays.calc, "_inference_aev_cache", None)
+    data, bad = _layout(name, "cuda")
+    reference = _shared_calc("cuda", False)(data, forces=True)
+    for _ in range(2):
+        replays.calc(data, forces=True)
+    assert replays.captures == 1
+    assert (replays.calc._inference_aev_cache is not None) == kernels
+
+    broken = _spoil(data, bad)
+    for request in (data, broken):
+        replays.replay(request, forces=True)
+        assert _count_syncs(lambda request=request: replays.replay(request, forces=True)) == host_reads
+
+    system = bad[0] if len(bad) == 3 else 0
+    same_structure = (*bad[:-2], bad[-2] - 1, 0)
+    double = {**data, "coord": data["coord"].double()}
+    cases = {
+        "cpu": ({key: value.cpu() for key, value in broken.items()}, {}),
+        "numpy": ({key: value.cpu().numpy() for key, value in broken.items()}, {}),
+        "float64": (_spoil(double, bad), {}),
+        "beyond float32": (_spoil(double, bad, 1e300), {}),
+        "no species check": (broken, {"validate_species": False}),
+        "inf and -inf": (_spoil(_spoil(data, bad, float("inf")), same_structure, float("-inf")), {}),
+    }
+    for request, options in cases.values():
+        _assert_structure_is_nan(replays.replay(request, forces=True, **options), system, reference)
+        _assert_close(replays.replay(data, forces=True), reference)
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("name", REPLAYED)
 @pytest.mark.parametrize("forces", [True, False])
 def test_no_graph_is_captured_with_nonfinite_coordinates(replays, name, forces):
