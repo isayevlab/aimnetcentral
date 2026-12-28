@@ -1,13 +1,21 @@
 """Inputs that ``AIMNet2Calculator`` must refuse because the model would return plausible, wrong numbers for them."""
 
+import functools
+
 import pytest
 import torch
 
 from aimnet.calculators import AIMNet2Calculator
+from aimnet.calculators.cuda_graph._nonfinite import mark_outputs, nonfinite_mark
 
 METHANE = [[0.0, 0.0, 0.0], [0.63, 0.63, 0.63], [-0.63, -0.63, 0.63], [-0.63, 0.63, -0.63], [0.63, -0.63, -0.63]]
 SPECIES = [6, 1, 1, 1, 1]
 SUFFIXES = ("", "_lr", "_coulomb", "_dftd3")
+
+
+@functools.cache
+def _shared_calc(device, cuda_graph):
+    return AIMNet2Calculator("aimnet2", device=device, cuda_graph=cuda_graph)
 
 
 @pytest.fixture(scope="module")
@@ -19,7 +27,7 @@ def calc():
 def cuda_calc(request):
     if not torch.cuda.is_available():
         pytest.skip("CUDA not available")
-    return AIMNet2Calculator("aimnet2", device="cuda", cuda_graph=request.param)
+    return _shared_calc("cuda", request.param)
 
 
 def _methane(device="cpu", scale=1.0):
@@ -317,37 +325,201 @@ def test_ase_raises_for_nonfinite_coordinates(calc):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("name", LAYOUTS)
-def test_nonfinite_coordinates_cuda(cuda_calc, name):
-    """Raised on the first call, before a capture and instead of a replay, after which valid calls replay again."""
+@pytest.mark.parametrize("forces", [True, False])
+def test_nonfinite_coordinates_raise_on_the_regular_path_cuda(name, forces):
     data, bad = _layout(name, "cuda")
-    data["coord"] = data["coord"] * 1.001  # a layout is keyed by its composition, not by its geometry
-    graphs = cuda_calc._cuda_graph
-    if graphs is not None:
-        graphs.clear()
-
-    def refused():
+    for cuda_graph in (False, True) if name == "flat" else (False,):  # mol_idx input never replays
         for value in BAD_VALUES:
-            for forces in (True, False):
-                with pytest.raises(ValueError, match="Coordinates must be finite"):
-                    cuda_calc(_spoil(data, bad, value), forces=forces)
+            with pytest.raises(ValueError, match="Coordinates must be finite"):
+                _shared_calc("cuda", cuda_graph)(_spoil(data, bad, value), forces=forces)
 
-    refused()
-    expected = cuda_calc(data, forces=True)
-    refused()
-    cuda_calc(data, forces=True)
-    if graphs is not None:
-        captures, engines = graphs.captures, len(graphs._engines)
-        assert engines == (0 if name == "flat" else 1)
-    refused()
-    actual = cuda_calc(data, forces=True)
+
+# --- non-finite coordinates in a replayed CUDA graph ----------------------------------------------------------------
+
+REPLAYED = [name for name in LAYOUTS if name != "flat"]
+
+
+def test_marking_keeps_finite_results_bitwise():
+    generator = torch.Generator().manual_seed(0)
+    coord, forces = (torch.randn(3, 4, 3, generator=generator) for _ in range(2))
+    energy, charges = torch.randn(3, dtype=torch.float64, generator=generator), torch.randn(3, 4, generator=generator)
+    coord[0, 0] = torch.tensor([3e38, 3e38, -0.0])  # a sum beyond float32
+    for tensor in (energy, forces, charges):
+        tensor.view(-1)[:2] = torch.tensor([-0.0, 0.0])
+    for pads in (None, torch.tensor([[False, False, False, True]] * 3)):
+        marked = mark_outputs(nonfinite_mark(coord, pads), energy, forces, charges)
+        for actual, expected in zip(marked, (energy, forces, charges), strict=True):
+            assert actual.dtype == expected.dtype
+            assert torch.equal(actual, expected)
+            assert torch.equal(actual.signbit(), expected.signbit())
+    assert mark_outputs(nonfinite_mark(coord), energy, None, charges)[1] is None
+
+
+@pytest.mark.parametrize("value", BAD_VALUES)
+def test_marking_selects_one_structure_and_ignores_padding(value):
+    coord = torch.ones(3, 4, 3)
+    coord[0, 3] = value  # padding
+    coord[1, 2, 1] = value
+    mark = nonfinite_mark(coord, torch.tensor([[False, False, False, True]] * 3))
+    for output in mark_outputs(mark, torch.ones(3), torch.ones(3, 4, 3), torch.ones(3, 4)):
+        assert output[1].isnan().all()
+        assert torch.equal(output[[0, 2]], torch.ones_like(output[[0, 2]]))
+
+
+class _Replays:
+    """A calculator with cleared graphs, whose replays, captures and fallback warnings can be counted."""
+
+    def __init__(self, monkeypatch):
+        self.calc = _shared_calc("cuda", True)
+        self.graphs = self.calc._cuda_graph
+        self.graphs.clear()
+        self.graphs._warned = False
+        self.launched, self._captured = 0, self.graphs.captures
+        launch = type(self.graphs)._launch
+
+        def counted(cache, key, *args):
+            done = launch(cache, key, *args)
+            self.launched += done
+            return done
+
+        monkeypatch.setattr(type(self.graphs), "_launch", counted)
+
+    @property
+    def captures(self):
+        return self.graphs.captures - self._captured
+
+    def replay(self, data, **request):
+        """Evaluate ``data`` and assert that a captured graph answered."""
+        before = (self.launched, self.graphs.captures, len(self.graphs._engines))
+        out = self.calc(data, **request)
+        assert (self.launched, self.graphs.captures, len(self.graphs._engines)) == (before[0] + 1, *before[1:])
+        return out
+
+
+@pytest.fixture
+def replays(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+    return _Replays(monkeypatch)
+
+
+def _assert_close(actual, expected):
+    assert actual.keys() == expected.keys()
     for key in expected:
+        assert expected[key].isfinite().all()
         torch.testing.assert_close(actual[key], expected[key], atol=1e-3, rtol=1e-6)
-    if graphs is not None:
-        assert (graphs.captures, len(graphs._engines)) == (captures, engines)
+
+
+def _assert_structure_is_nan(out, system, expected):
+    """Every output of ``system`` is NaN; the other structures match the regular path."""
+    n_systems = len(expected["energy"])
+    for key, value in out.items():
+        assert value.shape == expected[key].shape
+        value, good = value.reshape(n_systems, -1), expected[key].reshape(n_systems, -1)
+        others = [i for i in range(n_systems) if i != system]
+        torch.testing.assert_close(value[others], good[others], atol=1e-3, rtol=1e-6)
+        assert value[system].isnan().all()
+
+
+@pytest.mark.gpu
+@pytest.mark.filterwarnings("error:AIMNet2Calculator. CUDA-graph")
+@pytest.mark.parametrize("name", REPLAYED)
+@pytest.mark.parametrize("forces", [True, False])
+def test_replay_gives_nan_for_the_affected_structure(replays, name, forces):
+    data, bad = _layout(name, "cuda")
+    reference = _shared_calc("cuda", False)(data, forces=forces)
+    for _ in range(2):
+        replays.calc(data, forces=forces)
+    assert replays.captures == 1
+    for system in range(len(reference["energy"])):
+        for value in BAD_VALUES:
+            index = (system, *bad[1:]) if len(bad) == 3 else bad
+            out = replays.replay(_spoil(data, index, value), forces=forces)
+            _assert_structure_is_nan(out, system, reference)
+            _assert_close(replays.replay(data, forces=forces), reference)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("name", REPLAYED)
+@pytest.mark.parametrize("forces", [True, False])
+def test_no_graph_is_captured_with_nonfinite_coordinates(replays, name, forces):
+    """The first sighting and the call that would capture raise, and the next valid calls capture and replay."""
+    data, bad = _layout(name, "cuda")
+    broken = _spoil(data, bad)
+    for _ in range(4):
+        with pytest.raises(ValueError, match="Coordinates must be finite"):
+            replays.calc(broken, forces=forces)
+    assert replays.captures == 0
+    for _ in range(2):
+        replays.calc(data, forces=forces)
+    assert replays.captures == 1
+    _assert_close(replays.replay(data, forces=forces), _shared_calc("cuda", False)(data, forces=forces))
+    assert not replays.graphs._warned
+
+
+@pytest.mark.gpu
+def test_filler_rows_and_first_reuse_with_nonfinite_coordinates(replays):
+    """A graph for four rows serves three. Its first use for them is compared with the regular path, so it raises."""
+    calc, regular = replays.calc, _shared_calc("cuda", False)
+    coord = torch.stack([torch.tensor(METHANE) * (1 + 0.01 * i) for i in range(4)])
+    data = {"coord": coord, "numbers": torch.tensor([SPECIES] * 4), "charge": torch.zeros(4)}
+    data["numbers"][:, 4] = 0
+    data = {key: value.cuda() for key, value in data.items()}
+    data["coord"][0, 4] = float("inf")  # padding of the molecule that is copied into the filler row
+    for _ in range(2):
+        calc(data, forces=True)
+    three = {key: value[:3] for key, value in data.items()}
+    with pytest.raises(ValueError, match="Coordinates must be finite"):
+        calc(_spoil(three, (1, 0, 0)), forces=True)
+    reference = regular(three, forces=True)
+    _assert_close(replays.replay(three, forces=True), reference)
+    for system in (1, 0):  # row 0 is also the filler
+        out = replays.replay(_spoil(three, (system, 0, 0)), forces=True)
+        _assert_structure_is_nan(out, system, reference)
+    _assert_close(replays.replay(three, forces=True), reference)
+    assert replays.captures == 1
+    assert not replays.graphs._warned
+
+
+@pytest.mark.gpu
+def test_neighbor_capacity_is_not_rebuilt_with_nonfinite_coordinates(replays):
+    """A structure with a non-finite atom adds no neighbors, however dense it is. If another structure overflows the
+    capacity, a new graph would be recorded, so that call raises and leaves the graph as it was."""
+    calc, regular = replays.calc, _shared_calc("cuda", False)
+    data, bad = _layout("large batch", "cuda")
+    reference = regular(data, forces=True)
+    for _ in range(2):
+        calc(data, forces=True)
+    (entry,) = replays.graphs._engines.values()
+    out = replays.replay(_spoil(data, (0,)), forces=True)  # every atom of the first structure
+    _assert_structure_is_nan(out, 0, reference)
+
+    # The same molecules in a compact block instead of a row: about three times the neighbors.
+    row = 4.0 * torch.arange(30.0)
+    block = 3.6 * torch.stack([torch.arange(30) % 5, torch.arange(30) // 5 % 3, torch.arange(30) // 15], dim=1)
+    block[:, 0] -= row
+    dense = data["coord"].clone()
+    dense[1] += block.repeat_interleave(5, dim=0).cuda()
+    dense = {**data, "coord": dense}
+    _assert_structure_is_nan(replays.replay(_spoil(dense, bad), forces=True), 1, reference)
+    for _ in range(2):
+        with pytest.raises(ValueError, match=r"Coordinates must be finite; got NaN or infinity for atoms \[\[0, 7\]\]"):
+            calc(_spoil(dense, (0, 7, 1)), forces=True)
+        assert bool(entry.runner.graph.overflow)
+    assert entry.runner.rebuilds == 0
+    _assert_close(replays.replay(data, forces=True), reference)
+
+    reference = regular(dense, forces=True)
+    _assert_close(calc(dense, forces=True), reference)
+    assert entry.runner.rebuilds == 1
+    assert list(replays.graphs._engines.values()) == [entry]
+    _assert_structure_is_nan(replays.replay(_spoil(dense, (0, 7, 1)), forces=True), 0, reference)
+    assert not replays.graphs._warned
 
 
 @pytest.mark.gpu
 def test_nonfinite_coordinates_other_requests_cuda(cuda_calc):
+    """Stress, Hessian and periodic requests never replay, so they raise with ``cuda_graph=True`` as well."""
     data, bad = _layout("single", "cuda")
     for request in ("stress", "hessian", "hvp"):
         with pytest.raises(ValueError, match="Coordinates must be finite"):

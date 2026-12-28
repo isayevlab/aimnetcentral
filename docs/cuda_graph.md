@@ -65,11 +65,19 @@ All of these conditions must hold:
 - Coordinates are `[N, 3]` or `[B, N, 3]`, with `N >= 2`. No input tensor requires gradients. A single molecule `[N, 3]` and a neighbor-list batch (`N > nb_threshold`) have no zero-number padding. A dense batch (`B > 1` and `N <= nb_threshold`, default 120) may mix molecule sizes padded with `numbers == 0` atoms, the regular calculator's padded `[B, N, 3]` format. Other padded input gives the same results through the regular path, which packs the real atoms, and warns once per calculator that no graph is used. Flattened `mol_idx` batches use the regular path.
 - No stress or Hessian request.
 
-Every call, replayed or not, first checks that the coordinates are finite and raises `ValueError` if one is NaN or infinite. On CUDA input this is one small reduction and one host synchronization before the launch, about 30 µs on an L40S; a replay of a small system takes about 1 ms, and the wait is longer when other processes share the GPU.
-
 `B` is the number of independent structures and `N` is atoms per structure (the padded size of a dense batch), not a training batch-size setting. Changing coordinates is supported; fixed layout does **not** mean fixed geometry. A single molecule or neighbor-list batch is captured per layout: atomic species, total charges, batch size, atom count, and force-request mode. A dense batch is captured per shape (rows, `N`, force request): species and total charges, including the number and position of padding atoms, are graph inputs that may change on every call. A batch of `B` rows replays a graph recorded for exactly `B` rows, else the smallest recorded one with at most `max(1, B // 3)` extra rows (copies of the first molecule, computed and discarded), else it records `B` rows on its second sighting. The first reuse of a graph for a smaller row count is checked against the regular path once, as a new capture is. A batch that shrinks from 64 molecules to 1 records about ten graphs.
 
 Outputs retain regular keys, shapes, dtypes, and device: energy is in **eV**, forces are in **eV/Å**, and charges are in **e**. Forces are the energy-derived `-∂E/∂R` values, not a separately fitted force model. FP32 operation ordering can change values at rounding level; bitwise equality is not promised.
+
+### Non-finite Coordinates
+
+**A replayed call does not raise for NaN or infinite coordinates. It returns NaN energy, forces, and charges for the affected structure.** Raising would need the host to wait for a result of the GPU before every replay, which costs a noticeable part of a short step. Instead, the captured graph marks the outputs itself. For finite coordinates the marking does not change any value.
+
+- In a batch only the structure with the non-finite coordinate turns into NaN, including its padding rows. The other structures keep their correct results. Padding atoms (`numbers == 0`) may have any coordinates.
+- Every other call of a `cuda_graph=True` calculator raises `ValueError`, like the regular path: the first call of a layout, a call that records a graph (also when a denser geometry makes the neighbor-list engine record its graph again), the first reuse of a graph for a smaller row count, and all requests that do not replay. No graph is recorded with non-finite coordinates.
+- A call with non-finite coordinates leaves the graph usable: the next valid call replays it.
+
+A loop that must stop on a broken geometry should therefore test the results it reads back, for example `math.isfinite(energy)`.
 
 ### Artifacts and Models
 

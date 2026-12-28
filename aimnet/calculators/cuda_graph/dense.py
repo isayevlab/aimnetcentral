@@ -8,6 +8,7 @@ import torch
 from torch import nn
 
 from ._capture import capture, warm_up
+from ._nonfinite import mark_outputs, nonfinite_mark
 
 
 def check_dense_model(model):
@@ -79,8 +80,10 @@ class StaticDenseAIMNet2(nn.Module):
 
     def _evaluate(self, coord, forces):
         with torch.set_grad_enabled(forces):
-            out = self._calc._evaluate_prepared(self.prepare(coord), forces=forces, model_prepared=True)
-        return out["energy"].detach(), out.get("forces"), out["charges"].detach()
+            data = self.prepare(coord)
+            mark = nonfinite_mark(coord, data["mask_i"] if self.padded else None)
+            out = self._calc._evaluate_prepared(data, forces=forces, model_prepared=True)
+        return mark_outputs(mark, out["energy"], out.get("forces"), out["charges"])
 
     def forward(self, coord):
         return self._evaluate(coord, True)

@@ -16,6 +16,7 @@ from torch import nn
 from aimnet.calculators.neighbor_buffers import ReusableNeighborMatrix
 
 from ._capture import capture, warm_up
+from ._nonfinite import NonfiniteCoordinatesError, mark_outputs, nonfinite_mark
 
 
 def _round16(n):
@@ -56,6 +57,9 @@ class StaticSparseAIMNet2(nn.Module):
         self._nb_buf, self._nn_buf = self.neighbors.matrix, self.neighbors.counts
         self._pad_row = torch.full((1, self.capacity), t, dtype=torch.int32, device=dev)
         self.mask_i = torch.arange(t + 1, device=dev) == t
+        # Isolated atoms, evaluated in place of a structure with a non-finite coordinate (see ``_evaluate``).
+        self._isolated = torch.zeros((1, n, 3), device=dev)
+        self._isolated[0, :, 0] = 2 * self.cutoff * torch.arange(n, device=dev)
         self.static = {
             "numbers": self.numbers_pad,
             "charge": self.charge,
@@ -101,11 +105,17 @@ class StaticSparseAIMNet2(nn.Module):
         return data, counts.max() > self.capacity
 
     def _evaluate(self, coord, forces):
+        coord = coord.reshape(self.B, self.N, 3)
+        mark = nonfinite_mark(coord)
+        # The dummy row shares the last structure's index, so a NaN would travel through its gradient into the forces
+        # of that structure. Keep non-finite values out of the model; the marked results are discarded anyway.
+        coord = torch.where(mark.view(-1, 1, 1) == 0, coord, self._isolated)
         with torch.set_grad_enabled(forces):
             data, overflow = self.prepare(coord)
             out = self._calc._evaluate_prepared(data, forces=forces, model_prepared=True)
         force = out["forces"][: self.T].reshape(self.B, self.N, 3) if forces else None
-        return out["energy"].detach(), force, out["charges"][: self.T].detach().reshape(self.B, self.N), overflow
+        charges = out["charges"][: self.T].reshape(self.B, self.N)
+        return *mark_outputs(mark, out["energy"], force, charges), overflow
 
     def forward(self, coord):
         return self._evaluate(coord, True)
@@ -153,7 +163,9 @@ class AutoGraphedSparseEF:
     """``GraphedSparseEF`` that rebuilds itself when a call overflows the neighbor capacity.
 
     The overflowing call's result is discarded, engine + graph are rebuilt with capacity from the true count (the
-    nvalchemiops kernel counts past capacity), and the same coordinates are evaluated again.
+    nvalchemiops kernel counts past capacity), and the same coordinates are evaluated again. A structure with
+    non-finite coordinates never causes an overflow, because it is evaluated as isolated atoms, but another structure
+    of the batch can. A graph is not recorded with such coordinates: ``NonfiniteCoordinatesError`` is raised and the present graph is kept.
 
     ``pool``: owner of the graph memory pool (anything with an ``id``, e.g. ``torch.cuda.MemPool``), read at every
     capture, so a rebuild fails instead of capturing into a pool its owner has released."""
@@ -188,6 +200,8 @@ class AutoGraphedSparseEF:
         try:
             return self.graph.result()
         except NeighborCapacityError:
+            if not bool(torch.isfinite(coord).all()):
+                raise NonfiniteCoordinatesError("coordinates must be finite to rebuild a graph") from None
             need = int(self.graph.engine._nn_buf.max())
         # Rebuild after the handler: its traceback references the old graph, whose pool blocks the new capture reuses
         # once it is gone. The caller accounts for the rebuilt graph's memory.

@@ -609,7 +609,7 @@ Any keys not listed in required/optional tables are ignored during input convers
 
 ### Non-finite Input
 
-NaN or infinite coordinates raise `ValueError` on every path: `eval` and its wrappers, `hessian_vector_product`, and CUDA-graph replay. Without the check such an atom would drop out of every neighbor list, and the energy and forces would be finite and wrong. The error names the atoms by their position in the input. A non-finite `cell` raises as well. The check does not depend on `validate_species`. Zero-number padding may have any coordinates, as described below, and a structure made only of padding may have any cell of its own. `extract_features` is stricter and also refuses non-finite padding coordinates. A non-finite `charge` does not raise in `eval`: the energy, charges, and forces of that structure are `nan`, and in a batch those of other structures can be as well.
+NaN or infinite coordinates raise `ValueError` in `eval`, its wrappers, and `hessian_vector_product`. Without the check such an atom would drop out of every neighbor list, and the energy and forces would be finite and wrong. The error names the atoms by their position in the input. The one exception is a call answered by [CUDA-graph replay](cuda_graph.md#non-finite-coordinates) (`cuda_graph=True`), which returns NaN energy, forces, and charges for the affected structure instead of raising. A non-finite `cell` raises as well. The check does not depend on `validate_species`. Zero-number padding may have any coordinates, as described below, and a structure made only of padding may have any cell of its own. `extract_features` is stricter and also refuses non-finite padding coordinates. A non-finite `charge` does not raise in `eval`: the energy, charges, and forces of that structure are `nan`, and in a batch those of other structures can be as well.
 
 ### Zero Padding
 
@@ -918,7 +918,7 @@ Their synthesized runtime metadata remains format version 1 and records `has_emb
 | `hessian_vector_product` with more than one structure (`B > 1` or a multi-system `mol_idx`) | `NotImplementedError` (`eval(..., hessian=True)` accepts both and evaluates each structure in turn) |
 | PME with nvalchemi-toolkit-ops < 0.4.1 | `RuntimeError` |
 | Negative, unsorted, or wrong-length `mol_idx` (without a caller-supplied `nbmat`) | `ValueError` |
-| NaN or infinite coordinates of a real atom, or a NaN or infinite `cell` | `ValueError` |
+| NaN or infinite coordinates of a real atom, or a NaN or infinite `cell` | `ValueError` (a replayed CUDA graph returns NaN for the structure instead) |
 | Flat `nbmat` with a zero-number atom before the final row, or without a final dummy row | `ValueError` |
 | `charge`, `mult`, `cell`, or `pbc` with neither one entry nor one per system | `ValueError` |
 | Invalid Coulomb method | `ValueError` |

@@ -1265,10 +1265,12 @@ class AIMNet2Calculator:
         row must be a real atom; any other layout raises ``ValueError``.
 
         NaN or infinite coordinates of a real atom, or such a ``cell``, raise
-        ``ValueError`` on every path, whatever ``validate_species`` is. A
-        non-finite ``charge`` gives ``nan`` results instead.
+        ``ValueError``, whatever ``validate_species`` is. The one exception is
+        a call replayed as a captured CUDA graph (``cuda_graph=True``), where
+        a check would cost a host read per call: there the energy, forces and
+        charges of the affected structure are ``nan``. A non-finite ``charge``
+        gives ``nan`` results on every path.
         """
-        self._validate_finite(data)
         graphs = getattr(self, "_cuda_graph", None)
         if graphs is not None:
             if stress or hessian:
@@ -1277,6 +1279,7 @@ class AIMNet2Calculator:
                 out = graphs.eval(data, forces=forces, validate_species=validate_species)
                 if out is not None:
                     return out
+        self._validate_finite(data)
         # Species validation — opt-out via validate_species=False.
         if validate_species:
             self._validate_species_and_charge(data)
