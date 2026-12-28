@@ -1195,7 +1195,10 @@ class AIMNet2Calculator:
         requests the output is collected per structure: a 3D ``coord`` batch
         (B, N, 3) yields values with a new leading batch dim (stacked), while a
         multi-molecule ``mol_idx`` input yields a per-molecule ``list[Tensor]``
-        for each key (molecules are independent and generally ragged).
+        for each key (molecules are independent and generally ragged). Each
+        structure is evaluated with its own ``charge``, ``mult``, ``cell`` and
+        ``pbc``; a single value, ``(3, 3)`` or ``(1, 3, 3)`` cell, or ``(3,)``
+        ``pbc`` applies to every structure.
 
         Atoms with ``numbers == 0`` are padding. They may sit anywhere in a
         structure, with any coordinates, and never affect the real atoms.
@@ -1227,11 +1230,6 @@ class AIMNet2Calculator:
         if hessian:
             subsystems = self._split_hessian_batch(data)
             if subsystems is not None:
-                # Reject invalid mode-2 input before any re-indexed subsystem
-                # runs; a single structure is validated by prepare_input below.
-                # The converted dict is built only to validate and is discarded:
-                # each subsystem is converted again on its own recursive call.
-                nbops.validate_mode2_input(self.to_input_tensors(data))
                 stack = torch.as_tensor(data["coord"]).ndim == 3
                 return self._eval_hessian_batched(
                     subsystems, forces=forces, stress=stress, validate_species=validate_species, stack=stack
@@ -1910,41 +1908,56 @@ class AIMNet2Calculator:
           * 3D ``coord`` of shape (B, N, 3) with B > 1, and
           * flat 2D ``coord`` with a ``mol_idx`` spanning more than one molecule.
 
-        Without a caller ``nbmat``, the input passes the same checks as a plain
-        evaluation before it is split; afterwards no subsystem could tell that,
-        for example, the batch had more cells than systems.
+        The input passes the same checks and broadcasts as a plain evaluation
+        before it is split. Afterwards no subsystem could tell that, for
+        example, the batch had more cells than systems.
         """
         coord = torch.as_tensor(data["coord"])
         flat = coord.ndim == 2 and data.get("mol_idx") is not None
         if not flat and (coord.ndim != 3 or coord.shape[0] <= 1):
             return None
         mol_idx = torch.as_tensor(data["mol_idx"]) if flat else None
-        if data.get("nbmat") is None:
-            tensors = self.to_input_tensors(data)  # converted for the checks only
-            n_systems = coord.shape[0] if mol_idx is None else self._read_mol_idx(tensors)[0]
-            self._broadcast_per_system(tensors, n_systems)
-            self._check_periodic_counts(tensors, n_systems)
-        elif mol_idx is None:
+        tensors = self.to_input_tensors(data)
+        if mol_idx is None:
             n_systems = coord.shape[0]
+        elif data.get("nbmat") is None:
+            n_systems = self._read_mol_idx(tensors)[0]
         else:
             n_systems = int(mol_idx.max()) + 1 if mol_idx.numel() else 0
         if n_systems <= 1:
-            return None
+            return None  # prepare_input runs the same checks
+        # Reject invalid mode-2 input before any re-indexed subsystem runs.
+        nbops.validate_mode2_input(tensors)
+        data = {**data, **self._per_system_rows(tensors, n_systems)}
         return self._split_batch_dim(data, n_systems) if mol_idx is None else self._split_mol_idx(data, mol_idx)
 
-    @staticmethod
-    def _select_for_structure(value: Any, index: int, n_struct: int) -> Any:
-        """Pick the per-structure slice when ``value`` is batched along structures,
-        else return it unchanged (shared across structures).
+    def _per_system_rows(self, tensors: dict[str, Tensor], n_systems: int) -> dict[str, Tensor | None]:
+        """Return ``charge``, ``mult``, ``cell`` and ``pbc`` with one row per system, or None where absent.
 
-        Note: the ``shape[0] == n_struct`` test is a heuristic valid only for
-        per-structure scalar quantities (charge/mult), not general per-atom tensors.
+        The Hessian split indexes the rows without looking at their shapes, so
+        it cannot take a shared ``(3,)`` ``pbc`` of three systems for three
+        rows. The checks and broadcasts are those of ``mol_flatten``; a wrong
+        row count raises. ``pbc`` is ignored without a cell. ``tensors`` is
+        modified in place.
         """
-        t = torch.as_tensor(value)
-        return t[index] if t.ndim >= 1 and t.shape[0] == n_struct else t
+        self._broadcast_per_system(tensors, n_systems)
+        self._check_periodic_counts(tensors, n_systems)
+        self._broadcast_cell(tensors, n_systems)
+        cell, pbc = tensors.get("cell"), tensors.get("pbc")
+        if cell is None:
+            pbc = None
+        elif pbc is not None:
+            if pbc.ndim == 2 and pbc.shape[0] == 1:
+                pbc = pbc[0]  # shared, also when every system has its own cell
+            pbc = normalize_pbc(pbc, cell, self.device)
+        return {"charge": tensors["charge"], "mult": tensors.get("mult"), "cell": cell, "pbc": pbc}
 
     def _split_batch_dim(self, data: dict[str, Any], B: int) -> list[dict[str, Any]]:
-        """Slice a (B, ...) batched input into B single-structure dicts."""
+        """Slice a (B, ...) batched input into B single-structure dicts.
+
+        ``charge``, ``mult``, ``cell`` and ``pbc`` must have one row per
+        structure, see :meth:`_per_system_rows`.
+        """
         subs: list[dict[str, Any]] = []
         primary_nbmat = data.get("nbmat")
         mode2 = primary_nbmat is not None and torch.as_tensor(primary_nbmat).ndim == 3
@@ -1956,17 +1969,11 @@ class AIMNet2Calculator:
             for k, v in data.items():
                 if v is None:
                     continue
-                if k in ("coord", "numbers"):
+                if k in ("coord", "numbers", "cell", "pbc"):
                     value = torch.as_tensor(v)
                     sub[k] = value[b : b + 1] if mode2 else value[b]
                 elif k in ("charge", "mult"):
-                    sub[k] = self._select_for_structure(v, b, B)
-                elif k == "cell":
-                    t = torch.as_tensor(v)
-                    sub[k] = t[b : b + 1] if mode2 and t.ndim == 3 else (t[b] if t.ndim == 3 else t)
-                elif k == "pbc":
-                    t = torch.as_tensor(v)
-                    sub[k] = t[b : b + 1] if mode2 and t.ndim == 2 else (t[b] if t.ndim == 2 else t)
+                    sub[k] = v[b]
                 elif k.startswith(("nbmat", "shifts")):
                     memo = next((value for previous, value in sliced if v is previous), None)
                     if memo is not None:
@@ -1992,24 +1999,20 @@ class AIMNet2Calculator:
         return subs
 
     def _split_mol_idx(self, data: dict[str, Any], mol_idx: Tensor) -> list[dict[str, Any]]:
-        """Split a flat, ``mol_idx``-tagged input into one dict per molecule."""
+        """Split a flat, ``mol_idx``-tagged input into one dict per molecule.
+
+        ``charge``, ``mult``, ``cell`` and ``pbc`` must have one row per
+        molecule, see :meth:`_per_system_rows`.
+        """
         coord = torch.as_tensor(data["coord"])
         numbers = torch.as_tensor(data["numbers"])
-        cell = torch.as_tensor(data["cell"]) if data.get("cell") is not None else None
+        per_system = {key: data[key] for key in ("charge", "mult", "cell", "pbc") if data.get(key) is not None}
         num_molecules = int(mol_idx.max()) + 1
         subs: list[dict[str, Any]] = []
         for m in range(num_molecules):
             sel = mol_idx == m
-            sub: dict[str, Any] = {"coord": coord[sel], "numbers": numbers[sel]}
-            if data.get("charge") is not None:
-                sub["charge"] = self._select_for_structure(data["charge"], m, num_molecules)
-            if data.get("mult") is not None:
-                sub["mult"] = self._select_for_structure(data["mult"], m, num_molecules)
-            if cell is not None:
-                sub["cell"] = cell[m] if cell.ndim == 3 else cell
-            if data.get("pbc") is not None:
-                sub["pbc"] = data["pbc"]
-            subs.append(sub)
+            rows = {key: value[m] for key, value in per_system.items()}
+            subs.append({"coord": coord[sel], "numbers": numbers[sel], **rows})
         return subs
 
     def _snapshot_coulomb_state(self) -> dict[str, Any]:

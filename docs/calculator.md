@@ -580,8 +580,8 @@ calc.set_dftd3_cutoff(cutoff=20.0, smoothing_fraction=0.25)  # smoothing from 15
 | --- | --- | --- | --- |
 | `mult` | `float32` | `(B,)` | Multiplicity |
 | `mol_idx` | `int64` | `(N,)` | Nonnegative system index per atom, atoms listed system by system in ascending order |
-| `cell` | `float32` | `(3, 3)` or `(B, 3, 3)` | Unit cell vectors |
-| `pbc` | `bool` | `(3,)` or `(B, 3)` | Periodic directions (mode 2 requires all three) |
+| `cell` | `float32` | `(3, 3)`, `(1, 3, 3)`, or `(B, 3, 3)` | Unit cell vectors; a single cell is shared by every system |
+| `pbc` | `bool` | `(3,)` or `(B, 3)` | Periodic directions, shared or per system (mode 2 requires all three) |
 | `nbmat` | signed int | `(N, max_nb)` or `(B, N, M)` | Pre-computed neighbor matrix; 3D means global mode 2 |
 | `nbmat_lr` | signed int | `(N, max_nb)` or `(B, N, M)` | Long-range neighbor matrix |
 | `nbmat_coulomb` | signed int | `(N, max_nb)` or `(B, N, M)` | Coulomb neighbor matrix (Ewald/PME real-space cutoff) |
@@ -757,7 +757,7 @@ data = {
 1. Coordinates wrapped into unit cell via `move_coord_to_cell()`
 2. Neighbor lists include periodic image shifts
 3. Coulomb method auto-switches to `"dsf"` if `"simple"` (with warning). For legacy JIT models the embedded Coulomb method cannot be changed at runtime; the warning indicates that only the calculator’s external setting was updated.
-4. Multiple molecules with PBC: raises `NotImplementedError` for a dense 3D batch; a global mode-2 batch is supported (see [Batched sparse neighbor matrices](#batched-sparse-neighbor-matrices-mode-2))
+4. Several periodic systems can be evaluated in one call, as a `(B, N, 3)` batch, as flat `mol_idx` input, or as a global mode-2 batch (see [Batched sparse neighbor matrices](#batched-sparse-neighbor-matrices-mode-2)). They share one cell and one `pbc` or have one row each, also with `hessian=True`, which evaluates every system with its own cell and `pbc`
 
 ### Coulomb Method for PBC
 

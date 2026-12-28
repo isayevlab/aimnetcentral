@@ -1,5 +1,6 @@
 """Tests for AIMNet2Calculator."""
 
+import functools
 import inspect
 import warnings
 from unittest.mock import Mock
@@ -3187,6 +3188,224 @@ def test_hessian_of_a_skipped_system_index_is_empty(pad_calc, cell):
         torch.testing.assert_close(out["hessian"][slot], ref["hessian"], atol=2e-4, rtol=1e-5)
     if cell is not None:
         assert torch.equal(out["stress"][1], torch.zeros(3, 3))
+
+
+# Three waters in cells small enough for the images to matter. Geometry, cell and
+# pbc differ for every system, so taking another system's row changes the result.
+_BOX_COORD = torch.tensor(_PAD_SYSTEMS[0][0]) * torch.tensor([1.0, 1.01, 1.02]).view(3, 1, 1)
+_BOX_CELL = torch.diag_embed(torch.tensor([[3.6, 3.9, 4.2], [4.4, 3.7, 3.9], [3.8, 4.3, 3.6]]))
+_BOX_CELL[:, 1, 0] = torch.tensor([0.3, 0.0, -0.4])
+_BOX_PBC = torch.tensor([[True, True, True], [True, True, False], [False, True, True]])
+_BOX_CHARGE = torch.tensor([0.0, 1.0, -1.0])
+_BOX_MULT = torch.tensor([1.0, 2.0, 3.0])
+_BOX_FORMS = {
+    # name: (value for n systems, row of the reference data that system i must get)
+    "cell": {
+        "(3, 3)": (lambda n: _BOX_CELL[1], lambda i: 1),
+        "(1, 3, 3)": (lambda n: _BOX_CELL[1:2], lambda i: 1),
+        "(B, 3, 3)": (lambda n: _BOX_CELL[:n], lambda i: i),
+    },
+    "pbc": {
+        "none": (lambda n: None, lambda i: 0),
+        "(3,)": (lambda n: _BOX_PBC[1], lambda i: 1),
+        "(1, 3)": (lambda n: _BOX_PBC[1:2], lambda i: 1),
+        "(B, 3)": (lambda n: _BOX_PBC[:n], lambda i: i),
+    },
+}
+
+
+def _box_input(layout: str, n_systems: int, **per_system) -> dict[str, torch.Tensor | None]:
+    batch = {"coord": _BOX_COORD[:n_systems], "numbers": torch.tensor([[8, 1, 1]] * n_systems), **per_system}
+    return _flat_input(batch) if layout == "flat" else batch
+
+
+@pytest.fixture(scope="module")
+def box_reference(pad_calc):
+    """Single-structure evaluation of water ``i`` with the given rows of the box data, cached."""
+
+    @functools.cache
+    def evaluate(i: int, charge: int, cell: int, pbc: int) -> dict[str, torch.Tensor]:
+        data = {
+            "coord": _BOX_COORD[i],
+            "numbers": torch.tensor([8, 1, 1]),
+            "charge": _BOX_CHARGE[charge],
+            "cell": _BOX_CELL[cell],
+            "pbc": _BOX_PBC[pbc],
+        }
+        return pad_calc(data, forces=True, stress=True, hessian=True)
+
+    return evaluate
+
+
+def _assert_box_structure(out: dict[str, torch.Tensor], index: int, expected: dict[str, torch.Tensor]) -> None:
+    """Structure ``index`` of a batched Hessian result has the numbers of ``expected``."""
+    tolerances = {"energy": 2e-5, "charges": 2e-5, "forces": 1e-4, "stress": 1e-6, "hessian": 1e-3}
+    assert set(out) == set(expected) == set(tolerances)
+    for key, atol in tolerances.items():
+        torch.testing.assert_close(out[key][index].reshape(expected[key].shape), expected[key], atol=atol, rtol=1e-5)
+
+
+@pytest.mark.slow
+@pytest.mark.filterwarnings("ignore:Switching to DSF Coulomb")
+def test_box_references_tell_the_rows_apart(box_reference):
+    """A cell or pbc row of another system moves the reference far beyond the test tolerances."""
+    for i in range(3):
+        for other in {0, 1, 2} - {i}:
+            for wrong in (box_reference(i, 0, other, i), box_reference(i, 0, i, other)):
+                right = box_reference(i, 0, i, i)
+                assert abs(right["energy"] - wrong["energy"]) > 1e-3
+                assert (right["hessian"] - wrong["hessian"]).abs().max() > 1e-2
+
+
+@pytest.mark.parametrize("layout", ["batch", "flat"])
+@pytest.mark.parametrize("n_systems", [2, 3])
+@pytest.mark.parametrize("pbc", _BOX_FORMS["pbc"])
+@pytest.mark.parametrize("cell", _BOX_FORMS["cell"])
+def test_hessian_split_gives_each_structure_its_own_rows(pad_calc, cell, pbc, n_systems, layout):
+    """Every accepted shape of a per-system input, for both split routes.
+
+    With three systems a shared ``(3,)`` ``pbc`` is one setting, not three rows.
+    """
+    cell_value, cell_row = _BOX_FORMS["cell"][cell]
+    pbc_value, pbc_row = _BOX_FORMS["pbc"][pbc]
+    shared = torch.tensor(1.0)
+    for charge, mult in (
+        (_BOX_CHARGE[:n_systems], _BOX_MULT[:n_systems]),
+        (shared, shared),
+        (shared[None], shared[None]),
+    ):
+        data = _box_input(
+            layout, n_systems, charge=charge, mult=mult, cell=cell_value(n_systems), pbc=pbc_value(n_systems)
+        )
+        subsystems = pad_calc._split_hessian_batch(data)
+        assert subsystems is not None and len(subsystems) == n_systems
+        for i, sub in enumerate(subsystems):
+            assert torch.equal(sub["coord"], _BOX_COORD[i])
+            assert torch.equal(sub["cell"], _BOX_CELL[cell_row(i)])
+            assert ("pbc" in sub) == (pbc != "none")
+            if pbc != "none":
+                assert torch.equal(sub["pbc"], _BOX_PBC[pbc_row(i)])
+            assert sub["charge"].item() == (charge[i] if charge.numel() > 1 else 1.0)
+            assert sub["mult"].item() == (mult[i] if mult.numel() > 1 else 1.0)
+
+
+@pytest.mark.filterwarnings("ignore:Switching to DSF Coulomb")
+def test_batched_hessian_broadcasts_a_shared_1x3x3_cell(pad_calc, box_reference):
+    data = _box_input("batch", 2, charge=_BOX_CHARGE[:2], cell=_BOX_CELL[1:2])
+    out = pad_calc(data, forces=True, stress=True, hessian=True)
+    assert out["hessian"].shape == (2, 3, 3, 3, 3)
+    assert out["stress"].shape == (2, 3, 3)
+    for i in range(2):
+        _assert_box_structure(out, i, box_reference(i, i, 1, 0))
+    assert pad_calc.coulomb_method == "simple"
+
+
+@pytest.mark.filterwarnings("ignore:Switching to DSF Coulomb")
+def test_flat_hessian_splits_per_system_pbc(pad_calc, box_reference):
+    """The rows follow the system index, also past an index that no atom uses."""
+    data = {
+        "coord": _BOX_COORD[[0, 2]].flatten(0, 1),
+        "numbers": torch.tensor([8, 1, 1] * 2),
+        "mol_idx": torch.tensor([0, 0, 0, 2, 2, 2]),
+        "charge": _BOX_CHARGE,
+        "cell": _BOX_CELL,
+        "pbc": _BOX_PBC,
+    }
+    out = pad_calc(data, forces=True, stress=True, hessian=True)
+    for i in (0, 2):
+        _assert_box_structure(out, i, box_reference(i, i, i, i))
+    assert out["energy"][1].tolist() == [0.0]
+    assert out["hessian"][1].shape == (0, 3, 0, 3)
+    assert torch.equal(out["stress"][1], torch.zeros(3, 3))
+    assert pad_calc.coulomb_method == "simple"
+
+
+@pytest.mark.slow
+@pytest.mark.filterwarnings("ignore:Switching to DSF Coulomb")
+@pytest.mark.parametrize("layout", ["batch", "flat"])
+@pytest.mark.parametrize("pbc", _BOX_FORMS["pbc"])
+@pytest.mark.parametrize("cell", _BOX_FORMS["cell"])
+def test_periodic_hessian_batch_matches_single_structures(pad_calc, box_reference, cell, pbc, layout):
+    cell_value, cell_row = _BOX_FORMS["cell"][cell]
+    pbc_value, pbc_row = _BOX_FORMS["pbc"][pbc]
+    data = _box_input(layout, 3, charge=_BOX_CHARGE, cell=cell_value(3), pbc=pbc_value(3))
+    out = pad_calc(data, forces=True, stress=True, hessian=True)
+    assert isinstance(out["hessian"], list) == (layout == "flat")
+    for i in range(3):
+        _assert_box_structure(out, i, box_reference(i, i, cell_row(i), pbc_row(i)))
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("layout", ["batch", "flat"])
+@pytest.mark.parametrize("cell", ["(1, 3, 3)", "(B, 3, 3)"])
+def test_periodic_ewald_hessian_batch_matches_single_structures(cell, layout):
+    calc = AIMNet2Calculator("aimnet2", device="cpu")
+    calc.set_lrcoulomb_method("ewald")
+    cell_value, cell_row = _BOX_FORMS["cell"][cell]
+    full = torch.ones(2, 3, dtype=torch.bool)
+    out = calc(_box_input(layout, 2, charge=0.0, cell=cell_value(2), pbc=full), stress=True, hessian=True)
+    for i in range(2):
+        single = {"coord": _BOX_COORD[i], "numbers": [8, 1, 1], "charge": 0.0, "cell": _BOX_CELL[cell_row(i)]}
+        _assert_box_structure(out, i, calc(single, stress=True, hessian=True))
+    assert calc.coulomb_method == "ewald"
+
+
+def _box_mode2_input(calc: AIMNet2Calculator, cells: torch.Tensor) -> dict[str, torch.Tensor]:
+    """Mode-2 input of the box waters, one dummy row each, from the lists ``calc`` builds for each alone."""
+    n_systems = len(cells)
+    singles = [
+        calc.prepare_input({"coord": _BOX_COORD[b], "numbers": [8, 1, 1], "charge": 0.0, "cell": cells[b]})
+        for b in range(n_systems)
+    ]
+    data = {
+        "coord": torch.stack([single["coord"] for single in singles]),  # each ends with the dummy row
+        "numbers": torch.stack([single["numbers"] for single in singles]),
+    }
+    n_atoms = data["numbers"].shape[1]
+    for suffix in ("", "_lr", "_coulomb", "_dftd3"):
+        width = max(single[f"nbmat{suffix}"].shape[1] for single in singles)
+        nbmat = torch.full((n_systems, n_atoms, width), n_systems * n_atoms)
+        shifts = torch.zeros(n_systems, n_atoms, width, 3)
+        for b, single in enumerate(singles):
+            for i, row in enumerate(single[f"nbmat{suffix}"]):
+                neighbors = (row < n_atoms - 1).nonzero().squeeze(-1)
+                nbmat[b, i, : len(neighbors)] = row[neighbors] + b * n_atoms
+                shifts[b, i, : len(neighbors)] = single[f"shifts{suffix}"][i, neighbors].float()
+        data[f"nbmat{suffix}"], data[f"shifts{suffix}"] = nbmat, shifts
+    return data
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("pbc", [None, torch.ones(3, dtype=torch.bool), torch.ones(2, 3, dtype=torch.bool)])
+@pytest.mark.parametrize("cell", _BOX_FORMS["cell"])
+def test_mode2_periodic_hessian_batch_matches_single_structures(box_reference, cell, pbc):
+    calc = AIMNet2Calculator("aimnet2", device="cpu")
+    calc.set_lrcoulomb_method("dsf")
+    cell_value, cell_row = _BOX_FORMS["cell"][cell]
+    rows = [cell_row(i) for i in range(2)]
+    data = {**_box_mode2_input(calc, _BOX_CELL[rows]), "charge": _BOX_CHARGE[:2], "cell": cell_value(2), "pbc": pbc}
+    out = calc(data, forces=True, stress=True, hessian=True)
+    for i, row in enumerate(rows):
+        expected = dict(box_reference(i, i, row, 0))
+        for key in ("charges", "forces"):  # the caller's dummy row stays in mode 2
+            expected[key] = torch.cat([expected[key], torch.zeros_like(expected[key][:1])])
+        _assert_box_structure(out, i, expected)
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ({"cell": _BOX_CELL}, "'cell' has 3 entries for 2 systems"),
+        ({"cell": _BOX_CELL[0], "pbc": _BOX_PBC}, "'pbc' has 3 rows for 2 systems"),
+        ({"charge": _BOX_CHARGE}, "'charge' has 3 entries for 2 systems"),
+        ({"mult": _BOX_MULT}, "'mult' has 3 entries for 2 systems"),
+    ],
+)
+def test_hessian_counts_per_system_rows_with_a_caller_nbmat(pad_calc, extra, message):
+    """The split must not drop surplus rows silently when the caller supplies a flat neighbor matrix."""
+    data = {**_box_input("flat", 2, charge=0.0), "nbmat": torch.full((7, 2), 6), **extra}
+    with pytest.raises(ValueError, match=message):
+        pad_calc(data, hessian=True)
 
 
 @pytest.mark.parametrize(
