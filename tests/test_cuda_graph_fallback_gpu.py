@@ -1,7 +1,9 @@
 """GPU checks of graph fallback warnings, padded-graph reuse validation, release and capture side effects."""
 
 import collections
+import ctypes
 import gc
+import types
 import warnings
 
 import pytest
@@ -200,6 +202,44 @@ def test_capture_streams_are_exclusive_and_reused_only_without_workspaces(monkey
     gc.collect()
     reused = {cache_module._Generation(device).stream.cuda_stream for _ in range(2)}
     assert streams[1] in reused
+
+
+@pytest.mark.parametrize("fault", ["no-library", "no-symbol", "create-fails"])
+def test_no_capture_stream_falls_back_to_the_regular_path(graph, regular, monkeypatch, fault):
+    """Without a stream from the CUDA driver nothing is captured: regular results, one warning, no pool left. Another
+    layout is captured once the driver answers again."""
+    load = ctypes.CDLL
+    functions = {"cuCtxPushCurrent_v2": lambda *a: 0, "cuCtxPopCurrent_v2": lambda *a: 0}
+    if fault == "create-fails":
+        functions["cuStreamCreate"] = lambda *a: 2  # out of memory
+
+    def faulty_load(name, *args, **kwargs):
+        if name not in ("libcuda.so.1", "nvcuda.dll"):
+            return load(name, *args, **kwargs)
+        if fault == "no-library":
+            raise OSError(f"{name}: cannot open shared object file")
+        return types.SimpleNamespace(**functions)
+
+    cache = graph._cuda_graph
+    monkeypatch.setattr(_capture, "_RETIRED_STREAMS", collections.defaultdict(collections.deque))
+    layouts = _water(), _water(2)
+    references = [regular(dict(data), forces=True) for data in layouts]
+    with monkeypatch.context() as patch, warnings.catch_warnings(record=True) as record:
+        patch.setattr(ctypes, "CDLL", faulty_load)
+        warnings.simplefilter("always")
+        for data, reference in zip(layouts, references, strict=True):
+            for _ in range(3):
+                _assert_close(graph(dict(data), forces=True), reference)
+    (message,) = _graph_warnings(record)
+    expected = {"no-library": "cannot open", "no-symbol": "cuStreamCreate", "create-fails": "CUDA driver error 2"}
+    assert expected[fault] in message and "using the regular code path" in message
+    (warning,) = (w for w in record if str(w.message) == message)
+    assert warning.category is RuntimeWarning and warning.filename == __file__
+    assert cache.captures == 0 and not cache._engines and cache._gen is None
+    for _ in range(3):
+        result = graph(_water(3), forces=True)
+    assert cache.captures == 1 and len(cache._engines) == 1
+    _assert_close(result, regular(_water(3), forces=True))
 
 
 def _warp_releases_memory():

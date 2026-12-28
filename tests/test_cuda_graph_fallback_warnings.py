@@ -4,6 +4,9 @@ These tests run without a GPU: the calculator is CUDA-labelled with a stub model
 and the dependency, platform and hardware probes are monkeypatched.
 """
 
+import collections
+import ctypes
+import sys
 import types
 import warnings
 
@@ -13,6 +16,7 @@ import torch
 import aimnet.calculators._graph_options as graph_options
 import aimnet.calculators.calculator as calculator_module
 from aimnet.calculators import AIMNet2Calculator
+from aimnet.calculators.cuda_graph import _capture
 from aimnet.calculators.cuda_graph import cache as cache_module
 from aimnet.kernels import triton_support
 
@@ -237,3 +241,62 @@ def test_force_tolerance_rejects_differences_above_fp32_noise():
     off = (torch.zeros(1), ref["forces"] + 5e-4, torch.zeros(1, 4))
     with pytest.raises(RuntimeError, match="forces"):
         cache_module.CUDAGraphCache._compare(*off, ref, forces=True, B=1, N=4)
+
+
+class _Driver:
+    """The three functions of the CUDA driver that ``_create_stream`` calls; ``absent`` names one it does not export."""
+
+    def __init__(self, error=0, absent=None):
+        self.error, self.absent, self.depth, self.flags = error, absent, 0, []
+
+    def __getattribute__(self, name):
+        if name == object.__getattribute__(self, "absent"):
+            raise AttributeError(f"libcuda.so.1: undefined symbol: {name}")
+        return object.__getattribute__(self, name)
+
+    def cuCtxPushCurrent_v2(self, context):
+        self.depth += 1
+        return 0
+
+    def cuCtxPopCurrent_v2(self, context):
+        self.depth -= 1
+        return 0
+
+    def cuStreamCreate(self, stream, flags):
+        self.flags.append(flags)
+        if self.error == 0:
+            stream._obj.value = 0x1234
+        return self.error
+
+
+@pytest.mark.parametrize(
+    ("driver", "error", "message"),
+    [
+        (None, OSError, "aimnet-no-such-driver"),
+        (_Driver(absent="cuCtxPushCurrent_v2"), AttributeError, "cuCtxPushCurrent_v2"),
+        (_Driver(absent="cuStreamCreate"), AttributeError, "cuStreamCreate"),
+        (_Driver(error=2), RuntimeError, r"no CUDA stream could be created .*CUDA driver error 2"),
+    ],
+    ids=["no-library", "no-context-symbol", "no-stream-symbol", "create-fails"],
+)
+def test_capture_stream_failure_is_reported_and_leaves_nothing_behind(monkeypatch, driver, error, message):
+    """Each driver failure raises an error that names it (the cache turns that into a fallback), restores the CUDA
+    context and keeps no stream, so a later attempt works. The GPU suite checks the fallback itself."""
+    load, working = ctypes.CDLL, _Driver()
+    retired = collections.defaultdict(collections.deque)
+    monkeypatch.setattr(_capture, "_RETIRED_STREAMS", retired)
+    context = types.SimpleNamespace(context=1)
+    monkeypatch.setitem(sys.modules, "warp", types.SimpleNamespace(device_from_torch=lambda device: context))
+    monkeypatch.setattr(torch.cuda, "ExternalStream", lambda pointer, device: (pointer, device))
+    device = torch.device("cuda", 0)
+
+    # A missing library is a real loader error; the other drivers load.
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: load("aimnet-no-such-driver") if driver is None else driver)
+    with pytest.raises(error, match=message):
+        _capture.acquire_stream(device)
+    assert not any(retired.values())
+    assert driver is None or driver.depth == 0
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: working)
+    assert _capture.acquire_stream(device) == (0x1234, 0)
+    assert working.depth == 0 and working.flags == [1]  # non-blocking: a capture on torch 2.12 needs it
