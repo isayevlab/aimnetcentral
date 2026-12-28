@@ -456,6 +456,9 @@ class AIMNet2Calculator:
         # evals on the same buffer (MD/optimization loops) skip the per-step
         # D2H tolist() + set-diff in _validate_species_and_charge.
         self._species_validation_cache: tuple[tuple[Any, ...], Any, Any] | None = None
+        # Last CUDA numbers tensor (identity + version), weakref and nbmat row
+        # count that passed the mode-1 dummy-row check.
+        self._mode1_rows_cache: tuple[tuple[Any, ...], Any, int] | None = None
 
         # Create adaptive neighbor list instances
         self._nblist = AdaptiveNeighborList(cutoff=self.cutoff)
@@ -1169,6 +1172,71 @@ class AIMNet2Calculator:
             version,
         )
 
+    def _validate_finite(self, data: dict[str, Any]) -> None:
+        """Raise ``ValueError`` for NaN or infinite coordinates or cell, which the model does not pass on.
+
+        Distances to a non-finite atom fail every cutoff comparison, so the
+        atom drops out of the neighbor lists and the energy and forces come
+        out finite and wrong. The values are read in the model's precision on
+        the device the caller keeps them on. A finite sum proves that every
+        term is finite, so all-finite input costs one reduction and one host
+        read. Otherwise a second reduction leaves out the padding, on the same
+        device, and only an error (or ``numbers`` on another device) copies the
+        input to the host.
+        """
+        if data.get("coord") is None:
+            return  # to_input_tensors reports the missing key
+        coord = torch.as_tensor(data["coord"], dtype=self.keys_in["coord"]).detach()
+        cell = data.get("cell")
+        total = coord.sum()
+        if cell is not None:
+            cell = torch.as_tensor(cell, dtype=self.keys_in_optional["cell"]).detach()
+            total = total + cell.sum().to(total.device)
+        if math.isfinite(total.item()):
+            return
+        numbers = None if data.get("numbers") is None else torch.as_tensor(data["numbers"])
+        if numbers is not None and numbers.device == coord.device and numbers.shape == coord.shape[:-1]:
+            # x - x is zero for every finite x, so this sum cannot overflow.
+            total = torch.where((numbers != 0).unsqueeze(-1), coord - coord, 0.0).sum()
+            if cell is not None:
+                total = total + (cell - cell).sum().to(total.device)
+            if math.isfinite(total.item()):
+                return
+        self._reject_nonfinite(data, coord.cpu(), None if cell is None else cell.cpu())
+
+    @staticmethod
+    def _reject_nonfinite(data: dict[str, Any], coord: Tensor, cell: Tensor | None) -> None:
+        """Raise if a non-finite value belongs to a real atom or to the cell of a system that has one.
+
+        Zero-number padding may have any coordinates, and a system made only
+        of padding any cell.
+        """
+        real = torch.ones(coord.shape[:-1], dtype=torch.bool)
+        if data.get("numbers") is not None:
+            numbers = torch.as_tensor(data["numbers"]).cpu()
+            if numbers.shape == real.shape:
+                real = numbers != 0
+        bad = (real & ~torch.isfinite(coord).all(dim=-1)).nonzero().squeeze(-1).tolist()
+        if bad:
+            more = f" and {len(bad) - 5} more" if len(bad) > 5 else ""
+            raise ValueError(f"Coordinates must be finite; got NaN or infinity for atoms {bad[:5]}{more}")
+        if cell is None:
+            return
+        bad_cells = (~torch.isfinite(cell)).flatten(-2).any(dim=-1)
+        if bad_cells.numel() > 1:  # one cell per system
+            mol_idx = data.get("mol_idx")
+            if real.ndim == 2:
+                systems = real.nonzero()[:, 0]
+            elif mol_idx is not None and len(mol_idx) == len(real):
+                systems = torch.as_tensor(mol_idx).cpu()[real]
+            else:
+                systems = torch.arange(bad_cells.numel())
+            hit = torch.isin(bad_cells.nonzero(), systems).any()
+        else:
+            hit = bad_cells.any() and real.any()
+        if hit:
+            raise ValueError("The cell must be finite; got NaN or infinity")
+
     def _reject_embedded_tabulated_dftd3(self, quantity: str) -> None:
         """Refuse a derivative an embedded tabulated DFT-D3 module cannot contribute to.
 
@@ -1208,7 +1276,18 @@ class AIMNet2Calculator:
         one structure, stacked ``(B, N, 3, N, 3)`` for a padded batch. A
         structure made only of padding returns zeros, whatever its charge.
         This differs from an explicit ``(B, N, M)`` ``nbmat`` (mode 2), whose
-        Hessians cover the real atoms only.
+        Hessians cover the real atoms only. A flat ``(rows, M)`` ``nbmat``
+        (mode 1) reserves its final row for a dummy atom, and every earlier
+        row must be a real atom; any other layout raises ``ValueError``.
+
+        NaN or infinite coordinates of a real atom, or such a ``cell``, raise
+        ``ValueError``, whatever ``validate_species`` is. The one exception is
+        a call replayed as a captured CUDA graph (``cuda_graph=True``): there
+        the energy, forces and charges of the affected structure are ``nan``.
+        The dense graph engine makes no host read per replay, and both graph
+        engines return ``nan``, so that a replay behaves the same whichever
+        engine a layout uses. A non-finite ``charge`` gives ``nan`` results on
+        every path.
         """
         graphs = getattr(self, "_cuda_graph", None)
         if graphs is not None:
@@ -1218,6 +1297,7 @@ class AIMNet2Calculator:
                 out = graphs.eval(data, forces=forces, validate_species=validate_species)
                 if out is not None:
                     return out
+        self._validate_finite(data)
         # Species validation — opt-out via validate_species=False.
         if validate_species:
             self._validate_species_and_charge(data)
@@ -1389,25 +1469,53 @@ class AIMNet2Calculator:
             if not bool((real_per_system > 0).all()):
                 raise ValueError("Each mol_idx system must contain a real atom")
         if nbmat is not None and nbmat.ndim == 2:
-            # The model treats the final nbmat row as its dummy atom, whatever
-            # the caller's numbers say. Accept only layouts where every earlier
-            # row is a real atom: either the calculator appends the dummy
-            # (atoms == rows - 1) or the caller supplies it as a final zero.
             if coord.ndim != 2:
                 raise ValueError("Explicit mode-1 neighbors need flat (N, 3) coordinates; use a (B, N, M) nbmat")
-            rows, n_atoms = nbmat.shape[0], numbers.numel()
-            if n_atoms == rows - 1:
-                aligned_dummy = all_real
-            elif n_atoms == rows:
-                aligned_dummy = bool(mask[:-1].all() & ~mask[-1])
-            else:
-                aligned_dummy = False
-            if not aligned_dummy:
-                raise ValueError(
-                    "Explicit mode-1 neighbors must list every real atom before one final dummy row; "
-                    f"got {n_atoms} atoms ({int(mask.sum())} real) for {rows} nbmat rows"
-                )
+            self._check_mode1_rows(numbers, nbmat.shape[0])
         return mask, all_real
+
+    @staticmethod
+    def _check_mode1_rows(numbers: Tensor, rows: int) -> None:
+        """Raise unless flat ``numbers`` fit a caller's ``nbmat`` of ``rows`` rows (costs a D2H sync).
+
+        The model treats the final row as its dummy atom, whatever the
+        caller's numbers say, and every earlier row as a real atom.
+        """
+        mask = numbers > 0
+        n_atoms = numbers.numel()
+        if n_atoms == rows - 1:  # the calculator appends the dummy
+            aligned = mask.all()
+        elif n_atoms == rows and rows > 0:  # the caller supplies it
+            aligned = mask[:-1].all() & ~mask[-1]
+        else:
+            aligned = None
+        if aligned is None or not bool(aligned):
+            raise ValueError(
+                "Explicit mode-1 neighbors must list every real atom before one final dummy row; "
+                f"got {n_atoms} atoms ({int(mask.sum())} real) for {rows} nbmat rows"
+            )
+
+    def _validate_mode1_rows(self, raw_numbers: Any, data: dict[str, Tensor]) -> None:
+        """:meth:`_check_mode1_rows` for ``eval``, once per unchanged CUDA ``raw_numbers`` tensor and row count.
+
+        The lists index the caller's rows, so padding cannot be packed away as
+        it is when the calculator builds the lists. ``data`` is the flattened
+        input; a rectangular batch counts all its rows.
+
+        Only a CUDA tensor is remembered, to save the host read. Mutations of
+        it through ``.data``, raw pointers, or external kernels can bypass its
+        version counter and are not detected. CPU input is checked on every
+        call, because an edit through a shared numpy array bypasses it too.
+        """
+        rows = data["nbmat"].shape[0]
+        on_cuda = isinstance(raw_numbers, Tensor) and raw_numbers.is_cuda
+        key = self._numbers_validation_key(raw_numbers) if on_cuda else None
+        cached = self._mode1_rows_cache
+        if cached is not None and cached[0] == key and cached[1]() is raw_numbers and cached[2] == rows:
+            return
+        self._check_mode1_rows(data["numbers"], rows)
+        if key is not None:
+            self._mode1_rows_cache = (key, weakref.ref(raw_numbers), rows)
 
     @staticmethod
     def _align_features(
@@ -1656,6 +1764,8 @@ class AIMNet2Calculator:
         nbops.validate_mode2_input(data)
         nbops.mark_mode2_validated(data)
         data = self.mol_flatten(data, hessian=hessian)
+        if not features_only and caller_had_nbmat and data["nbmat"].ndim == 2 and data["coord"].ndim == 2:
+            self._validate_mode1_rows(raw_data["numbers"], data)
         if not features_only and data.get("cell") is not None and self._coulomb_method == "simple":
             warnings.warn(
                 "Switching to DSF Coulomb for PBC for this evaluation; "
@@ -2821,6 +2931,7 @@ class AIMNet2Calculator:
                 DeprecationWarning,
                 stacklevel=2,
             )
+        self._validate_finite(data)
         # Same species/charge validation contract as `eval` (opt-out via
         # validate_species=False); otherwise unsupported elements / charged
         # systems would yield undefined output silently.

@@ -105,7 +105,7 @@ nbmat_global = nbops.convert_mode2_local_to_global(
 
 The helper does not reorder slots. If exclusions are interleaved, the producer must repack both the neighbor matrix and its aligned shifts together; moving indices alone would assign the wrong periodic image. This is an intentional API break for callers that previously supplied local 3D mode-2 indices.
 
-Mode-2 input is validated before any neighbor tensor is narrowed or handed to a kernel: index bounds, per-system ownership, packed sentinel tails, shift alignment, finite coordinates, and the dummy-row layout. A plain evaluation validates once: the calculator validates its converted batch and marks it so the model's `prepare_input` does not repeat the work (the mark never reaches the caller's dict). A standalone model validates on every call. A Hessian request on a batch validates the batch once before splitting it and each subsystem once more in its own evaluation. Layout errors that need no tensor read (a wrong rank, dtype, or shape) raise `ValueError` in eager code; inside a `fullgraph=True` trace they surface as the compiler's error instead. Content errors depend on where they are detected: eager CPU raises `ValueError`; CUDA and any `torch.compile` trace queue a device-side assertion that raises `RuntimeError` without a host synchronization, and on CUDA the assertion poisons the context, so restart the CUDA process after a validation failure there. Partial or mixed periodicity is a content error and follows the same rule.
+Mode-2 input is validated before any neighbor tensor is narrowed or handed to a kernel: index bounds, per-system ownership, packed sentinel tails, shift alignment, finite coordinates, and the dummy-row layout. A plain evaluation validates once: the calculator validates its converted batch and marks it so the model's `prepare_input` does not repeat the work (the mark never reaches the caller's dict). A standalone model validates on every call. A Hessian request on a batch validates the batch once before splitting it and each subsystem once more in its own evaluation. Layout errors that need no tensor read (a wrong rank, dtype, or shape) raise `ValueError` in eager code; inside a `fullgraph=True` trace they surface as the compiler's error instead. Content errors depend on where they are detected: eager CPU raises `ValueError`; CUDA and any `torch.compile` trace queue a device-side assertion that raises `RuntimeError` without a host synchronization, and on CUDA the assertion poisons the context, so restart the CUDA process after a validation failure there. The calculator checks the coordinates of real atoms and the cell for [non-finite values](#non-finite-input) first and raises `ValueError` for those on CUDA too. Partial or mixed periodicity is a content error and follows the same rule.
 
 ### Changing Coulomb Methods
 
@@ -607,6 +607,10 @@ The calculator automatically converts:
 
 Any keys not listed in required/optional tables are ignored during input conversion.
 
+### Non-finite Input
+
+NaN or infinite coordinates raise `ValueError` in `eval`, its wrappers, and `hessian_vector_product`. Without the check such an atom would drop out of every neighbor list, and the energy and forces would be finite and wrong. The error names the atoms by their position in the input. The one exception is a call answered by [CUDA-graph replay](cuda_graph.md#non-finite-coordinates) (`cuda_graph=True`), which returns NaN energy, forces, and charges for the affected structure instead of raising. A non-finite `cell` raises as well. The check does not depend on `validate_species`. Zero-number padding may have any coordinates, as described below, and a structure made only of padding may have any cell of its own. `extract_features` is stricter and also refuses non-finite padding coordinates. A non-finite `charge` does not raise in `eval`: the energy, charges, and forces of that structure are `nan`, and in a batch those of other structures can be as well.
+
 ### Zero Padding
 
 Atoms with `numbers == 0` are padding, so structures of different sizes can share one `(B, N, 3)` batch. Padding is also accepted in a single `(N, 3)` structure and in flat `mol_idx` input. It may sit anywhere in a structure, in any amount and with any coordinates (including `NaN`), and it never affects the real atoms: a padded structure gives the same result as the structure alone, on CPU and CUDA, with or without a cell.
@@ -624,7 +628,7 @@ result["forces"]  # (2, 3, 3), zeros in the last row of the second structure
 - **A structure made only of padding** returns zero energy, stress, and per-atom outputs, whatever its `charge` entry and cell. This allows batches of a fixed size. Gradients with respect to its inputs are zero, also when no structure of the input has a real atom. Such structures are left out before the packed model call, so with `compile_model=True`, batches whose number of non-empty structures varies can compile additional graphs. Unless every structure shares one value, a structure made only of padding still needs its own entry in `charge`, `mult`, `cell`, and `pbc`.
 - **Flat `mol_idx` input:** padding rows may carry any valid system index. The number of systems is the largest index of any row plus one, so a system tagged only by padding rows keeps its place in the per-system outputs, and so does an index that no row uses (in a Hessian request its per-atom outputs are empty tensors; an Ewald or PME evaluation of unpadded input needs an atom for every index). A `mol_idx` of the wrong length, negative indices, real atoms that are not in ascending system order, and per-system inputs of the wrong length raise `ValueError`, with or without `hessian=True`.
 
-A caller-supplied `nbmat` follows its own contract instead. In [mode 2](#batched-sparse-neighbor-matrices-mode-2) the caller marks the padding, which must be a contiguous tail with finite coordinates, and the Hessian covers the real atoms only: `(R, 3, R, 3)` per system. In a flat (mode 1) `nbmat`, only the final row may be padding.
+A caller-supplied `nbmat` follows its own contract instead. In [mode 2](#batched-sparse-neighbor-matrices-mode-2) the caller marks the padding, which must be a contiguous tail with finite coordinates, and the Hessian covers the real atoms only: `(R, 3, R, 3)` per system. A flat (mode 1) `nbmat` has one row per atom plus a final row for a dummy atom. Pass either the `N` real atoms with `N + 1` rows, and the calculator adds the dummy atom, or `N + 1` atoms whose last one has `numbers == 0`. A zero-number atom in any other row, or lists without the dummy row, raise `ValueError`: the lists refer to the caller's rows, so padding cannot be dropped from them. Input on the CPU is checked on every call. A CUDA `numbers` tensor is checked again only after it changes; mutations through `.data`, raw pointers, or external kernels can bypass its version counter and are not detected, so pass a new tensor after such a change. A Hessian request for several `mol_idx` systems builds new lists for each system and so accepts padding anywhere.
 
 ### Autograd Graph Preservation
 
@@ -914,6 +918,8 @@ Their synthesized runtime metadata remains format version 1 and records `has_emb
 | `hessian_vector_product` with more than one structure (`B > 1` or a multi-system `mol_idx`) | `NotImplementedError` (`eval(..., hessian=True)` accepts both and evaluates each structure in turn) |
 | PME with nvalchemi-toolkit-ops < 0.4.1 | `RuntimeError` |
 | Negative, unsorted, or wrong-length `mol_idx` (without a caller-supplied `nbmat`) | `ValueError` |
+| NaN or infinite coordinates of a real atom, or a NaN or infinite `cell` | `ValueError` (a replayed CUDA graph returns NaN for the structure instead) |
+| Flat `nbmat` with a zero-number atom before the final row, or without a final dummy row | `ValueError` |
 | `charge`, `mult`, `cell`, or `pbc` with neither one entry nor one per system | `ValueError` |
 | Invalid Coulomb method | `ValueError` |
 | `needs_dispersion=True` without `d3_params` | `ValueError` |
@@ -1046,7 +1052,7 @@ result2 = calc(data, forces=False)  # Reuses cached lists
 **For custom workflows, provide nbmat explicitly:**
 
 ```python
-# Compute once
+# Compute once: one row per atom plus a final dummy row, unused entries = number of atoms
 nbmat, _, shifts = compute_neighbor_list(coords, cutoff=5.0)
 
 # Use many times

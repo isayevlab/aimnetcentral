@@ -35,6 +35,11 @@ Policy:
   (``contracts.py``) is checked on every call while the GPU replays; a changed model's result is discarded unread
   (the regular path answers). Detached views keep replaced parameter/buffer storage alive, while the address/size
   guard prevents replay after ``resize_`` reallocates a still-live storage;
+* a call that records a graph, or that is checked against the regular path, raises ``ValueError`` for NaN or infinite
+  coordinates before anything is recorded, as the regular path does. A plain replay does not raise: the graph itself
+  turns the energy, forces and charges of the affected structure into NaN (``_nonfinite.py``). The dense engine has no
+  host read per replay, which a check would add. The neighbor-list engine already reads its overflow flag, but returns
+  NaN too, so that a replay behaves the same whichever engine a layout uses;
 * a failure while building, checking or running an engine sends that layout back to the regular path (warned once);
   CUDA errors that leave the context unusable (illegal address, device-side assert, ...) are raised.
 
@@ -81,6 +86,7 @@ from .._graph_options import (
     external_stacklevel,
 )
 from ._capture import acquire_stream, compiled_forward_invalidates_graphs, release_stream
+from ._nonfinite import NonfiniteCoordinatesError
 from .contracts import ModelContract
 from .dense import GraphedEF, StaticDenseAIMNet2, check_dense_model
 from .sparse import AutoGraphedSparseEF, check_sparse_model
@@ -712,6 +718,8 @@ class CUDAGraphCache:
         if entry is None and (not self._model_supported() or self._count(key) < self.capture_after):
             return None  # unsupported model state, first sighting, or a layout kept on the regular path
         calc = self._calc
+        if entry is None:
+            calc._validate_finite(data)
         if validate_species and (entry is None or not entry.validated):
             calc._validate_species_and_charge(data)
         calc._maybe_warn_mult_ignored(data)
@@ -741,6 +749,9 @@ class CUDAGraphCache:
                     self._check(entry, x, data, forces, B, N)
                     if self._retained(entry) > self._budget():
                         failure = "RuntimeError: rebuilt sparse engine exceeds the cache memory budget"
+            except NonfiniteCoordinatesError:
+                calc._validate_finite(data)  # the usual error, which names the atoms
+                raise
             except Exception as exc:
                 failure = _failure(exc)
             if failure is not None:
@@ -804,6 +815,8 @@ class CUDAGraphCache:
         key = ("padded", cap, N, forces, settings)
         if entry is None and (not self._model_supported() or self._count(key) < self.capture_after):
             return None
+        if entry is None or B not in entry.rows:  # a capture, or the first reuse for this row count
+            calc._validate_finite(data)
         if validate_species:  # the species can change on every call
             calc._validate_species_and_charge(data)
         calc._maybe_warn_mult_ignored(data)

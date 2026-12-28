@@ -71,6 +71,16 @@ All of these conditions must hold:
 
 Outputs retain regular keys, shapes, dtypes, and device: energy is in **eV**, forces are in **eV/Å**, and charges are in **e**. Forces are the energy-derived `-∂E/∂R` values, not a separately fitted force model. FP32 operation ordering can change values at rounding level; bitwise equality is not promised.
 
+### Non-finite Coordinates
+
+**A replayed call does not raise for NaN or infinite coordinates. It returns NaN energy, forces, and charges for the affected structure.** The dense engine reads nothing back from the GPU per replay, and raising would add such a read. The neighbor-list engine already reads one value per replay (whether its neighbor capacity was exceeded), but it returns NaN too, so that a replay behaves the same whichever engine a layout uses. The captured graph marks the outputs itself. For finite coordinates the marking does not change any value.
+
+- In a batch only the structure with the non-finite coordinate turns into NaN, including its padding rows. The other structures keep their correct results. Padding atoms (`numbers == 0`) may have any coordinates.
+- Every other call of a `cuda_graph=True` calculator raises `ValueError`, like the regular path: the first call of a layout, a call that records a graph (also when a denser geometry makes the neighbor-list engine record its graph again), the first reuse of a graph for a smaller row count, and all requests that do not replay. No graph is recorded with non-finite coordinates.
+- A call with non-finite coordinates leaves the graph usable: the next valid call replays it.
+
+A loop that must stop on a broken geometry should therefore test the results it reads back, for example `math.isfinite(energy)`.
+
 ### Artifacts and Models
 
 Registry models and v2 `.pt` artifacts are eligible only if the loaded module satisfies the contract above. A `.pt` suffix alone does not establish compatibility. Legacy `.jpt` models, custom output heads, SR-repulsion heads, SiLU substitutions, and other custom forward implementations are **not** accelerated by this backend. They use the regular path if the existing loader and calculator support them; this change does not add compatibility to previously unsupported artifacts. In particular, `compile_model=True` remains unsupported for legacy `.jpt` files.

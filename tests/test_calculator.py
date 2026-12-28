@@ -1559,7 +1559,7 @@ class TestEdgeCases:
         assert torch.allclose(res_single["energy"], res_batch["energy"], atol=1e-6)
 
     def test_nan_handling_in_input(self):
-        """Test that NaN in input raises appropriate error or is handled."""
+        """A NaN coordinate raises instead of giving a finite, wrong energy."""
         calc = AIMNet2Calculator("aimnet2", nb_threshold=0)
 
         data = {
@@ -1572,14 +1572,8 @@ class TestEdgeCases:
             "charge": 0.0,
         }
 
-        # NaN input should either raise error or produce NaN output
-        try:
-            res = calc(data)
-            # If no error, output should contain NaN or Inf
-            assert not torch.isfinite(res["energy"]).all() or True
-        except (ValueError, RuntimeError):
-            # Expected behavior - calculator rejects NaN input
-            pass
+        with pytest.raises(ValueError, match=r"Coordinates must be finite; got NaN or infinity for atoms \[1\]"):
+            calc(data)
 
 
 class TestCutoffConfiguration:
