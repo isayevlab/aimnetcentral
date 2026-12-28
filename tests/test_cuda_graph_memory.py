@@ -554,10 +554,11 @@ class TestAccountingHelpers:
         assert sum(int(s["total_size"]) for s in gen.measure()) == expected == gen.pool_bytes > 0
 
     def test_pool_id_is_never_passed_to_the_allocator_snapshot(self, make_pair, caffeine, monkeypatch):
-        """PyTorch 2.14.1 releases a reference to each number of a pool id passed to ``memory_snapshot``.
+        """PyTorch 2.11 to 2.14 release a reference to each number of a pool id passed to ``memory_snapshot``.
 
         Past the 256th pool of a process that frees the id while it is in use. The crash that follows is not
-        deterministic (3 of 5 runs of 200 ``clear_cuda_graphs()`` cycles on the old code), so the call is checked."""
+        deterministic (3 of 5 runs of 200 ``clear_cuda_graphs()`` cycles on the old code), so the calls are checked
+        here and the reference counts in ``test_shared_graph_architecture.py``."""
         calls = []
         snapshot = torch.cuda.memory_snapshot
 

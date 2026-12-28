@@ -168,9 +168,15 @@ class _Generation:
         """The pool's segments from the allocator snapshot (capture / rebuild / diagnostic boundaries only).
 
         Reads the snapshot of all pools and keeps the segments of this one. The pool id is never passed to
-        ``torch.cuda.memory_snapshot``: PyTorch 2.14.1 releases one reference to each number of an id it is given.
-        Python never frees the integers up to 256, so nothing happened for the first 256 pools of a process; the id
-        of a later pool was freed while still in use, and a capture soon ended in a segmentation fault."""
+        ``torch.cuda.memory_snapshot``: PyTorch 2.11 to 2.14 release one reference to each number of an id they are
+        given (2.10 too, where this method never passed one; 2.15 does not). Python never frees the integers up to
+        256, so nothing happened for the first 256 pools of a process, counting those of other code; the id of a
+        later pool was freed while still in use, and the process could end in a segmentation fault in that call or
+        some time after it.
+
+        Without an id, the same PyTorch versions release references to ``0`` and ``False``. Python 3.12 and later
+        never free those. Python 3.11 would after about 200,000 calls (extrapolated from their reference counts in
+        a process that has imported this package), which is not reached at these boundaries."""
         if self.pool is None:
             self.pool_bytes = 0
             return []
