@@ -18,6 +18,7 @@ import pytest
 import torch
 
 from aimnet.calculators import AIMNet2Calculator
+from aimnet.calculators.cuda_graph import _capture as capture_module
 
 pytestmark = [pytest.mark.gpu, pytest.mark.weights]
 
@@ -637,12 +638,16 @@ others = []  # what the rest of the process allocates whenever memory was given 
 occupy = False
 
 
+def allocate_canaries():
+    others.extend(torch.full((WORKSPACE,), 7, dtype=torch.uint8, device="cuda") for _ in range(4))
+
+
 def empty_cache_and_occupy():
     # Without other allocations, the memory of a dropped graph often comes back to the same address, which hides that
     # another graph still uses it.
     empty_cache()
     if occupy:
-        others.extend(torch.full((WORKSPACE,), 7, dtype=torch.uint8, device="cuda") for _ in range(4))
+        allocate_canaries()
 
 
 torch.cuda.empty_cache = empty_cache_and_occupy
@@ -777,6 +782,13 @@ def fail_inside_a_capture():
     return replays(calc, layout(0), layout(2))
 
 
+def clear_all_workspaces():
+    calc = graphed(first, layout(0))
+    torch._C._cuda_clearCublasWorkspaces()  # as torch.compile does around each of its own recordings
+    allocate_canaries()
+    return replays(calc, layout(0))  # which first gives unused memory back to the device
+
+
 for scenario in scenarios:
     print(json.dumps({"scenario": scenario, **globals()[scenario]()}), flush=True)
 """
@@ -789,6 +801,7 @@ _SURVIVOR_SCENARIOS = {
         "delete_one_calculator",
         "reject_a_capture",
         "fail_inside_a_capture",
+        "clear_all_workspaces",
     ),
     "dense": (
         "clear_one_calculator",
@@ -796,8 +809,11 @@ _SURVIVOR_SCENARIOS = {
         "delete_one_calculator",
         "reject_a_capture",
         "fail_inside_a_capture",
+        "clear_all_workspaces",
     ),
 }
+# Torch 2.10 and 2.11 do not protect graphs from this one (see "Limits of this protection" in docs/cuda_graph.md).
+_UNPROTECTED = {"clear_all_workspaces"} if capture_module._workspaces_outlive_graphs(torch.__version__) else set()
 _survivor_reports: dict[str, tuple[dict, str]] = {}
 
 
@@ -806,9 +822,13 @@ _survivor_reports: dict[str, tuple[dict, str]] = {}
     ("engine", "scenario"), [(engine, name) for engine, names in _SURVIVOR_SCENARIOS.items() for name in names]
 )
 def test_dropping_a_graph_leaves_the_others_replayable(engine, scenario):
-    """However a graph is dropped, the graphs that stay replay correctly and touch no memory that is not theirs."""
+    """However a graph is dropped, or all cuBLAS workspaces of the process are cleared, the graphs that stay replay
+    correctly and touch no memory that is not theirs."""
+    if scenario in _UNPROTECTED:
+        pytest.skip("this PyTorch keeps the workspaces in the regular pool")
     if engine not in _survivor_reports:
-        child = _start_child(_SURVIVOR_CHILD, engine, *_SURVIVOR_SCENARIOS[engine])
+        names = [name for name in _SURVIVOR_SCENARIOS[engine] if name not in _UNPROTECTED]
+        child = _start_child(_SURVIVOR_CHILD, engine, *names)
         lines = [json.loads(line) for line in child.stdout.splitlines() if line.startswith("{")]
         assert Path(lines[0]["aimnet"]).is_relative_to(Path(__file__).resolve().parents[1])
         _survivor_reports[engine] = {line["scenario"]: line for line in lines[1:]}, child.stderr[-3000:]
