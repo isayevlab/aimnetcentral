@@ -31,6 +31,7 @@ try:
 except ImportError:  # pragma: no cover - exercised through optional-dependency tests
     _load_safetensors_file = None
 
+from aimnet.calculators._graph_options import external_stacklevel
 from aimnet.calculators.model_registry import (
     get_family_policy,
     get_registry_model_family,
@@ -46,6 +47,9 @@ from aimnet.models.artifact_validation import (
     validate_registry_v2_artifact,
 )
 from aimnet.models.base import ModelMetadata, assemble_v2_model
+
+# Organization of the released models; only its repositories get a family from their names.
+OFFICIAL_HF_ORG = "isayevlab"
 
 _HF_ROUTING_CONFIG_KEYS = frozenset({
     "config_schema_version",
@@ -316,6 +320,15 @@ def load_from_hf_repo(
         The loaded model with weights.
     metadata : ModelMetadata
         Model metadata dictionary.
+
+    Notes
+    -----
+    If the config of an ``isayevlab`` repository records no ``family``, the
+    metadata get the registry family that ``member_names``, ``family_name``,
+    or the repository name stands for; contradictory names raise
+    ``ValueError``. For any other repository, and for every local directory,
+    such names only give a warning. ``AIMNet2Calculator`` applies the defaults
+    of the family that the metadata name.
     """
     ensemble_member = _validate_ensemble_member(ensemble_member)
     policy = resolve_model_import_policy(model_import_paths, model_import_mode)
@@ -324,7 +337,7 @@ def load_from_hf_repo(
 
     config = _read_config(local_dir)
     validate_model_metadata(config)
-    _validated_member_names(config, ensemble_member)
+    member_names = _validated_member_names(config, ensemble_member)
 
     # Validate model_yaml imports before build_module().
     # Family-level configs (config_schema_version=1 uploaded to HF) may not
@@ -362,6 +375,7 @@ def load_from_hf_repo(
         )
         construction_policy = policy
         unexpected = "warn"
+    metadata["family"] = _resolve_family(config, member_names, metadata["family"], repo_id_or_path)
 
     # Resolve and read weights only after final metadata passes source-specific
     # structural or canonical validation.
@@ -508,6 +522,55 @@ def _declared_families(
         # Registry members listed next to unknown ones say nothing about the latter.
         return (found.pop() if None not in by_member else None), mentioned
     return by_name, mentioned
+
+
+def _resolve_family(
+    config: Mapping[str, Any], member_names: list[str] | None, recorded: str | None, source: str
+) -> str | None:
+    """Return the family for the metadata of a model whose artifact records ``recorded``.
+
+    Only the names in an official repository are trusted to tell the family.
+    Elsewhere the model may have been retrained, and then the defaults of the
+    family could be wrong, so such names only cause a warning.
+    """
+    is_local = Path(source).is_dir()  # also for a relative path like "isayevlab/aimnet2-pd"; see _resolve_repo
+    by_repo = _named_family(Path(source).absolute().name if is_local else source.rpartition("/")[2])
+    if not is_local and source.partition("/")[0] == OFFICIAL_HF_ORG:
+        by_config, mentioned = _declared_families(config, member_names, source)
+        family = by_config or by_repo
+        if family is not None:
+            # A recorded family decides over family_name, but it must agree with the repository name.
+            named = {family, *(mentioned if recorded is None else (recorded,)), *((by_repo,) if by_repo else ())}
+            if len(named) > 1:
+                raise ValueError(
+                    f"The name and the config.json of '{source}' stand for different model families {sorted(named)}. "
+                    "Refusing to load ambiguous energy scale."
+                )
+            return family
+    if not recorded:
+        names = [name for name in (*(member_names or ()), config.get("family_name")) if isinstance(name, str)]
+        found = dict.fromkeys(family for family in (*map(_named_family, names), by_repo) if family is not None)
+        if found:
+            _warn_family_defaults_not_applied(list(found), source)
+    return recorded
+
+
+def _warn_family_defaults_not_applied(families: list[str], source: str) -> None:
+    defaults = []
+    for family in families:
+        policy = get_family_policy(family)
+        if policy.posthoc_d3_params is not None:
+            defaults.append(f"DFT-D3 dispersion correction of '{family}'")
+        if policy.supports_charged_systems is not None:
+            defaults.append(f"supports_charged_systems={policy.supports_charged_systems} of '{family}'")
+    missing = f"family defaults ({', '.join(defaults)}) are not applied" if defaults else "the family is not set"
+    warnings.warn(
+        f"The name or the config.json of '{source}' suggests the model family {' or '.join(map(repr, families))}, "
+        f"but config.json does not record a family, so {missing}. If the model belongs to that family, add "
+        f'"family": "{families[0] if len(families) == 1 else "<family>"}" to config.json.',
+        UserWarning,
+        stacklevel=external_stacklevel(),
+    )
 
 
 def _snapshot_revision(local_dir: Path, requested_revision: str | None) -> str | None:

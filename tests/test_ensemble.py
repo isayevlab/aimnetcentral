@@ -902,6 +902,37 @@ def test_the_registry_has_a_family_with_rules():
 
 
 @pytest.fixture
+def official_hub(tmp_path, monkeypatch):
+    """A Hub whose ``isayevlab`` repository records no family; returns a function that sets its config."""
+    from aimnet.calculators import hf_hub
+
+    path = tmp_path / "snapshots" / ("a" * 40)
+    monkeypatch.setattr(hf_hub, "_snapshot_download", lambda **_: str(path))
+    return lambda **config: _write_repo(path, [1, 2], **config)
+
+
+@pytest.mark.hf
+@pytest.mark.parametrize("family", FAMILIES_WITH_RULES)
+@pytest.mark.parametrize("named", [False, True])
+def test_official_repo_follows_the_rules_of_its_family(official_hub, family, named):
+    members = get_family_policy(family).members[:2]
+    official_hub(**({"family_name": f"aimnet2-{family}", "member_names": list(members)} if named else {}))
+    ensemble = AIMNet2EnsembleCalculator(f"isayevlab/aimnet2-{family}", device="cpu")
+    policy = get_family_policy(family)
+    assert ensemble.metadata["family"] == family
+    assert ensemble.metadata["supports_charged_systems"] is policy.supports_charged_systems
+    assert ensemble.has_external_dftd3 == (policy.posthoc_d3_params is not None)
+
+
+@pytest.mark.hf
+def test_calculators_from_an_official_repo_can_be_listed(official_hub):
+    official_hub(family_name="aimnet2-pd")
+    repo = "isayevlab/aimnet2-pd"
+    built = [AIMNet2Calculator(repo, ensemble_member=i, device="cpu") for i in (0, 1)]
+    assert AIMNet2EnsembleCalculator(built).metadata["family"] == "pd"
+
+
+@pytest.fixture
 def moving_hub(tmp_path, monkeypatch):
     """A Hub whose main branch advances to other weights every time it is resolved."""
     from aimnet.calculators import hf_hub

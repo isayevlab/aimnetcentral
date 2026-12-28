@@ -89,9 +89,10 @@ class AIMNet2EnsembleCalculator:
         apart, because they are fitted separately for each member. Unknown
         members are therefore refused by default. Pass True only if you know
         that all members were trained on the same reference data. Members of
-        different known families are always refused, and so is a Hugging Face
-        config that names a family with rules of its own (such as ``rxn``)
-        without recording it as ``family``. Default is False.
+        different known families are always refused, and so is a local
+        directory or a Hugging Face repo outside the ``isayevlab``
+        organization whose config names a family with rules of its own (such
+        as ``rxn``) without recording it as ``family``. Default is False.
     **calculator_kwargs
         Passed to every ``AIMNet2Calculator`` that is built here, for example
         ``nb_threshold`` or ``revision``. Neither these nor ``device`` are
@@ -470,7 +471,7 @@ def _describe(model: Any, index: int) -> _Member:
         raise ValueError(
             f"Member {index} is '{model}': {missing}a Hugging Face repo or directory, which can hold several models. "
             f"Pass models='{model}' with members=[...], or list calculators built with ensemble_member=<index>; "
-            "these need allow_unknown_family=True when the repo does not record a family."
+            "these need allow_unknown_family=True when their metadata do not name a family."
         )
     raise ValueError(f"Member {index}: '{model}' is neither a registry model nor an existing file.")
 
@@ -606,7 +607,8 @@ def _recorded_family(calc: AIMNet2Calculator) -> str | None:
 def _built_family(calc: AIMNet2Calculator, spec: _Member) -> str | None:
     """Family of a built member, after checking that the member follows the rules of that family."""
     recorded = _recorded_family(calc)
-    # The calculator applies the rules of a family only if the metadata record its exact tag.
+    # The calculator applies the rules of a family only if the metadata record its exact tag, which the loader adds
+    # for the repositories of the official organization.
     for family in spec.mentioned_families:
         policy = dataclasses.replace(get_family_policy(family), family=None, members=())
         if family != recorded and policy != FamilyPolicy():

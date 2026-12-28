@@ -113,12 +113,22 @@ ensemble_3.safetensors      # weights for member 3
 | `implemented_species` | no | List of supported atomic numbers |
 | `has_embedded_lr` | no | Whether long-range behavior is embedded |
 | `has_embedded_d3ts` | no | Whether D3TS dispersion is embedded |
-| `family` | no | Released model family tag |
+| `family` | no | Registry family tag, such as `"rxn"`; see [Model family](#model-family) |
 | `supports_charged_systems` | no | Whether charged systems are supported |
 
 _For complete configs, `cutoff` is required. The loader validates the selected ensemble index, YAML imports, metadata schema, and intrinsic model consistency before resolving weights. For `coulomb_mode="sr_embedded"`, omitted `coulomb_sr_rc` or `coulomb_sr_envelope` can be derived from exactly one distinct complete `SRCoulomb` parameter pair in `model_yaml`; conflicting or ambiguous values are rejected._
 
 _If `model_yaml` is absent, the loader falls back through the official registry using `member_names` or the registered family members. The digest-verified registry YAML and metadata are authoritative and receive canonical validation. Family-level HF fields are used only for routing; any repeated artifact metadata must exactly match the registry value. A warning is issued for this fallback._
+
+### Model family
+
+The calculator reports the family in `calc.metadata["family"]` and applies the defaults of that family. For `rxn` these are the post-hoc DFT-D3 correction and the restriction to neutral systems; the other families have none.
+
+- **`family` is recorded in `config.json`:** the calculator uses it. Record the exact tag, for example `"family": "rxn"`.
+- **`isayevlab` repositories without a `family` field:** the family is taken from `member_names`, `family_name`, or the repository name, so the result is the same as for the registry model. This also holds for old revisions. Contradictory names raise `ValueError`.
+- **Other repositories, and all local directories, without a `family` field:** the model loads with `family=None` and without family defaults. If the names in `config.json`, or the name of the repository or directory, stand for a registry family, for example `someone/aimnet2-rxn`, a warning says which defaults are missing. AIMNet does not apply them by itself, because a retrained model may not need them. A downloaded copy of an `isayevlab` repository is a local directory, too.
+
+Only names that the registry knows are recognized: a family tag, a model name or alias, or `aimnet2-<tag>`. A name such as `aimnet2-rxn-finetuned` gives no family and no warning.
 
 !!! note "Custom architectures"
 
