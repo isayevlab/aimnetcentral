@@ -15,7 +15,7 @@ from torch import nn
 
 from aimnet.calculators.neighbor_buffers import ReusableNeighborMatrix
 
-from ._capture import warm_up
+from ._capture import capture, warm_up
 
 
 def _round16(n):
@@ -130,7 +130,7 @@ class GraphedSparseEF:
         self.x = coord_example.detach().clone()
         stream = warm_up(fn, self.x, warmup)  # as GraphedEF (dense.py)
         self.g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.g, pool=pool, stream=stream):
+        with capture(self, pool, stream):
             self.e, self.f, self.q, self.overflow = fn(self.x)
 
     def launch(self, coord):
