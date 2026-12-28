@@ -18,7 +18,7 @@ from typing import Literal
 import torch
 from torch import Tensor, nn
 
-from aimnet.modules import AtomicShift, Dipole
+from aimnet.modules import D3TS, AtomicShift, Dipole
 
 
 def named_children_rec(module: nn.Module) -> Iterator[tuple[str, nn.Module]]:
@@ -251,7 +251,9 @@ def has_embedded_tabulated_dftd3(model: nn.Module) -> bool:
 def has_d3ts(model: nn.Module) -> bool:
     """Check if model has D3TS module (learned dispersion parameters).
 
-    D3TS uses learned parameters from the NN and must stay embedded.
+    D3TS uses learned parameters from the NN and must stay embedded. It is found
+    by class under any name, and by the name ``d3ts`` in TorchScript models,
+    whose submodules are not ``D3TS`` instances.
 
     Parameters
     ----------
@@ -263,7 +265,7 @@ def has_d3ts(model: nn.Module) -> bool:
     bool
         True if D3TS module is found.
     """
-    return any(name == "d3ts" for name, _ in named_children_rec(model))
+    return any(name == "d3ts" or isinstance(module, D3TS) for name, module in named_children_rec(model))
 
 
 def has_lrcoulomb(model: nn.Module) -> bool:

@@ -181,3 +181,49 @@ def test_export_does_not_drop_dispersion_that_the_yaml_omits(tmp_path):
 def test_export_does_not_drop_a_d3ts_called_d3bj(tmp_path, yaml_outputs):
     result, out, _ = _export(tmp_path, {**BASE, "d3bj": D3TS}, {**BASE, **yaml_outputs})
     _assert_refused(result, out, "Not in the model: ['outputs.d3bj.r4r2']")
+
+
+@pytest.mark.parametrize("cell", [None, 24.0], ids=["open", "periodic"])
+@pytest.mark.parametrize("coulomb", [{"lrcoulomb": LRCOULOMB}, {}], ids=["coulomb", "no_coulomb"])
+def test_undeclared_d3ts_is_evaluated_like_a_declared_one(tmp_path, coulomb, cell):
+    """Earlier exports did not declare a D3TS under a name other than those reserved for dispersion."""
+    disp_mlp = _output("disp_param")
+    disp_mlp["kwargs"]["n_out"] = 2
+    reference = {"ref_c6": {1: 2.0, 6: 30.0}, "ref_alpha": {1: 4.0, 6: 12.0}}
+    trained = {
+        **BASE,
+        "disp_mlp": disp_mlp,
+        "c6_alpha": {"class": "aimnet.modules.lr.DispParam", "kwargs": reference},
+        "disp": D3TS,
+        **coulomb,
+    }
+    result, declared, _ = _export(tmp_path, trained)
+    assert result.exit_code == 0, result.output
+    artifact = torch.load(declared, weights_only=True)
+    assert artifact["has_embedded_d3ts"] is True
+    undeclared = tmp_path / "undeclared.pt"
+    # Without Coulomb, the earlier exporters recorded no embedded long-range module at all.
+    torch.save({**artifact, "has_embedded_d3ts": False, "has_embedded_lr": bool(coulomb)}, undeclared)
+
+    # Two fragments 11 A apart: inside the 15 A dispersion list, beyond the Ewald real-space list.
+    fragment = torch.tensor([[0.0, 0.0, 0.0], [1.1, 0.0, 0.0], [-0.4, 1.0, 0.0]]) + 1.0
+    data = {"coord": torch.cat([fragment, fragment + torch.tensor([11.0, 0.0, 0.0])]), "numbers": [6, 1, 1] * 2}
+    data["charge"] = 0.0
+    if cell is not None:
+        data["cell"] = cell * torch.eye(3)
+    energies = []
+    for path in (declared, undeclared):
+        calc = AIMNet2Calculator(str(path), device="cpu")
+        assert calc.lr
+        assert calc.cutoff_lr == (float("inf") if coulomb else 15.0)
+        if cell is not None and coulomb:
+            calc.set_lrcoulomb_method("ewald")
+        energies.append(calc(dict(data))["energy"].item())
+    assert energies[1] == pytest.approx(energies[0], rel=0, abs=1e-9)
+
+
+@pytest.mark.parametrize("name", ["d3bj", "disp"])
+def test_calculator_of_a_raw_model_builds_a_list_for_d3ts(name):
+    calc = AIMNet2Calculator(build_module(_config({**BASE, name: D3TS})), device="cpu")
+    assert calc.lr
+    assert calc.cutoff_lr == 15.0

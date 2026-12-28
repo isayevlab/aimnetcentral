@@ -354,7 +354,8 @@ def _validate_d3ts_metadata_consistency(model_config: Mapping[str, Any], metadat
 
     Artifacts written before the flag existed may hold D3TS under another output
     name than ``d3ts`` without declaring it, which was never checked. They are
-    refused only if they also ask for external dispersion.
+    refused only if they also ask for external dispersion: the calculator finds
+    the module in the model and sizes its neighbor list without the flag.
     """
     yaml_has_d3ts = has_d3ts_in_config(model_config)
     declared_has_d3ts = bool(metadata.get("has_embedded_d3ts", False))
