@@ -351,9 +351,20 @@ def _validate_d3ts_metadata_consistency(model_config: Mapping[str, Any], metadat
     ``needs_dispersion: true``) would pass and silently double-count
     dispersion; the converse mislabeling silently loses dispersion entirely.
     This compares the YAML-derived truth directly against the declared flag.
+
+    Artifacts written before the flag existed may hold D3TS under another output
+    name than ``d3ts`` without declaring it, which was never checked. They are
+    refused only if they also ask for external dispersion.
     """
     yaml_has_d3ts = has_d3ts_in_config(model_config)
     declared_has_d3ts = bool(metadata.get("has_embedded_d3ts", False))
+    if yaml_has_d3ts and not declared_has_d3ts and "d3ts" not in model_config["kwargs"]["outputs"]:
+        if metadata.get("needs_dispersion", False):
+            raise ValueError(
+                "model metadata requests external dispersion (needs_dispersion=True), but model_yaml "
+                "embeds a D3TS module, so dispersion would be counted twice."
+            )
+        return
     if yaml_has_d3ts != declared_has_d3ts:
         raise ValueError(
             f"model metadata field 'has_embedded_d3ts' ({declared_has_d3ts}) disagrees with "

@@ -179,7 +179,7 @@ The envelope function defines how the SR interaction decays at the cutoff:
 
 ### External DFTD3 (`needs_dispersion=True`)
 
-- DFTD3/D3BJ module removed from model during export
+- DFTD3/D3BJ module removed from model during export, whatever its output is called
 - D3 parameters (`s6`, `s8`, `a1`, `a2`) stored in `d3_params` metadata
 - Calculator creates external DFTD3 module
 - Cutoff can be configured via `set_dftd3_cutoff()` for external DFTD3 only
@@ -188,9 +188,11 @@ The envelope function defines how the SR interaction decays at the cutoff:
 
 ### Embedded D3TS
 
-- D3TS (learned parameters) remains embedded in model
-- `needs_dispersion=False` for D3TS models
+- D3TS (learned parameters) remains embedded in model, whatever its output is called
+- `needs_dispersion=False` and `has_embedded_d3ts=True` for D3TS models
 - Cannot be modified at runtime
+
+Export and conversion refuse a model that has both kinds of dispersion, which would count it twice, or more than one DFTD3/D3BJ output.
 
 ### No Dispersion
 
@@ -290,8 +292,7 @@ aimnet convert model.jpt config.yaml model_v2.pt
 | Legacy                | New                         |
 | --------------------- | --------------------------- |
 | `outputs.lrcoulomb.*` | Removed                     |
-| `outputs.dftd3.*`     | Removed                     |
-| `outputs.d3bj.*`      | Removed                     |
+| `DFTD3`/`D3BJ` output | Removed                     |
 | (none)                | `outputs.srcoulomb.*` added |
 | `outputs.<index>.*`   | `outputs.<YAML name>.*`     |
 | `impemented_species`  | Removed (sic)               |
@@ -319,7 +320,7 @@ Some legacy archives, such as AQuaRef, store their outputs as a list, so the wei
 
 Only what the archive exposes can be checked. If it does not expose a setting, the converter gives a warning that names the setting, and the value is used without a check. If the warning names a D3 parameter (`s6`, `s8`, `a1` or `a2`), check `d3_params` in the metadata, because a default may have been recorded. Settings that only the archive has are not reported, and the `envelope` of `LRCoulomb` is not checked: the converter always uses `exp`. Values stored as weights or buffers, such as the `rc` of `SRRep`, come from the archive, and so do the Coulomb cutoff and the D3 parameters in the metadata.
 
-For archives with named outputs, only the names and shapes of the weights are checked. Differences in classes and settings are not detected, so compare energies as described in [Validate Conversion](#3-validate-conversion).
+For archives with named outputs, only the names and shapes of the weights are checked, and that a dispersion output is tabulated or learned in both the archive and the YAML. Other differences in classes and settings are not detected, so compare energies as described in [Validate Conversion](#3-validate-conversion).
 
 ## Loading Models
 

@@ -19,7 +19,7 @@ from torch import Tensor, nn
 
 from aimnet.config import build_module
 from aimnet.models.base import load_model
-from aimnet.models.utils import load_v1_model, validate_state_dict_keys
+from aimnet.models.utils import extract_d3_params, load_v1_model, validate_state_dict_keys
 
 
 def _output(key_out="energy", **mlp):
@@ -214,16 +214,77 @@ def test_indexed_d3bj_class_is_accepted_as_dftd3(tmp_path):
     assert metadata["d3_params"]["s8"] == pytest.approx(0.25)
 
 
+@pytest.mark.parametrize("indexed", [False, True])
 @pytest.mark.parametrize("name", ["dftd3", "d3bj", "d3ts"])
-def test_indexed_d3ts_stays_embedded(tmp_path, name):
+def test_d3ts_stays_embedded(tmp_path, name, indexed):
     outputs = {**BASE, "disp_mlp": {**_output("disp_param")}, "c6_alpha": DISP_PARAM, name: D3TS}
-    archive, weights = _write_archive(tmp_path, outputs, indexed=True)
+    archive, weights = _write_archive(tmp_path, outputs, indexed=indexed)
     yaml_outputs = {**outputs, "c6_alpha": {"class": "aimnet.modules.lr.DispParam"}}
     _, metadata, out = _convert(tmp_path, archive, yaml_outputs)
     _assert_weights(out, weights)
     assert metadata["needs_dispersion"] is False
+    assert metadata["d3_params"] is None
     assert metadata["has_embedded_d3ts"] is True
     assert metadata["has_embedded_lr"] is True
+    model, _ = load_model(str(out))
+    assert type(model.outputs.get_submodule(name)).__name__ == "D3TS"
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("name", ["dftd3", "d3bj"])
+def test_tabulated_dispersion_is_externalized(tmp_path, name, indexed):
+    outputs = {**BASE, name: DFTD3}
+    archive, weights = _write_archive(tmp_path, outputs, indexed=indexed)
+    _, metadata, out = _convert(tmp_path, archive, outputs)
+    _assert_weights(out, {k: v for k, v in weights.items() if not k.startswith(f"outputs.{name}.")})
+    assert metadata["needs_dispersion"] is True
+    assert metadata["d3_params"] == pytest.approx({"s8": 0.25, "a1": 0.35, "a2": 4.5, "s6": 0.9})
+    assert metadata["has_embedded_d3ts"] is False
+    load_model(str(out))
+
+
+def test_dispersion_kind_does_not_depend_on_the_output_name(tmp_path):
+    # Only an archive with named outputs can use names outside the reserved ones.
+    archive, _ = _write_archive(tmp_path, {**BASE, "disp": DFTD3}, indexed=False)
+    _, metadata, out = _convert(tmp_path, archive, {**BASE, "disp": DFTD3})
+    assert (metadata["needs_dispersion"], metadata["has_embedded_d3ts"]) == (True, False)
+    assert not any(k.startswith("outputs.disp.") for k in torch.load(out, weights_only=True)["state_dict"])
+
+    archive, _ = _write_archive(tmp_path, {**BASE, "disp": D3TS}, indexed=False)
+    _, metadata, out = _convert(tmp_path, archive, {**BASE, "disp": D3TS})
+    assert (metadata["needs_dispersion"], metadata["has_embedded_d3ts"]) == (False, True)
+    load_model(str(out))
+
+
+@pytest.mark.parametrize(
+    ("archive_outputs", "yaml_outputs", "error", "match"),
+    [
+        ({"d3bj": D3TS}, {"d3bj": DFTD3}, ValueError, "'d3bj' is a learned dispersion module in the model"),
+        ({"d3bj": DFTD3}, {"d3bj": D3TS}, ValueError, "'d3bj' is a tabulated dispersion module in the model"),
+        # The parameters of D3TS must not be recorded as those of a tabulated DFT-D3.
+        ({"d3bj": D3TS}, {}, RuntimeError, r"Not in the model: \['outputs.d3bj.r4r2'\]"),
+        ({"dftd3": DFTD3, "d3bj": D3TS}, {}, ValueError, "leads to double dispersion correction"),
+    ],
+    ids=["learned_as_tabulated", "tabulated_as_learned", "learned_omitted", "both_omitted"],
+)
+def test_named_archive_and_yaml_must_agree_on_dispersion(tmp_path, archive_outputs, yaml_outputs, error, match):
+    archive, _ = _write_archive(tmp_path, {**BASE, **archive_outputs}, indexed=False)
+    with pytest.raises(error, match=match):
+        _convert(tmp_path, archive, {**BASE, **yaml_outputs})
+    assert not (tmp_path / "converted.pt").exists()
+
+
+def test_class_name_d3bj_of_a_learned_module_is_resolved_by_its_buffers(tmp_path):
+    # Archives exist in which D3BJ is the learned module: it has no C6 reference table.
+    outputs = {**BASE, "d3bj": D3TS}
+    archive, _ = _write_archive(tmp_path, outputs, indexed=False, class_names={"d3bj": "D3BJ"})
+    assert extract_d3_params(torch.jit.load(str(archive))) is None
+    _, metadata, _ = _convert(tmp_path, archive, outputs)
+    assert (metadata["needs_dispersion"], metadata["has_embedded_d3ts"]) == (False, True)
+
+    archive, _ = _write_archive(tmp_path, {**BASE, "d3bj": DFTD3}, indexed=False, class_names={"d3bj": "D3BJ"})
+    _, metadata, _ = _convert(tmp_path, archive, BASE)
+    assert metadata["d3_params"]["s8"] == pytest.approx(0.25)
 
 
 def test_indexed_atomic_shift_keeps_float64_under_any_name(tmp_path):
@@ -398,22 +459,31 @@ def test_settings_the_archive_does_not_expose_give_a_warning(tmp_path, name, spe
     assert _unchecked_settings(caught) == [f"outputs.{name}.{key}" for key in hidden]
 
 
+@pytest.mark.parametrize("indexed", [False, True])
 @pytest.mark.parametrize(
     ("tabulated", "learned", "class_names"),
-    [("dftd3", "d3bj", None), ("d3bj", "dftd3", None), ("dftd3", "d3ts", None), ("dftd3", "d3bj", {"dftd3": "D3BJ"})],
+    [
+        ("dftd3", "d3bj", None),
+        ("d3bj", "dftd3", None),
+        ("dftd3", "d3ts", None),
+        ("d3bj", "d3ts", None),
+        ("dftd3", "d3bj", {"dftd3": "D3BJ"}),
+        ("dftd3", "disp", None),
+    ],
 )
-def test_indexed_archive_with_tabulated_and_learned_dispersion_raises(tmp_path, tabulated, learned, class_names):
+def test_archive_with_tabulated_and_learned_dispersion_raises(tmp_path, tabulated, learned, class_names, indexed):
     outputs = {**BASE, tabulated: DFTD3, learned: D3TS}
-    archive, _ = _write_archive(tmp_path, outputs, indexed=True, class_names=class_names)
+    archive, _ = _write_archive(tmp_path, outputs, indexed=indexed, class_names=class_names)
     with pytest.raises(ValueError, match="leads to double dispersion correction"):
         _convert(tmp_path, archive, outputs)
     assert not (tmp_path / "converted.pt").exists()
 
 
-def test_indexed_archive_with_two_tabulated_dispersion_outputs_raises(tmp_path):
+@pytest.mark.parametrize("indexed", [False, True])
+def test_archive_with_two_tabulated_dispersion_outputs_raises(tmp_path, indexed):
     # Only one set of D3 parameters fits in the metadata; the second term would vanish silently.
     outputs = {**BASE, "dftd3": DFTD3, "d3bj": _module("DFTD3", s8=1.5, a1=0.4, a2=5.0, s6=1.0)}
-    archive, _ = _write_archive(tmp_path, outputs, indexed=True)
+    archive, _ = _write_archive(tmp_path, outputs, indexed=indexed)
     with pytest.raises(ValueError, match="2 tabulated dispersion"):
         _convert(tmp_path, archive, outputs)
     assert not (tmp_path / "converted.pt").exists()

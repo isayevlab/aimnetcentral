@@ -330,13 +330,10 @@ kwargs:
       class: custom.D3TS
 """
     # The mocked core_config below stands in for what strip_lr_modules_from_yaml
-    # actually returns: a "d3ts"-keyed output entry passes through unchanged
-    # (aimnet/models/utils.py's rebuild-outputs loop only special-cases
-    # "lrcoulomb"/"dftd3"/"d3bj"). It must keep a D3TS entry -- using the
+    # actually returns: a D3TS output passes through unchanged. It uses the
     # allowlisted class spelling, since the real exported model_yaml goes
-    # through the artifact-validation import policy -- so this stays
-    # consistent with the has_embedded_d3ts flag the export computes from the
-    # original (unmocked) model_config above.
+    # through the artifact-validation import policy. The export computes the
+    # has_embedded_d3ts flag from this config.
     core_config = {
         "class": "aimnet.modules.AtomicSum",
         "kwargs": {

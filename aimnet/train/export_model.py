@@ -39,7 +39,7 @@ from aimnet.models.artifact_validation import (
     validate_model_yaml,
     validate_v2_artifact_with_policy,
 )
-from aimnet.models.utils import strip_lr_modules_from_yaml, validate_state_dict_keys
+from aimnet.models.utils import has_d3ts_in_config, strip_lr_modules_from_yaml, validate_state_dict_keys
 
 
 def load_sae(sae_file: str) -> dict[int, float]:
@@ -244,18 +244,9 @@ def export_model(
     # Set model to eval mode
     core_model.eval()
 
-    # Detect if model has any embedded LR modules that need nbmat_lr
-    outputs = model_config.get("kwargs", {}).get("outputs", {})
-    has_embedded_lr = False
-
-    # Check for embedded D3TS (uses NN-predicted C6/alpha, must stay embedded)
-    has_d3ts = any("D3TS" in outputs.get(k, {}).get("class", "") for k in ["dftd3", "d3bj", "d3ts"])
-    if has_d3ts:
-        has_embedded_lr = True
-
-    # Check for embedded SRCoulomb (model had LRCoulomb before conversion)
-    if coulomb_mode == "sr_embedded":
-        has_embedded_lr = True
+    # Embedded LR modules need nbmat_lr: D3TS, or SRCoulomb if the model had LRCoulomb
+    has_d3ts = has_d3ts_in_config(core_config)
+    has_embedded_lr = has_d3ts or coulomb_mode == "sr_embedded"
 
     # Create new format dict
     new_format = {
