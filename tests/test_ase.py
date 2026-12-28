@@ -685,3 +685,87 @@ def test_aimnet2ase_propagates_validate_species(monkeypatch):
     calc2 = AIMNet2ASE("aimnet2", validate_species=False)
     atoms.calc = calc2
     _ = atoms.get_potential_energy()
+
+
+@pytest.mark.ase
+def test_aimnet2ase_set_charge_invalidates_cached_results():
+    """Calling AIMNet2ASE.set_charge() must clear cached results so subsequent
+    property queries recalculate with the new charge (issue #191)."""
+    ase = pytest.importorskip("ase", reason="ASE not installed")
+
+    from aimnet.calculators import AIMNet2ASE, AIMNet2Calculator
+
+    atoms = ase.Atoms("OH2", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]])
+    atoms.calc = AIMNet2ASE(AIMNet2Calculator("aimnet2", device="cpu"))
+
+    e0 = atoms.get_potential_energy()
+    f0 = atoms.get_forces().copy()
+
+    atoms.calc.set_charge(1)
+    assert atoms.calc.results == {}
+    e1 = atoms.get_potential_energy()
+    f1 = atoms.get_forces().copy()
+
+    atoms.calc.reset()
+    e1_fresh = atoms.get_potential_energy()
+    f1_fresh = atoms.get_forces().copy()
+
+    assert not np.isclose(e1, e0, atol=1e-2)
+    assert np.isclose(e1, e1_fresh, atol=1e-6)
+    np.testing.assert_allclose(f1, f1_fresh, atol=1e-6)
+    assert not np.allclose(f1, f0, atol=1e-3)
+
+
+@pytest.mark.ase
+def test_aimnet2ase_set_mult_invalidates_cached_results():
+    """Calling AIMNet2ASE.set_mult() must clear cached results so subsequent
+    property queries recalculate with the new multiplicity (issue #191)."""
+    ase = pytest.importorskip("ase", reason="ASE not installed")
+
+    from aimnet.calculators.aimnet2ase import AIMNet2ASE
+
+    class _DummyNSECalc:
+        device = torch.device("cpu")
+        is_nse = True
+        keys_in = {"coord": torch.float32}
+        implemented_species = [1, 8]
+
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, data, forces=False, stress=False, hessian=False, validate_species=True):
+            charge = float(data["charge"].item())
+            mult = float(data["mult"].item())
+            self.calls.append((charge, mult))
+            n = int(data["numbers"].shape[0])
+            energy = torch.tensor(-10.0 * mult - charge, dtype=torch.float32)
+            out = {
+                "energy": energy,
+                "charges": torch.full((n,), charge / n, dtype=torch.float32),
+                "spin_charges": torch.full((n,), (mult - 1.0) / n, dtype=torch.float32),
+            }
+            if forces:
+                out["forces"] = torch.full((n, 3), mult, dtype=torch.float32)
+            return out
+
+    dummy = _DummyNSECalc()
+    atoms = ase.Atoms("OH2", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]])
+    atoms.calc = AIMNet2ASE(dummy, charge=0, mult=1)
+
+    e_singlet = atoms.get_potential_energy()
+    assert np.isclose(e_singlet, -10.0)
+    assert len(dummy.calls) == 1
+
+    atoms.calc.set_mult(3)
+    assert atoms.calc.results == {}
+    e_triplet = atoms.get_potential_energy()
+    assert np.isclose(e_triplet, -30.0)
+    assert len(dummy.calls) == 2
+    assert dummy.calls[-1] == (0.0, 3.0)
+
+    atoms.calc.set_charge(1)
+    assert atoms.calc.results == {}
+    e_cation_triplet = atoms.get_potential_energy()
+    assert np.isclose(e_cation_triplet, -31.0)
+    assert len(dummy.calls) == 3
+    assert dummy.calls[-1] == (1.0, 3.0)

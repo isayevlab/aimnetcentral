@@ -145,11 +145,13 @@ class AIMNet2ASE(Calculator):
     def set_charge(self, charge):
         self.charge = charge
         self._t_charge = None
+        self.results = {}
         self.update_tensors()
 
     def set_mult(self, mult):
         self.mult = mult
         self._t_mult = None
+        self.results = {}
         self.update_tensors()
 
     def _update_charge_spin_from_info(self, atoms=None):
