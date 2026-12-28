@@ -909,6 +909,104 @@ def test_the_registry_has_a_family_with_rules():
 
 
 @pytest.fixture
+def fake_hub(tmp_path, monkeypatch):
+    """A Hub with one repository, which answers to every id; returns a function that writes it."""
+    from aimnet.calculators import hf_hub
+
+    path = tmp_path / "snapshots" / ("a" * 40)
+    monkeypatch.setattr(hf_hub, "_snapshot_download", lambda **_: str(path))
+    return lambda **config: _write_repo(path, [1, 2], **config)
+
+
+@pytest.mark.hf
+@pytest.mark.parametrize("family", FAMILIES_WITH_RULES)
+@pytest.mark.parametrize("named", [False, True])
+def test_official_repo_follows_the_rules_of_its_family(fake_hub, family, named):
+    members = get_family_policy(family).members[:2]
+    fake_hub(**({"family_name": f"aimnet2-{family}", "member_names": list(members)} if named else {}))
+    ensemble = AIMNet2EnsembleCalculator(f"isayevlab/aimnet2-{family}", device="cpu")
+    policy = get_family_policy(family)
+    assert ensemble.metadata["family"] == family
+    assert ensemble.metadata["supports_charged_systems"] is policy.supports_charged_systems
+    assert ensemble.has_external_dftd3 == (policy.posthoc_d3_params is not None)
+
+
+@pytest.mark.hf
+def test_calculators_from_an_official_repo_can_be_listed(fake_hub):
+    fake_hub(family_name="aimnet2-pd")
+    repo = "isayevlab/aimnet2-pd"
+    built = [AIMNet2Calculator(repo, ensemble_member=i, device="cpu") for i in (0, 1)]
+    assert AIMNet2EnsembleCalculator(built).metadata["family"] == "pd"
+
+
+@pytest.mark.hf
+def test_calculators_from_official_repos_of_two_families_are_refused(fake_hub):
+    fake_hub()  # without names in config.json, the repository name decides
+    built = [AIMNet2Calculator(f"isayevlab/aimnet2-{tag}", device="cpu") for tag in ("pd", "wb97m-d3")]
+    with pytest.raises(ValueError, match="must belong to one family"):
+        AIMNet2EnsembleCalculator(built, allow_unknown_family=True)
+
+
+@pytest.mark.hf
+@pytest.mark.parametrize("repo", ["aimnet2-pd", "AIMNet2-PD"])
+def test_official_repo_name_makes_the_family_known(fake_hub, repo):
+    fake_hub()
+    assert AIMNet2EnsembleCalculator(f"isayevlab/{repo}", device="cpu").metadata["family"] == "pd"
+
+
+@pytest.mark.hf
+def test_official_repo_with_contradictory_names_is_refused_before_loading(fake_hub, monkeypatch):
+    from aimnet.calculators import hf_hub
+
+    fake_hub(family_name="aimnet2-pd")
+    monkeypatch.setattr(hf_hub, "_load_safetensors_file", lambda *_, **__: pytest.fail("weights were read"))
+    monkeypatch.setattr(hf_hub, "load_from_hf_repo", lambda *_, **__: pytest.fail("a member was loaded"))
+    with pytest.raises(ValueError, match="ambiguous energy scale"):
+        AIMNet2EnsembleCalculator("isayevlab/aimnet2-wb97m-d3", device="cpu")
+
+
+@pytest.mark.hf
+@pytest.mark.parametrize("family", FAMILIES_WITH_RULES)
+@pytest.mark.parametrize("local", [False, True], ids=["hub", "directory"])
+@pytest.mark.parametrize("config", [{}, {"family_name": "my-models"}])
+def test_other_repo_named_after_a_family_must_follow_its_rules(fake_hub, tmp_path, family, local, config):
+    name = f"someone/aimnet2-{family}"
+    source = _write_repo(tmp_path / name, [1, 2], **config) if local else name
+    if not local:
+        fake_hub(**config)
+    for allow in (False, True):
+        with pytest.raises(ValueError, match=rf"names the family '{family}' but does not record the rules"):
+            AIMNet2EnsembleCalculator(source, device="cpu", allow_unknown_family=allow)
+
+
+@pytest.mark.hf
+def test_other_repo_name_alone_does_not_make_the_family_known(fake_hub):
+    fake_hub()
+    with pytest.raises(ValueError, match=r"family of .* is unknown"):
+        AIMNet2EnsembleCalculator("someone/aimnet2-pd", device="cpu")
+    ensemble = AIMNet2EnsembleCalculator("someone/aimnet2-pd", device="cpu", allow_unknown_family=True)
+    assert ensemble.metadata["family"] is None
+
+
+@pytest.mark.hf
+@pytest.mark.parametrize("family", FAMILIES_WITH_RULES)
+def test_recorded_family_decides_over_the_name_of_another_repo(fake_hub, family):
+    fake_hub(family="my-models")
+    ensemble = AIMNet2EnsembleCalculator(f"someone/aimnet2-{family}", device="cpu", allow_unknown_family=True)
+    assert ensemble.metadata["family"] == "my-models"
+    assert not ensemble.has_external_dftd3
+
+
+@pytest.mark.hf
+def test_local_copy_of_an_official_repo_is_accepted_with_a_warning(tmp_path):
+    names = {"family_name": "aimnet2-pd", "member_names": ["aimnet2-pd_0", "aimnet2-pd_1"]}
+    source = _write_repo(tmp_path / "isayevlab" / "aimnet2-pd", [1, 2], **names)
+    with pytest.warns(UserWarning, match="does not record a family"):
+        ensemble = AIMNet2EnsembleCalculator(source, device="cpu")
+    assert ensemble.metadata["family"] is None
+
+
+@pytest.fixture
 def moving_hub(tmp_path, monkeypatch):
     """A Hub whose main branch advances to other weights every time it is resolved."""
     from aimnet.calculators import hf_hub

@@ -158,6 +158,8 @@ Model to use for inference.
 | `str` (local HF dir) | Loads from a local directory with `config.json` + `ensemble_N.safetensors` |
 | `torch.nn.Module` | Uses provided module directly |
 
+For Hugging Face sources, see [Model family](tutorials/hugging_face.md#model-family) for how the family and its defaults, such as the DFT-D3 correction of `aimnet2-rxn`, are determined.
+
 For `torch.nn.Module`, metadata is read from `model.metadata` attribute if available (v2 models).
 
 ### Custom serialized models
