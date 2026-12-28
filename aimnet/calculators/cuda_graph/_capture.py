@@ -18,9 +18,11 @@ _RETIRED_STREAMS: collections.defaultdict[int, collections.deque] = collections.
 def _workspaces_outlive_graphs(version: str) -> bool:
     """Whether this PyTorch keeps a stream's cuBLAS workspaces when a graph captured on the stream is destroyed.
 
-    True for 2.10 and 2.11. Since 2.12 ``CUDAGraph::reset`` frees them, and 2.15 caches them only with
-    ``TORCH_CUBLAS_WORKSPACE_CACHE=1``; by default its captures take them from the graph pool like any tensor. An unreadable version counts as newer, which
-    is the safe answer: taken for an old one, a new version would crash; the reverse only pins some memory."""
+    True for 2.10 and 2.11, where only a process-wide ``torch._C._cuda_clearCublasWorkspaces()`` frees them (see
+    ``warm_up``). Since 2.12 ``CUDAGraph::reset`` frees them, and 2.15 caches them only with
+    ``TORCH_CUBLAS_WORKSPACE_CACHE=1``; by default its captures take them from the graph pool like any tensor. An
+    unreadable version counts as newer, which is the safe answer: taken for an old one, a new version would crash; the
+    reverse only pins some memory."""
     match = re.match(r"(\d+)\.(\d+)", version)
     return match is not None and (int(match[1]), int(match[2])) < (2, 12)
 
@@ -52,17 +54,25 @@ def acquire_stream(device: torch.device) -> torch.cuda.Stream:
     """A stream for the captures of one graph pool, used by nothing else until ``release_stream``.
 
     A captured graph contains the address of the cuBLAS workspace that PyTorch keeps for each (handle, stream) pair,
-    two blocks of 8.1 MiB on an L40S (one for the calling thread, one for the autograd thread). Since torch 2.12,
-    destroying a graph frees the workspaces of its capture stream, whichever other graphs were captured there. The
+    two blocks of 8.1 MiB on an L40S (one for the calling thread, one for the autograd thread; the PyTorch 2.14 source
+    sets 32 MiB each for Hopper and Blackwell GPUs). Since torch 2.12, destroying a graph frees the workspaces of its capture stream, whichever other graphs were captured there. The
     blocks go back to the pool they came from:
 
     * to the regular pool: the next ``torch.cuda.empty_cache()`` unmaps them, and the next replay of any other graph of
       that stream fails with an illegal memory access or, if the addresses are in use again, overwrites another tensor
       without an error. One capture stream per device, warmed up before its first capture, did that to all
       graph-enabled calculators of the process (#184);
-    * to the graph pool: they stay mapped for as long as the pool has an owner, and later captures into the pool may
-      use them. Graphs of one pool are never replayed concurrently, so this is the sharing of intermediates that the
-      pool exists for.
+    * to the graph pool: they stay mapped for as long as the pool has an owner (one exception below), and later
+      captures into the pool may use them. Graphs of one pool are never replayed concurrently, so this is the sharing
+      of intermediates that the pool exists for.
+
+    The exception holds for all memory the graphs of a pool share, not only for workspaces. With ``max_split_size_mb``
+    set in ``PYTORCH_CUDA_ALLOC_CONF``, a later capture into the pool that finds no free device memory makes the
+    allocator return free blocks of the pool to the device and try again (``release_available_cached_blocks`` in
+    ``CUDACachingAllocator.cpp``, read for torch 2.14.1). It takes blocks of the capture stream of at least that size,
+    which are never split, outside expandable segments, whether or not the pool has an owner. If the second attempt
+    succeeds, nothing is raised, and the earlier graphs of the pool refer to unmapped memory. The option is off by
+    default.
 
     Hence each pool has its own stream, and no cuBLAS call runs on it outside a capture (see ``warm_up``): the
     workspaces are allocated by the first capture, inside the pool, and counted with it. A stream per graph would be
@@ -107,9 +117,14 @@ def warm_up(fn, x: torch.Tensor, warmup: int, stream: torch.cuda.Stream) -> None
     reuses the blocks that the regular path left cached for the caller's stream (measured as above: peak reserved
     2636 MiB, against 2902 MiB when it ran on the capture stream after an ``empty_cache``).
 
-    On torch 2.10 and 2.11 a workspace lives until the process exits, so in the graph pool it would keep a released
+    On torch 2.10 and 2.11 destroying a graph does not free a workspace, so in the graph pool it would keep a released
     pool reserved (measured: 42 MiB). There the warm-up does run on ``stream``: its workspaces are allocated in the
-    regular pool, once per stream, and no graph can free them."""
+    regular pool, once per stream, and no graph can free them. ``torch._C._cuda_clearCublasWorkspaces()`` can: it frees
+    the workspaces of every stream of the process, and ``torch.compile`` calls it around each of its own CUDA-graph
+    recordings (``mode="reduce-overhead"`` or ``"max-autotune"``). The next ``empty_cache()`` then unmaps them, and all
+    cached graphs are invalid: a replay overwrites memory that others use by now, or ends in a fatal CUDA error. Nothing
+    here detects that; ``docs/cuda_graph.md`` tells users not to combine the two on these versions. From torch 2.12 on
+    the workspaces are blocks of the graph pool, which that call leaves reserved."""
     if not _workspaces_outlive_graphs(torch.__version__):
         for _ in range(warmup):
             fn(x)

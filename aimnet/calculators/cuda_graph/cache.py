@@ -133,7 +133,8 @@ class _Generation:
     released (``empty_cache`` returns them to the device). A retired generation is never captured into again.
 
     Dropping one graph frees the cuBLAS workspaces that all graphs of the stream use. They are blocks of this pool, so
-    the remaining graphs keep writing to memory that the pool owns, as they do with their other intermediates."""
+    the remaining graphs keep writing to memory that the pool owns, as they do with their other intermediates. (Torch
+    2.10 and 2.11 differ, and ``max_split_size_mb`` makes an exception: see ``warm_up`` and ``acquire_stream``.)"""
 
     __slots__ = ("__weakref__", "_release", "_stream", "pool", "pool_bytes")
 
