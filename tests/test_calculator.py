@@ -3767,6 +3767,8 @@ def test_padded_hessian_and_hvp_cuda(pad_calc_cuda):
 @pytest.mark.parametrize(("cell", "pbc"), [("(1, 3, 3)", "(1, 3)"), ("(B, 3, 3)", "(B, 3)")])
 def test_periodic_hessian_batch_of_host_input_cuda(box_reference, cell, pbc, layout):
     """Host input on a CUDA calculator matches the CPU references and keeps the pending multiplicity warning."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
     calc = AIMNet2Calculator("aimnet2", device="cuda")
     cell_value, cell_row = _BOX_FORMS["cell"][cell]
     pbc_value, pbc_row = _BOX_FORMS["pbc"][pbc]
