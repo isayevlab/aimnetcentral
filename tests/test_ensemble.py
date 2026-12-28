@@ -1367,7 +1367,9 @@ def test_ase_returns_the_ensemble_results(ensemble):
     assert atoms.get_potential_energy() == expected["energy"].item()
     np.testing.assert_array_equal(atoms.get_forces(), expected["forces"][0])
     np.testing.assert_array_equal(atoms.get_charges(), expected["charges"][0])
-    np.testing.assert_allclose(atoms.get_dipole_moment(), expected["charges"][0].numpy() @ atoms.positions, rtol=1e-6)
+    # A component that is zero by symmetry comes out as 0 or as rounding noise (1e-19), so an absolute tolerance is needed.
+    dipole = expected["charges"][0].numpy() @ atoms.positions
+    np.testing.assert_allclose(atoms.get_dipole_moment(), dipole, rtol=1e-6, atol=1e-6)
     _check_ase_disagreement(atoms.calc.results, expected, 4)
 
 
