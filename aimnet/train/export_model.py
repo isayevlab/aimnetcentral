@@ -39,7 +39,13 @@ from aimnet.models.artifact_validation import (
     validate_model_yaml,
     validate_v2_artifact_with_policy,
 )
-from aimnet.models.utils import has_d3ts_in_config, strip_lr_modules_from_yaml, validate_state_dict_keys
+from aimnet.models.utils import (
+    classify_dispersion_outputs,
+    classify_dispersion_weights,
+    has_d3ts_in_config,
+    load_state_dict_strict,
+    strip_lr_modules_from_yaml,
+)
 
 
 def load_sae(sae_file: str) -> dict[int, float]:
@@ -146,6 +152,9 @@ def export_model(
 
     Example:
         aimnet export weights.pt model.pt --model config.yaml --sae model.sae
+
+    The command fails, and leaves the output path as it was, if the weights do
+    not match the model described by the YAML.
     """
     # Load model YAML
     print(f"Loading config from {model}")
@@ -196,6 +205,23 @@ def export_model(
                 f"(missing: {missing}). Provide s8, a1, and a2 or use --no-dispersion."
             )
 
+    # Only the weights of outputs that the export replaces by metadata may be left over.
+    yaml_dispersion = classify_dispersion_outputs((model_config.get("kwargs") or {}).get("outputs"))
+    weights_dispersion = classify_dispersion_weights(source_sd)
+    removed_outputs = {"lrcoulomb"}
+    for name, kind in yaml_dispersion.items():
+        # A learned module in the weights is not what the YAML calls tabulated.
+        if kind == "tabulated" and weights_dispersion.get(name) != "learned":
+            removed_outputs.add(name)
+    undeclared_d3 = [n for n, kind in weights_dispersion.items() if kind == "tabulated" and n not in yaml_dispersion]
+    if undeclared_d3:
+        if needs_dispersion is not False:
+            raise click.ClickException(
+                f"The weights contain tabulated DFT-D3 dispersion that the model YAML does not list: {undeclared_d3}. "
+                "Add it to the YAML outputs, or use --no-dispersion to export the model without it."
+            )
+        removed_outputs.update(undeclared_d3)
+
     # Build model from modified config
     print("Building model...")
     core_model = build_module(
@@ -206,30 +232,32 @@ def export_model(
     if not isinstance(core_model, nn.Module):
         raise TypeError("Built module is not an nn.Module")
 
-    # Load weights with strict=False (modules may differ)
-    load_result = core_model.load_state_dict(source_sd, strict=False)
-
-    # Check for unexpected missing/extra keys
-    real_missing, real_unexpected = validate_state_dict_keys(load_result.missing_keys, load_result.unexpected_keys)
-    if real_missing:
-        print(f"WARNING: Unexpected missing keys: {real_missing}")
-    if real_unexpected:
-        print(f"WARNING: Unexpected extra keys in source: {real_unexpected}")
-    if not real_missing and not real_unexpected:
-        print("Loaded weights successfully")
-
-    # Load dispersion parameters from ptfile and inject into model
-    # (raw training weights don't contain disp_param0 buffer)
+    # The ptfile of a DispParam provides its disp_param0 buffer, which raw
+    # training weights may not contain.
+    disp_name, disp_module = None, None
     if disp_ptfile is not None:
+        disp_name, disp_module = next(
+            ((name, module) for name, module in core_model.named_modules() if hasattr(module, "disp_param0")),
+            (None, None),
+        )
+
+    load_state_dict_strict(
+        core_model,
+        source_sd,
+        source=weights,
+        container="weights file",
+        removed_outputs=removed_outputs,
+        filled_later=() if disp_name is None else (f"{disp_name}.disp_param0",),
+    )
+    print("Loaded weights successfully")
+
+    if disp_ptfile is not None and disp_module is not None:
         disp_params = torch.load(disp_ptfile, map_location="cpu", weights_only=True)
-        for _name, module in core_model.named_modules():
-            if hasattr(module, "disp_param0"):
-                # Resize buffer if needed (ptfile may have different shape than placeholder)
-                if module.disp_param0.shape != disp_params.shape:
-                    module.disp_param0 = torch.zeros_like(disp_params)
-                module.disp_param0.copy_(disp_params)
-                print(f"Loaded disp_param0 from {disp_ptfile}")
-                break
+        # Resize buffer if needed (ptfile may have different shape than placeholder)
+        if disp_module.disp_param0.shape != disp_params.shape:
+            disp_module.disp_param0 = torch.zeros_like(disp_params)
+        disp_module.disp_param0.copy_(disp_params)  # type: ignore[operator, union-attr]
+        print(f"Loaded disp_param0 from {disp_ptfile}")
 
     # Bake SAE into atomic_shift (float64)
     print("Baking SAE into atomic_shift...")

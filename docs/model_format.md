@@ -247,7 +247,7 @@ aimnet export weights.pt model_v2.pt --model config.yaml --sae sae.yaml
 2. Strip LRCoulomb/DFTD3 modules from config
 3. Add SRCoulomb if LRCoulomb was present (requires determinable `rc`)
 4. Build core model from modified config
-5. Load weights (with `strict=False` for module changes)
+5. Load weights and check that none are missing or left over (see [Weights That Do Not Match](#weights-that-do-not-match))
 6. Bake SAE into `atomic_shift.shifts.weight` as float64
 7. Mask unimplemented species (set NaN in `afv.weight`)
 8. Save with metadata
@@ -265,6 +265,18 @@ aimnet export weights.pt model.pt \
 Explicit flags override auto-detection from config, subject to canonical consistency: `--no-coulomb` is invalid when `sr_embedded` is detected, and enabled dispersion requires `s8`, `a1`, and `a2`. For a trusted local custom constructor, repeat `--model-import-path` with each exact dotted path or trusted namespace pattern required by the model YAML.
 
 Export validates the complete canonical artifact before serialization. It writes a sibling temporary file and atomically replaces the destination only after serialization succeeds, so validation or save failures preserve an existing output file.
+
+### Weights That Do Not Match
+
+If the weights file lacks a tensor that the model needs, or has one with no place in the model built from the YAML, the command lists the keys, exits with a nonzero status, and writes no file. Only these differences are accepted:
+
+- Weights of the `LRCoulomb` and `DFTD3`/`D3BJ` outputs, which export replaces by metadata, and the cutoff of the `SRCoulomb` that it adds.
+- The mass table (`outputs.dipole.mass`, `outputs.quadrupole.mass`) of a `dipole` or `quadrupole` output that only the weights file or only the YAML has.
+- The reference data of a `DispParam` with a `ptfile`, which is read from that file.
+
+If the weights contain a tabulated DFT-D3 output that the YAML does not list, export stops as well, because the model would lose its dispersion energy. Add the output to the YAML, or pass `--no-dispersion` to export the model without it.
+
+Models exported with version 0.2.6 or earlier may contain untrained weights if the command printed `WARNING: Unexpected missing keys`. Export those again.
 
 ## Converting Legacy Models
 

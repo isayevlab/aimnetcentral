@@ -3,7 +3,18 @@
 import click.testing
 import pytest
 import torch
-from test_convert_legacy import BASE, D3TS, DFTD3, _config, _write_yaml
+from test_convert_legacy import (
+    BASE,
+    D3TS,
+    DFTD3,
+    DISP_PARAM,
+    LRCOULOMB,
+    WITH_LR,
+    _config,
+    _module,
+    _output,
+    _write_yaml,
+)
 
 from aimnet.calculators import AIMNet2Calculator
 from aimnet.cli import cli
@@ -66,3 +77,107 @@ def test_export_refuses_tabulated_and_learned_dispersion_together(tmp_path, firs
     assert result.exit_code != 0
     assert "leads to double dispersion correction" in str(result.exception)
     assert not out.exists()
+
+
+def _assert_refused(result, out, *texts):
+    assert result.exit_code != 0
+    for text in texts:
+        assert text in result.output or text in str(result.exception)
+    assert not out.exists()
+
+
+def test_export_writes_exactly_the_trained_weights(tmp_path):
+    result, out, weights = _export(tmp_path, {**WITH_LR, "dipole": _module("Dipole")})
+    assert result.exit_code == 0, result.output
+    saved = torch.load(out, weights_only=True)["state_dict"]
+    removed = ("outputs.lrcoulomb.", "outputs.dftd3.")
+    expected = {k: v for k, v in weights.items() if not k.startswith(removed)}
+    assert set(saved) == set(expected) | {"outputs.srcoulomb.rc"}
+    # These two are changed on purpose: baked-in SAE and masked species.
+    for key in set(expected) - {"outputs.atomic_shift.shifts.weight", "afv.weight"}:
+        assert torch.equal(saved[key], expected[key]), key
+    load_model(str(out))
+
+
+def test_export_fails_on_missing_weights(tmp_path):
+    result, out, _ = _export(tmp_path, BASE, edit=lambda weights: weights.pop("mlps.0.0.weight"))
+    _assert_refused(result, out, "Missing from the weights file: ['mlps.0.0.weight']")
+
+
+def test_export_fails_on_leftover_weights(tmp_path):
+    result, out, _ = _export(tmp_path, {**BASE, "extra": _output("extra")}, BASE)
+    _assert_refused(result, out, "Not in the model: ['outputs.extra.mlp.0.weight'")
+
+
+def test_failed_export_keeps_an_existing_output_file(tmp_path):
+    (tmp_path / "exported.pt").write_bytes(b"original artifact")
+    result, out, _ = _export(tmp_path, BASE, edit=lambda weights: weights.pop("mlps.0.0.weight"))
+    assert result.exit_code != 0
+    assert out.read_bytes() == b"original artifact"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["config.yaml", "exported.pt", "model.sae", "weights.pt"]
+
+
+def test_export_function_raises(tmp_path):
+    from aimnet.train.export_model import export_model
+
+    _, out, _ = _export(tmp_path, {**BASE, "extra": _output("extra")}, BASE)
+    paths = [str(tmp_path / name) for name in ("weights.pt", "exported.pt", "config.yaml", "model.sae")]
+    with pytest.raises(RuntimeError, match="do not match the model built from the YAML"):
+        export_model.callback(*paths, None, None)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("trained", "yaml_outputs"),
+    [
+        # The Coulomb cutoff is read from the weights if the YAML does not list LRCoulomb.
+        ({"lrcoulomb": LRCOULOMB}, {}),
+        # Heads whose only state is a constant table of masses.
+        ({}, {"dipole": _module("Dipole"), "quadrupole": _module("Quadrupole")}),
+        ({"dipole": _module("Dipole"), "quadrupole": _module("Quadrupole")}, {}),
+    ],
+    ids=["lrcoulomb_omitted", "heads_added", "heads_omitted"],
+)
+def test_export_tolerates_differences_without_weights(tmp_path, trained, yaml_outputs):
+    result, out, _ = _export(tmp_path, {**BASE, **trained}, {**BASE, **yaml_outputs})
+    assert result.exit_code == 0, result.output
+    model, metadata = load_model(str(out))
+    assert metadata["needs_coulomb"] is ("lrcoulomb" in trained)
+    if yaml_outputs:
+        assert model.outputs.dipole.mass[6].item() == pytest.approx(12.011, abs=0.01)
+
+
+def test_export_needs_disp_param0_from_the_weights_or_the_ptfile(tmp_path):
+    outputs = {**BASE, "c6_alpha": DISP_PARAM}
+
+    def drop(weights):
+        del weights["outputs.c6_alpha.disp_param0"]
+
+    without_reference = {**BASE, "c6_alpha": {"class": "aimnet.modules.lr.DispParam"}}
+    result, out, _ = _export(tmp_path, outputs, without_reference, edit=drop)
+    _assert_refused(result, out, "['outputs.c6_alpha.disp_param0']")
+
+    reference = torch.rand(64, 2)
+    torch.save(reference, tmp_path / "ref.pt")
+    with_ptfile = {
+        **BASE,
+        "c6_alpha": {"class": "aimnet.modules.lr.DispParam", "kwargs": {"ptfile": str(tmp_path / "ref.pt")}},
+    }
+    result, out, _ = _export(tmp_path, outputs, with_ptfile, edit=drop)
+    assert result.exit_code == 0, result.output
+    assert torch.equal(torch.load(out, weights_only=True)["state_dict"]["outputs.c6_alpha.disp_param0"], reference)
+
+
+def test_export_does_not_drop_dispersion_that_the_yaml_omits(tmp_path):
+    result, out, _ = _export(tmp_path, {**BASE, "dftd3": DFTD3}, BASE)
+    _assert_refused(result, out, "tabulated DFT-D3 dispersion that the model YAML does not list: ['dftd3']")
+
+    result, out, _ = _export(tmp_path, {**BASE, "dftd3": DFTD3}, BASE, "--no-dispersion")
+    assert result.exit_code == 0, result.output
+    assert torch.load(out, weights_only=True)["needs_dispersion"] is False
+
+
+@pytest.mark.parametrize("yaml_outputs", [{}, {"d3bj": DFTD3}], ids=["omitted", "as_tabulated"])
+def test_export_does_not_drop_a_d3ts_called_d3bj(tmp_path, yaml_outputs):
+    result, out, _ = _export(tmp_path, {**BASE, "d3bj": D3TS}, {**BASE, **yaml_outputs})
+    _assert_refused(result, out, "Not in the model: ['outputs.d3bj.r4r2']")

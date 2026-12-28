@@ -198,6 +198,19 @@ def classify_dispersion_outputs(outputs: object, source_model: nn.Module | None 
     return kinds
 
 
+def classify_dispersion_weights(state_dict: Mapping[str, Tensor]) -> dict[str, DispersionKind]:
+    """Like :func:`classify_dispersion_outputs`, from the reference data in a state dict."""
+    kinds: dict[str, DispersionKind] = {}
+    for key in state_dict:
+        parts = key.split(".")
+        if len(parts) == 3 and parts[0] == "outputs":
+            if parts[2] == "c6ab":
+                kinds[parts[1]] = "tabulated"
+            elif parts[2] == "r4r2":
+                kinds.setdefault(parts[1], "learned")
+    return kinds
+
+
 def has_externalizable_dftd3(model: nn.Module) -> bool:
     """Check if model has DFTD3/D3BJ that can be externalized.
 
@@ -879,10 +892,38 @@ def _check_output_settings(model: nn.Module, archive_outputs: Mapping[str, nn.Mo
     _warn_unchecked_settings(unchecked)
 
 
-def _load_legacy_state_dict(
-    model: nn.Module, state_dict: Mapping[str, Tensor], *, source: str, removed_outputs: Collection[str]
+def load_state_dict_strict(
+    model: nn.Module,
+    state_dict: Mapping[str, Tensor],
+    *,
+    source: str,
+    container: str = "archive",
+    removed_outputs: Collection[str],
+    filled_later: Collection[str] = (),
 ) -> None:
-    """Load legacy weights, failing if any weight is left over or left uninitialized."""
+    """Load weights for conversion or export, failing if any is left over or left uninitialized.
+
+    Parameters
+    ----------
+    model : nn.Module
+        The model built from the YAML without its long-range modules.
+    state_dict : Mapping[str, Tensor]
+        The weights to load.
+    source : str
+        Path of the weights, for the error message.
+    container : str
+        What the error message calls the source.
+    removed_outputs : Collection[str]
+        Names of the outputs taken out of the model on purpose. Only their
+        weights may be left over.
+    filled_later : Collection[str]
+        Keys that the caller sets after loading, so they may be missing.
+
+    Raises
+    ------
+    RuntimeError
+        If weights are missing, have no place in the model, or differ in shape.
+    """
     load_result = model.load_state_dict(state_dict, strict=False)
     missing, unexpected = validate_state_dict_keys(
         load_result.missing_keys, load_result.unexpected_keys, removed_outputs=removed_outputs
@@ -894,13 +935,13 @@ def _load_legacy_state_dict(
     constant_keys = {
         f"outputs.{name}.mass" for name in ("dipole", "quadrupole") if isinstance(getattr(outputs, name, None), Dipole)
     }
-    missing = [k for k in missing if k not in constant_keys]
+    missing = [k for k in missing if k not in constant_keys and k not in filled_later]
 
     if missing or unexpected:
         raise RuntimeError(
             f"The weights in {source} do not match the model built from the YAML config. "
-            f"Missing from the archive: {missing}. Not in the model: {unexpected}. "
-            "Check that the YAML describes the architecture of this archive, including the names of its outputs."
+            f"Missing from the {container}: {missing}. Not in the model: {unexpected}. "
+            f"Check that the YAML describes the architecture of this {container}, including the names of its outputs."
         )
 
 
@@ -1126,7 +1167,7 @@ def load_v1_model(
         jit_sd = _rename_indexed_output_keys(jit_sd, {i: name for i, (name, _module) in indexed_outputs.items()})
     dispersion = classify_dispersion_outputs(model_config.get("kwargs", {}).get("outputs"), lr_source)
     removed_outputs = {"lrcoulomb", *(name for name, kind in dispersion.items() if kind == "tabulated")}
-    _load_legacy_state_dict(core_model, jit_sd, source=jpt_path, removed_outputs=removed_outputs)
+    load_state_dict_strict(core_model, jit_sd, source=jpt_path, removed_outputs=removed_outputs)
     if verbose:
         print("Loaded weights successfully")
 

@@ -268,7 +268,6 @@ def test_export_model_validates_canonical_artifact_before_replacing_output(monke
     monkeypatch.setattr(export_module, "bake_sae_into_model", lambda model, _sae: model)
     monkeypatch.setattr(export_module, "mask_not_implemented_species", lambda model, _species: model)
     monkeypatch.setattr(export_module, "extract_cutoff", Mock(return_value=5.0))
-    monkeypatch.setattr(export_module, "validate_state_dict_keys", Mock(return_value=([], [])))
     validate = Mock(side_effect=ValueError("invalid canonical artifact"))
     monkeypatch.setattr(export_module, "validate_v2_artifact_with_policy", validate)
 
