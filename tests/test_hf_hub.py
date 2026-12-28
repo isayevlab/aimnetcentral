@@ -1150,6 +1150,62 @@ def test_other_source_that_names_a_family_warns_without_its_defaults(load_repo, 
     assert caught[0].filename == __file__
 
 
+@pytest.mark.parametrize("source", ["IsayevLab/aimnet2-rxn", "ISAYEVLAB/AIMNet2-RXN", "isayevlab/AIMNet2_rxn"])
+def test_official_repo_is_recognized_in_any_case(load_repo, source):
+    calc, caught = load_repo(source)
+    assert calc.metadata["family"] == "rxn"
+    assert calc.external_dftd3 is not None
+    assert not caught
+
+
+RXN_D3 = get_family_policy("rxn").posthoc_d3_params
+MISSING_D3, MISSING_CHARGE = "DFT-D3 dispersion correction", "supports_charged_systems=False"
+
+
+@pytest.mark.parametrize(
+    ("config", "missing"),
+    [
+        ({}, {MISSING_D3, MISSING_CHARGE}),
+        ({"d3_params": RXN_D3}, {MISSING_D3, MISSING_CHARGE}),  # parameters alone do not switch the correction on
+        ({"needs_dispersion": True, "d3_params": RXN_D3}, {MISSING_CHARGE}),
+        ({"supports_charged_systems": False}, {MISSING_D3}),
+        ({"supports_charged_systems": True}, {MISSING_D3, MISSING_CHARGE}),
+        ({"needs_dispersion": True, "d3_params": RXN_D3, "supports_charged_systems": False}, set()),
+        ({"has_embedded_d3ts": True}, {MISSING_CHARGE}),
+        ({"has_embedded_d3ts": True, "supports_charged_systems": False}, set()),
+    ],
+)
+def test_family_warning_lists_only_the_missing_defaults(config, missing):
+    from aimnet.calculators.resolve import _apply_family_defaults
+
+    metadata = {
+        "family": None,
+        "needs_dispersion": False,
+        "d3_params": None,
+        "supports_charged_systems": None,
+        **config,
+    }
+    with pytest.warns(UserWarning, match=FAMILY_WARNING) as caught:
+        hf_hub._warn_family_not_recorded(("rxn",), metadata, "someone/aimnet2-rxn")
+    message = str(caught[0].message)
+    assert {item for item in (MISSING_D3, MISSING_CHARGE) if item in message} == missing
+    assert ("defaults" in message) == bool(missing)
+    assert "calc.metadata['family'] is not set" in message
+
+    # The warning must agree with what recording the family would change.
+    if metadata["supports_charged_systems"] is not True:  # recording the family would raise
+        recorded = _apply_family_defaults({**metadata, "family": "rxn"}, None)
+        assert bool(missing) == (recorded != {**metadata, "family": "rxn"})
+
+
+def test_repo_that_supplies_the_family_defaults_is_not_said_to_lack_them(load_repo):
+    config = {"needs_dispersion": True, "d3_params": RXN_D3, "supports_charged_systems": False}
+    calc, caught = load_repo("someone/aimnet2-rxn", **config)
+    assert calc.external_dftd3 is not None
+    assert calc.metadata["family"] is None
+    assert ["defaults" in str(w.message) for w in caught] == [False]
+
+
 def test_warning_names_no_defaults_for_a_family_without_them(load_repo):
     calc, caught = load_repo("someone/aimnet2-pd")
     assert calc.metadata["family"] is None

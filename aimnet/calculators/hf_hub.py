@@ -48,7 +48,7 @@ from aimnet.models.artifact_validation import (
 )
 from aimnet.models.base import ModelMetadata, assemble_v2_model
 
-# Organization of the released models; only its repositories get a family from their names.
+# Organization of the released models; only its repositories get a family from their names. The Hub ignores case.
 OFFICIAL_HF_ORG = "isayevlab"
 
 _HF_ROUTING_CONFIG_KEYS = frozenset({
@@ -375,7 +375,9 @@ def load_from_hf_repo(
         )
         construction_policy = policy
         unexpected = "warn"
-    metadata["family"] = _resolve_family(config, member_names, metadata["family"], repo_id_or_path)
+    metadata["family"], unrecorded = _resolve_family(config, member_names, metadata["family"], repo_id_or_path)
+    if unrecorded:
+        _warn_family_not_recorded(unrecorded, metadata, repo_id_or_path)
 
     # Resolve and read weights only after final metadata passes source-specific
     # structural or canonical validation.
@@ -423,7 +425,7 @@ def _read_config(local_dir: Path) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class HFEnsembleInfo:
-    """What the ``config.json`` of a repository or directory says about its ensemble.
+    """What the ``config.json`` and the name of a repository or directory say about its ensemble.
 
     Attributes
     ----------
@@ -435,13 +437,16 @@ class HFEnsembleInfo:
         Declared number of members, or None if the config does not say.
     family : str | None
         Registry family shared by all members: the ``family`` field, else the
-        family of the ``member_names``, else ``family_name``. Tags and aliases
+        family of the ``member_names``, else ``family_name``, else, only for
+        an ``isayevlab`` repository, the repository name. Tags and aliases
         count in any case, also with an ``aimnet2-`` prefix. None when nothing
         is declared, when the declared family is not in the registry, or when
-        only some of the names are in the registry.
+        only some of the ``member_names`` are in the registry and the name of
+        an ``isayevlab`` repository does not settle it.
     mentioned_families : tuple[str, ...]
         Every registry family that one of these fields names, also when
-        ``family`` is None or differs.
+        ``family`` is None or differs. If no ``family`` is recorded, the name
+        of the repository or directory counts too.
     """
 
     revision: str | None
@@ -458,7 +463,8 @@ def read_hf_ensemble_info(
     The repository is resolved once. Raises ``ValueError`` when the config
     contradicts itself, or when the commit of a remote repository cannot be
     determined, because separately resolved members could then come from
-    different revisions.
+    different revisions. The names in an ``isayevlab`` repository must agree,
+    as they must for loading one of its models.
     """
     local_dir = _resolve_repo(repo_id_or_path, 0, revision, token, include_weights=False)
     commit = _snapshot_revision(local_dir, None)
@@ -476,12 +482,13 @@ def read_hf_ensemble_info(
         raise ValueError(
             f"config.json in '{repo_id_or_path}' declares ensemble_size {size} but lists {len(names)} member_names."
         )
-    family, mentioned = _declared_families(config, names, repo_id_or_path)
+    by_config, mentioned = _declared_families(config, names, repo_id_or_path)
+    family, unrecorded = _resolve_family(config, names, config.get("family"), repo_id_or_path)
     return HFEnsembleInfo(
         revision=commit or revision,
         n_members=len(names) if names is not None else size,
-        family=family,
-        mentioned_families=mentioned,
+        family=by_config or _named_family(family or ""),  # a recorded tag may be outside the registry
+        mentioned_families=tuple(dict.fromkeys((*mentioned, *unrecorded))),
     )
 
 
@@ -526,16 +533,18 @@ def _declared_families(
 
 def _resolve_family(
     config: Mapping[str, Any], member_names: list[str] | None, recorded: str | None, source: str
-) -> str | None:
-    """Return the family for the metadata of a model whose artifact records ``recorded``.
+) -> tuple[str | None, tuple[str, ...]]:
+    """Decide the family of a repository or directory whose model artifact records ``recorded``.
 
-    Only the names in an official repository are trusted to tell the family.
-    Elsewhere the model may have been retrained, and then the defaults of the
-    family could be wrong, so such names only cause a warning.
+    Returns the family for the metadata of its models, and the registry
+    families that its names stand for if that family is left unknown. Only the
+    names in an official repository are trusted to tell the family. Elsewhere
+    the model may have been retrained, and then the defaults of the family
+    could be wrong.
     """
     is_local = Path(source).is_dir()  # also for a relative path like "isayevlab/aimnet2-pd"; see _resolve_repo
     by_repo = _named_family(Path(source).absolute().name if is_local else source.rpartition("/")[2])
-    if not is_local and source.partition("/")[0] == OFFICIAL_HF_ORG:
+    if not is_local and source.partition("/")[0].casefold() == OFFICIAL_HF_ORG:
         by_config, mentioned = _declared_families(config, member_names, source)
         family = by_config or by_repo
         if family is not None:
@@ -546,27 +555,35 @@ def _resolve_family(
                     f"The name and the config.json of '{source}' stand for different model families {sorted(named)}. "
                     "Refusing to load ambiguous energy scale."
                 )
-            return family
-    if not recorded:
-        names = [name for name in (*(member_names or ()), config.get("family_name")) if isinstance(name, str)]
-        found = dict.fromkeys(family for family in (*map(_named_family, names), by_repo) if family is not None)
-        if found:
-            _warn_family_defaults_not_applied(list(found), source)
-    return recorded
+            return family, ()
+    if recorded:
+        return recorded, ()
+    names = [name for name in (*(member_names or ()), config.get("family_name")) if isinstance(name, str)]
+    found = (family for family in (*map(_named_family, names), by_repo) if family is not None)
+    return recorded, tuple(dict.fromkeys(found))
 
 
-def _warn_family_defaults_not_applied(families: list[str], source: str) -> None:
-    defaults = []
-    for family in families:
-        policy = get_family_policy(family)
-        if policy.posthoc_d3_params is not None:
-            defaults.append(f"DFT-D3 dispersion correction of '{family}'")
-        if policy.supports_charged_systems is not None:
-            defaults.append(f"supports_charged_systems={policy.supports_charged_systems} of '{family}'")
-    missing = f"family defaults ({', '.join(defaults)}) are not applied" if defaults else "the family is not set"
+def _missing_family_defaults(family: str, metadata: Mapping[str, Any]) -> list[str]:
+    """Defaults that ``resolve._apply_family_defaults`` would add to ``metadata`` that recorded ``family``."""
+    policy = get_family_policy(family)
+    missing = []
+    has_dispersion = metadata.get("needs_dispersion") and metadata.get("d3_params") is not None
+    if policy.posthoc_d3_params is not None and not metadata.get("has_embedded_d3ts") and not has_dispersion:
+        missing.append(f"DFT-D3 dispersion correction of '{family}'")
+    if policy.supports_charged_systems not in (None, metadata.get("supports_charged_systems")):
+        missing.append(f"supports_charged_systems={policy.supports_charged_systems} of '{family}'")
+    return missing
+
+
+def _warn_family_not_recorded(families: tuple[str, ...], metadata: Mapping[str, Any], source: str) -> None:
+    missing = [default for family in families for default in _missing_family_defaults(family, metadata)]
+    # Without missing defaults the results do not change, but checks that compare families cannot see this model.
+    effect = "calc.metadata['family'] is not set" + (
+        f" and these family defaults are not applied: {', '.join(missing)}" if missing else ""
+    )
     warnings.warn(
         f"The name or the config.json of '{source}' suggests the model family {' or '.join(map(repr, families))}, "
-        f"but config.json does not record a family, so {missing}. If the model belongs to that family, add "
+        f"but config.json does not record a family, so {effect}. If the model belongs to that family, add "
         f'"family": "{families[0] if len(families) == 1 else "<family>"}" to config.json.',
         UserWarning,
         stacklevel=external_stacklevel(),

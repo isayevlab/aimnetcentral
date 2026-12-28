@@ -73,7 +73,11 @@ from_hub = AIMNet2EnsembleCalculator("isayevlab/aimnet2-wb97m-d3", members=[0, 1
 
 All members are read from one revision.
 
-The family comes from the `family`, `family_name` and `member_names` fields of `config.json`. If they name no registry family, pass `allow_unknown_family=True`, as for your own files. Some families have rules: `aimnet2-rxn` needs a dispersion correction and excludes charged systems. For `isayevlab` repositories the calculator applies these rules even if `config.json` does not record the family (see [Model family](hugging_face.md#model-family)). For any other repository, and for local directories, it applies them only if `config.json` records the exact tag, `"family": "rxn"`. If such a source names the family in any other way, `ValueError` is raised, also with `allow_unknown_family=True`.
+The family comes from the `family`, `member_names` and `family_name` fields of `config.json`. For an `isayevlab` repository the repository name counts as well, and contradictory names raise `ValueError` (see [Model family](hugging_face.md#model-family)). If the family stays unknown, pass `allow_unknown_family=True`, as for your own files. The name of any other repository, or of a local directory, does not make the family known.
+
+Some families have rules: `aimnet2-rxn` needs a dispersion correction and excludes charged systems. For `isayevlab` repositories the calculator applies these rules even if `config.json` does not record the family. For any other repository, and for local directories, it applies them only if `config.json` records the exact tag, `"family": "rxn"`. If instead `member_names`, `family_name` or an inexact tag such as `"aimnet2-rxn"` names a family with rules, `ValueError` is raised, also with `allow_unknown_family=True`. The same holds for the name of the repository or directory if `config.json` records no family at all. Only [names that the registry knows](hugging_face.md#model-family) are recognized.
+
+A family without rules may be named by `member_names` or `family_name` alone. For example, a local copy of `isayevlab/aimnet2-pd` works without `allow_unknown_family=True`, but each member warns that `config.json` records no family, and `metadata["family"]` is `None`.
 
 ## Reading the Disagreement
 
@@ -204,7 +208,7 @@ Charges, dipole moment, stress, periodic cells and `get_hessian` work as with a 
 - Fewer than two members, because there is no spread to measure.
 - The same registry model, file, module or calculator listed twice, because it would lower the spread.
 - Members of different or unknown families, as described [above](#your-own-model-files).
-- A Hugging Face repository outside the `isayevlab` organization, or a local directory, that names a family with rules but does not record it, as described [above](#hugging-face-repositories).
+- A Hugging Face repository outside the `isayevlab` organization, or a local directory, whose name or `config.json` names a family with rules without recording it, as described [above](#hugging-face-repositories).
 - Members that differ in device, elements, spin treatment, cutoffs, `nb_threshold`, Coulomb or dispersion settings. Their spread would mix model disagreement with different settings.
 - A Hugging Face repository inside a list. Pass the repository as the only argument with `members=[...]`, or list calculators built with `ensemble_member=<index>`. Calculators from the `isayevlab` repositories know their family. If those from another repository report `family=None`, the list needs `allow_unknown_family=True`. Give all of them the same `revision`.
 - Floating-point outputs other than the energy, charges, spin charges, forces, stress and Hessian, if you added them to `keys_out` of the members. For learned features such as `aim` a mean has no meaning, because each member has its own feature space. Read them from each entry of `ensemble.calculators`.

@@ -91,8 +91,8 @@ class AIMNet2EnsembleCalculator:
         that all members were trained on the same reference data. Members of
         different known families are always refused, and so is a local
         directory or a Hugging Face repo outside the ``isayevlab``
-        organization whose config names a family with rules of its own (such
-        as ``rxn``) without recording it as ``family``. Default is False.
+        organization whose name or config names a family with rules of its
+        own (such as ``rxn``) without recording it as ``family``. Default is False.
     **calculator_kwargs
         Passed to every ``AIMNet2Calculator`` that is built here, for example
         ``nb_threshold`` or ``revision``. Neither these nor ``device`` are
@@ -613,10 +613,11 @@ def _built_family(calc: AIMNet2Calculator, spec: _Member) -> str | None:
         policy = dataclasses.replace(get_family_policy(family), family=None, members=())
         if family != recorded and policy != FamilyPolicy():
             raise ValueError(
-                f"config.json for {spec.label} names models of the family '{family}' but does not record the rules "
-                "of that family (dispersion correction, charge support), so its results would be wrong. "
+                f"The repository name or config.json for {spec.label} names the family '{family}' but does not record the "
+                "rules of that family (dispersion correction, charge support), so its results may be wrong. "
                 f"Pass models='{family}' to load the family from the registry, or use a revision of the repository "
-                f"whose config.json records 'family': '{family}'."
+                f"whose config.json records 'family': '{family}'. If the models belong to another family, record that "
+                "one in config.json instead."
             )
     if spec.identity[0] == "hf" and get_family_policy(recorded).family is None:
         recorded = None  # a tag that only this repository uses says nothing about the energy scale
