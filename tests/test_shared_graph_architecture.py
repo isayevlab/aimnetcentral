@@ -2,7 +2,9 @@
 
 import ast
 import copy
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -10,7 +12,7 @@ from torch import nn
 
 import aimnet
 from aimnet.calculators import AIMNet2Calculator
-from aimnet.calculators.cuda_graph.cache import CUDAGraphCache
+from aimnet.calculators.cuda_graph.cache import CUDAGraphCache, _Generation
 from aimnet.calculators.cuda_graph.contracts import ModelContract
 from aimnet.calculators.cuda_graph.dense import StaticDenseAIMNet2
 from aimnet.calculators.cuda_graph.sparse import StaticSparseAIMNet2
@@ -309,3 +311,21 @@ def test_a_warp_capture_that_cannot_be_closed_is_reported(capture_still_valid, r
     else:
         assert len(reported) == 1
         assert "Until this process exits" in reported[0]
+
+
+def test_measuring_a_pool_keeps_the_references_to_its_id():
+    """PyTorch 2.11 to 2.14 release a reference to each number of a pool id passed to ``memory_snapshot``.
+
+    Ids past 256 are ordinary integers, which Python frees with their last reference: a process then crashed some
+    time after its 256th pool. ``measure`` must not pass the id."""
+    if not hasattr(torch._C, "_cuda_memorySnapshot"):
+        pytest.skip("this PyTorch build has no CUDA allocator")
+    numbers = (int("70001"), int("70002"))  # built at run time: not shared with constants of this module
+    spare = [number for number in numbers for _ in range(50)]  # the numbers outlive the references a failure takes
+    gen = _Generation.__new__(_Generation)
+    gen.pool, gen.pool_bytes = SimpleNamespace(id=numbers), 0
+    before = [sys.getrefcount(number) for number in numbers]
+    for _ in range(20):
+        assert gen.measure() == [] and gen.pool_bytes == 0
+    assert [sys.getrefcount(number) for number in numbers] == before
+    del spare
