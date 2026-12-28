@@ -1,6 +1,7 @@
 """Inputs that ``AIMNet2Calculator`` must refuse because the model would return plausible, wrong numbers for them."""
 
 import functools
+import warnings
 
 import numpy as np
 import pytest
@@ -52,6 +53,18 @@ def _run(calc, data, request):
         if "nbmat" in data:
             data.update({f"shifts{suffix}": torch.zeros(*data["nbmat"].shape, 3) for suffix in SUFFIXES})
     return calc(data, **({} if request == "energy" else {request: True}))
+
+
+def _count_syncs(function):
+    """Run ``function`` and count the PyTorch operations in it that make the host wait for the GPU."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        torch.cuda.set_sync_debug_mode("warn")
+        try:
+            function()
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+    return sum("called a synchronizing" in str(w.message) for w in caught)
 
 
 REQUESTS = ["energy", "forces", "stress", "hessian", "hvp"]
@@ -285,6 +298,40 @@ def test_finite_check_uses_the_model_precision(calc):
     with pytest.raises(ValueError, match="Coordinates must be finite"):
         calc(_spoil({**data, "coord": data["coord"].double()}, (2, 0), 1e300))
     calc._validate_finite({**data, "coord": torch.full((5, 3), 3e38)})
+
+
+@pytest.mark.filterwarnings("ignore:Switching to DSF Coulomb")
+@pytest.mark.parametrize("value", [*BAD_VALUES, 3e38])
+def test_nonfinite_padding_changes_nothing(calc, monkeypatch, value):
+    """Such input, and valid values whose sum overflows, pass without the slower check that names the atoms."""
+    data, _ = _layout("padded")
+    finite = {**data, "coord": data["coord"].nan_to_num(0.3)}
+    data = _spoil(data, data["numbers"] == 0, value)
+    with monkeypatch.context() as patch:
+        patch.setattr(AIMNet2Calculator, "_reject_nonfinite", lambda *args: pytest.fail("took the slow check"))
+        actual = [calc(request, forces=True) for request in (data, _periodic(data))]
+    for out, request in zip(actual, (finite, _periodic(finite)), strict=True):
+        for key, expected in calc(request, forces=True).items():
+            torch.testing.assert_close(out[key], expected, atol=1e-6, rtol=0)
+
+
+@pytest.mark.gpu
+def test_nonfinite_padding_is_checked_on_the_device():
+    """Valid input costs one host read, and non-finite padding one more; nothing is copied to the host."""
+    calc = _shared_calc("cuda", False)
+    data, bad = _layout("padded", "cuda")
+    finite = {**data, "coord": data["coord"].nan_to_num(0.3)}
+    for wrap in (dict, _periodic):
+        assert _count_syncs(lambda wrap=wrap: calc._validate_finite(wrap(finite))) == 1
+        assert _count_syncs(lambda wrap=wrap: calc._validate_finite(wrap(data))) == 2
+    for request in (finite, data):
+        calc(request, forces=True)
+    syncs = [_count_syncs(lambda request=request: calc(request, forces=True)) for request in (finite, data)]
+    assert syncs[1] == syncs[0] + 1
+    for where in ({"numbers": data["numbers"].cpu()}, {"coord": data["coord"].cpu()}):  # compared on the host
+        calc._validate_finite({**data, **where})
+        with pytest.raises(ValueError, match="Coordinates must be finite"):
+            calc._validate_finite(_spoil({**data, **where}, bad))
 
 
 @pytest.mark.parametrize("name", ["single", "batch", "flat"])

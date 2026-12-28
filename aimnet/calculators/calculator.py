@@ -1175,7 +1175,10 @@ class AIMNet2Calculator:
         atom drops out of the neighbor lists and the energy and forces come
         out finite and wrong. The values are read in the model's precision on
         the device the caller keeps them on. A finite sum proves that every
-        term is finite, so valid input costs one reduction and one host read.
+        term is finite, so all-finite input costs one reduction and one host
+        read. Otherwise a second reduction leaves out the padding, on the same
+        device, and only an error (or ``numbers`` on another device) copies the
+        input to the host.
         """
         if data.get("coord") is None:
             return  # to_input_tensors reports the missing key
@@ -1185,8 +1188,17 @@ class AIMNet2Calculator:
         if cell is not None:
             cell = torch.as_tensor(cell, dtype=self.keys_in_optional["cell"]).detach()
             total = total + cell.sum().to(total.device)
-        if not math.isfinite(total.item()):
-            self._reject_nonfinite(data, coord.cpu(), None if cell is None else cell.cpu())
+        if math.isfinite(total.item()):
+            return
+        numbers = None if data.get("numbers") is None else torch.as_tensor(data["numbers"])
+        if numbers is not None and numbers.device == coord.device and numbers.shape == coord.shape[:-1]:
+            # x - x is zero for every finite x, so this sum cannot overflow.
+            total = torch.where((numbers != 0).unsqueeze(-1), coord - coord, 0.0).sum()
+            if cell is not None:
+                total = total + (cell - cell).sum().to(total.device)
+            if math.isfinite(total.item()):
+                return
+        self._reject_nonfinite(data, coord.cpu(), None if cell is None else cell.cpu())
 
     @staticmethod
     def _reject_nonfinite(data: dict[str, Any], coord: Tensor, cell: Tensor | None) -> None:
