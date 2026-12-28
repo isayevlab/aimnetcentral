@@ -36,9 +36,10 @@ Policy:
   (the regular path answers). Detached views keep replaced parameter/buffer storage alive, while the address/size
   guard prevents replay after ``resize_`` reallocates a still-live storage;
 * a call that records a graph, or that is checked against the regular path, raises ``ValueError`` for NaN or infinite
-  coordinates before anything is recorded, as the regular path does. A plain replay does not, because that would take a
-  host read per call: the graph itself turns the energy, forces and charges of the affected structure into NaN
-  (``_nonfinite.py``);
+  coordinates before anything is recorded, as the regular path does. A plain replay does not raise: the graph itself
+  turns the energy, forces and charges of the affected structure into NaN (``_nonfinite.py``). The dense engine has no
+  host read per replay, which a check would add. The neighbor-list engine already reads its overflow flag, but returns
+  NaN too, so that a replay behaves the same whichever engine a layout uses;
 * a failure while building, checking or running an engine sends that layout back to the regular path (warned once);
   CUDA errors that leave the context unusable (illegal address, device-side assert, ...) are raised.
 

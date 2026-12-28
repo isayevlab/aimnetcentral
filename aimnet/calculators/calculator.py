@@ -1278,10 +1278,12 @@ class AIMNet2Calculator:
 
         NaN or infinite coordinates of a real atom, or such a ``cell``, raise
         ``ValueError``, whatever ``validate_species`` is. The one exception is
-        a call replayed as a captured CUDA graph (``cuda_graph=True``), where
-        a check would cost a host read per call: there the energy, forces and
-        charges of the affected structure are ``nan``. A non-finite ``charge``
-        gives ``nan`` results on every path.
+        a call replayed as a captured CUDA graph (``cuda_graph=True``): there
+        the energy, forces and charges of the affected structure are ``nan``.
+        The dense graph engine makes no host read per replay, and both graph
+        engines return ``nan``, so that a replay behaves the same whichever
+        engine a layout uses. A non-finite ``charge`` gives ``nan`` results on
+        every path.
         """
         graphs = getattr(self, "_cuda_graph", None)
         if graphs is not None:

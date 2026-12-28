@@ -1,4 +1,4 @@
-"""Non-finite coordinates in a captured graph, which cannot raise without a host read per replay.
+"""Non-finite coordinates in a captured graph, which returns NaN for them instead of raising (see ``cache.py``).
 
 The model does not pass them on: such an atom fails every cutoff comparison, drops out of the neighbor lists, and
 leaves finite, wrong results. The captured functions therefore mark the outputs of the affected structures themselves.

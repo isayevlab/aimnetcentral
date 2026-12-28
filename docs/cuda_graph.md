@@ -71,7 +71,7 @@ Outputs retain regular keys, shapes, dtypes, and device: energy is in **eV**, fo
 
 ### Non-finite Coordinates
 
-**A replayed call does not raise for NaN or infinite coordinates. It returns NaN energy, forces, and charges for the affected structure.** Raising would need the host to wait for a result of the GPU before every replay, which costs a noticeable part of a short step. Instead, the captured graph marks the outputs itself. For finite coordinates the marking does not change any value.
+**A replayed call does not raise for NaN or infinite coordinates. It returns NaN energy, forces, and charges for the affected structure.** The dense engine reads nothing back from the GPU per replay, and raising would add such a read. The neighbor-list engine already reads one value per replay (whether its neighbor capacity was exceeded), but it returns NaN too, so that a replay behaves the same whichever engine a layout uses. The captured graph marks the outputs itself. For finite coordinates the marking does not change any value.
 
 - In a batch only the structure with the non-finite coordinate turns into NaN, including its padding rows. The other structures keep their correct results. Padding atoms (`numbers == 0`) may have any coordinates.
 - Every other call of a `cuda_graph=True` calculator raises `ValueError`, like the regular path: the first call of a layout, a call that records a graph (also when a denser geometry makes the neighbor-list engine record its graph again), the first reuse of a graph for a smaller row count, and all requests that do not replay. No graph is recorded with non-finite coordinates.
