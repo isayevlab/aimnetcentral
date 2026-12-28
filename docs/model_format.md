@@ -192,6 +192,8 @@ The envelope function defines how the SR interaction decays at the cutoff:
 - `needs_dispersion=False` and `has_embedded_d3ts=True` for D3TS models
 - Cannot be modified at runtime
 
+Versions 0.2.5 and 0.2.6 refuse to load a file with `has_embedded_d3ts=True` if the output has any other name than `d3ts`. Use the name `d3ts` for a model that has to load there.
+
 Export and conversion refuse a model that has both kinds of dispersion, which would count it twice, or more than one DFTD3/D3BJ output.
 
 ### No Dispersion
@@ -616,6 +618,8 @@ print(list(model.state_dict()))
 - For outputs numbered `0`, `1`, ..., list the same classes in the same order under names of your choice, subject to the rules in [Unnamed Outputs](#unnamed-outputs).
 
 Files converted with version 0.2.6 or earlier may contain untrained weights if the converter printed `WARNING: Unexpected missing keys`. Convert those archives again.
+
+In some legacy archives the learned dispersion module has the class name `D3BJ`. The YAML must list it as `D3TS`. The converter now stops if the YAML omits this output or lists it as `DFTD3` or `D3BJ`, but version 0.2.6 and earlier replaced it by an external DFT-D3 with the wrong parameters. Convert a model again if it was made that way. The converted file no longer contains the module, so loading it gives no error.
 
 #### Issue: Implemented Species Mismatch
 
