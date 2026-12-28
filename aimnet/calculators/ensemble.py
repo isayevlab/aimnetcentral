@@ -212,7 +212,7 @@ class AIMNet2EnsembleCalculator:
     @property
     def metadata(self) -> Mapping[str, Any] | None:
         """Read-only metadata entries that are equal in all members, or None if a member has no metadata."""
-        first, *others = [calc.metadata for calc in self._calculators]
+        first, *others = (calc.metadata for calc in self._calculators)
         if first is None or any(other is None for other in others):
             return None
         return MappingProxyType({
