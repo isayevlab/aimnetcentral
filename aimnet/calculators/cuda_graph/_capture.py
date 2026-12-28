@@ -88,9 +88,10 @@ def acquire_stream(device: torch.device) -> torch.cuda.Stream:
       of intermediates that the pool exists for.
 
     The exception holds for all memory the graphs of a pool share, not only for workspaces. With ``max_split_size_mb``
-    set in ``PYTORCH_CUDA_ALLOC_CONF``, a later capture into the pool that finds no free device memory makes the
-    allocator return free blocks of the pool to the device and try again (``release_available_cached_blocks`` in
-    ``CUDACachingAllocator.cpp``, read for torch 2.14.1). It takes blocks of the capture stream of at least that size,
+    set in ``PYTORCH_ALLOC_CONF`` (or its older name ``PYTORCH_CUDA_ALLOC_CONF``), a later capture into the pool that
+    finds no free device memory makes the allocator return free blocks of the pool to the device and try again
+    (``release_available_cached_blocks`` in ``CUDACachingAllocator.cpp``, read for torch 2.14.1). It takes blocks of
+    the capture stream of at least that size,
     which are never split, outside expandable segments, whether or not the pool has an owner. If the second attempt
     succeeds, nothing is raised, and the earlier graphs of the pool refer to unmapped memory. The option is off by
     default.
