@@ -17,6 +17,7 @@ import torch
 from conftest import CAFFEINE_FILE, load_mol
 
 from aimnet.calculators import AIMNet2Calculator
+from aimnet.calculators.cuda_graph import _capture as capture_module
 from aimnet.calculators.cuda_graph import cache as cache_module
 from aimnet.calculators.cuda_graph import dense, sparse
 
@@ -375,6 +376,22 @@ class TestBudget:
                 _assert_close_all(graph(small, forces=True), regular(small, forces=True))
         _settle()
         assert cache._gen is None and not cache._engines and pid not in _live_pools()
+
+    def test_accounting_covers_everything_a_capture_keeps(self, make_pair, caffeine):
+        """The cuBLAS workspaces of the capture stream (two of 8.1 MiB) are part of the pool, not of the regular one,
+        where neither the budget nor ``memory_stats`` would see them."""
+        if capture_module._workspaces_outlive_graphs(torch.__version__):
+            pytest.skip("this PyTorch keeps the workspaces in the regular pool")
+        graph, regular = make_pair()
+        for data in (caffeine, _water_cluster(4)):
+            graph(data, forces=True)  # first sighting: loads whatever the regular path keeps
+            regular(data, forces=True)
+            _settle()
+            before, retained = torch.cuda.memory_reserved(), graph._cuda_graph.memory_stats()["retained"]
+            graph(data, forces=True)
+            _settle()
+            growth = graph._cuda_graph.memory_stats()["retained"] - retained
+            assert torch.cuda.memory_reserved() - before <= growth + 2 * SEGMENT
 
 
 class TestSparseRebuild:

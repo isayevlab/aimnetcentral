@@ -42,7 +42,9 @@ Memory:
 
 * the graphs of a calculator share one memory pool (a *generation*, ``_Generation``), created by the first capture:
   graphs are replayed one at a time and their outputs are copied before another replay, so their intermediates can
-  share memory. The pool holds what its graphs use and keeps the blocks of dropped graphs reserved for later captures;
+  share memory. The pool holds what its graphs use, their cuBLAS workspaces included, and keeps the blocks of dropped
+  graphs reserved for later captures. It has its own capture stream, so dropping a graph never touches memory that a
+  graph of another calculator uses;
 * the cache retains the pool's reserved segments plus the engines' own buffers outside it (static inputs, masks,
   neighbor buffers), both measured from the allocator when a graph is captured or rebuilt (never on replay). An
   engine is admitted only if this total stays within ``cache_memory_fraction`` of the device memory; otherwise its
@@ -78,6 +80,7 @@ from .._graph_options import (
     cuda_graph_platform_problem,
     external_stacklevel,
 )
+from ._capture import acquire_stream, compiled_forward_invalidates_graphs, release_stream
 from .contracts import ModelContract
 from .dense import GraphedEF, StaticDenseAIMNet2, check_dense_model
 from .sparse import AutoGraphedSparseEF, check_sparse_model
@@ -122,17 +125,25 @@ def _failure(exc: Exception) -> str:
 
 
 class _Generation:
-    """Owner of the graph memory pool (``torch.cuda.MemPool``) the cached graphs are captured into.
+    """Owner of the graph memory pool (``torch.cuda.MemPool``) the cached graphs are captured into, and of the stream
+    they are captured on (``_capture.acquire_stream``).
 
     PyTorch keeps a pool while its owner or a graph captured into it is alive, so graphs can be dropped and
     recaptured into the same pool. ``retire`` drops the owner; once its graphs are gone too, the pool's segments are
-    released (``empty_cache`` returns them to the device). A retired generation is never captured into again."""
+    released (``empty_cache`` returns them to the device). A retired generation is never captured into again.
 
-    __slots__ = ("pool", "pool_bytes")
+    Dropping one graph frees the cuBLAS workspaces that all graphs of the stream use. They are blocks of this pool, so
+    the remaining graphs keep writing to memory that the pool owns, as they do with their other intermediates. (Torch
+    2.10 and 2.11 differ, and ``max_split_size_mb`` makes an exception: see ``warm_up`` and ``acquire_stream``.)"""
+
+    __slots__ = ("__weakref__", "_release", "_stream", "pool", "pool_bytes")
 
     def __init__(self, device: torch.device):
         with torch.cuda.device(device):
             self.pool: torch.cuda.MemPool | None = torch.cuda.MemPool()
+        self._stream = acquire_stream(device)
+        # Runs once: on ``retire``, or when a calculator is deleted without it.
+        self._release = weakref.finalize(self, release_stream, self._stream, self.pool.id)
         self.pool_bytes = 0  # reserved segments, as of the last ``measure``
 
     @property
@@ -140,6 +151,12 @@ class _Generation:
         if self.pool is None:
             raise RuntimeError("the CUDA-graph memory pool was retired")
         return self.pool.id
+
+    @property
+    def stream(self) -> torch.cuda.Stream:
+        if self.pool is None:
+            raise RuntimeError("the CUDA-graph memory pool was retired")
+        return self._stream
 
     def measure(self) -> list:
         """The pool's segments from the allocator snapshot (capture / rebuild / diagnostic boundaries only)."""
@@ -157,6 +174,7 @@ class _Generation:
 
     def retire(self) -> None:
         self.pool = None
+        self._release()
         self.pool_bytes = 0
 
 
@@ -292,6 +310,11 @@ class CUDAGraphCache:
             return "train=True"
         if isinstance(calc.model, torch.jit.ScriptModule):
             return "TorchScript (.jpt) models are not supported"
+        if compiled_forward_invalidates_graphs(getattr(calc, "_compile_kwargs", None)):
+            return (
+                "compile_model=True with a torch.compile mode that records CUDA graphs itself, such as reduce-overhead, "
+                "invalidates captured graphs on torch 2.10 and 2.11; use torch >= 2.12 or another compile mode"
+            )
         try:
             check_dense_model(calc.model)
             check_sparse_model(calc.model, None)
@@ -514,7 +537,7 @@ class CUDAGraphCache:
             if padded is not None:
                 z, q = padded
                 engine = StaticDenseAIMNet2(calc, z.to(torch.int64), q, padded=True)
-                runner = GraphedEF(engine, x, forces=forces, pool=gen.id)
+                runner = GraphedEF(engine, x, forces=forces, pool=gen)
             else:
                 # The key owns a value snapshot, so the runner must own the same immutable
                 # snapshot, never caller storage (including already-CUDA same-dtype inputs).
@@ -524,7 +547,7 @@ class CUDAGraphCache:
                 if calc.nb_threshold >= N:
                     d3_cutoff = _packed_d3_cutoff(calc) if packed else None
                     engine = StaticDenseAIMNet2(calc, z, q, d3_cutoff=d3_cutoff)
-                    runner = GraphedEF(engine, x, forces=forces, pool=gen.id)
+                    runner = GraphedEF(engine, x, forces=forces, pool=gen)
                 else:
                     runner = AutoGraphedSparseEF(calc, z, q, x, forces=forces, pool=gen)
             self.captures += 1

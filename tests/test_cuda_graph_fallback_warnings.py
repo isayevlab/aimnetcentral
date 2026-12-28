@@ -4,6 +4,9 @@ These tests run without a GPU: the calculator is CUDA-labelled with a stub model
 and the dependency, platform and hardware probes are monkeypatched.
 """
 
+import collections
+import ctypes
+import sys
 import types
 import warnings
 
@@ -13,6 +16,7 @@ import torch
 import aimnet.calculators._graph_options as graph_options
 import aimnet.calculators.calculator as calculator_module
 from aimnet.calculators import AIMNet2Calculator
+from aimnet.calculators.cuda_graph import _capture
 from aimnet.calculators.cuda_graph import cache as cache_module
 from aimnet.kernels import triton_support
 
@@ -199,6 +203,55 @@ def test_compile_precedence_warnings(monkeypatch, stub_model):
     assert any("inference_kernels=True has no effect on compiled calls" in m for m in messages)
 
 
+@pytest.mark.parametrize(
+    ("compile_kwargs", "globally", "records"),
+    [
+        ({"mode": "reduce-overhead"}, False, True),
+        ({"mode": "max-autotune"}, False, True),
+        ({"options": {"triton.cudagraphs": True}}, False, True),
+        ({"backend": "cudagraphs"}, False, True),
+        ({}, True, True),
+        ({"mode": "max-autotune-no-cudagraphs"}, True, True),  # the mode leaves the global setting alone
+        ({}, False, False),
+        (None, False, False),
+        ({"mode": "default"}, False, False),
+        ({"mode": "max-autotune-no-cudagraphs"}, False, False),
+        ({"options": {"triton.cudagraphs": False}}, True, False),
+        ({"backend": "aot_eager"}, True, False),
+    ],
+)
+@pytest.mark.parametrize("old_torch", [True, False], ids=["torch-2.11", "torch-2.12"])
+def test_compile_modes_that_record_graphs_refuse_replay_on_old_torch(
+    monkeypatch, stub_model, compile_kwargs, globally, records, old_torch
+):
+    """Before torch 2.12 the compiled forward would invalidate the calculator's own graphs: warn once, keep it
+    compiled, never capture. Later versions and other compile modes keep replay."""
+    from torch._inductor import config
+
+    outlive = _capture._workspaces_outlive_graphs
+    version = "2.11.0" if old_torch else "2.12.0"
+    monkeypatch.setattr(_capture, "_workspaces_outlive_graphs", lambda _: outlive(version))
+    monkeypatch.setattr(config.triton, "cudagraphs", globally)
+    monkeypatch.setattr(torch, "compile", lambda model, **kwargs: model)
+    # The stub passes for a supported model, so that only the compile mode can refuse it.
+    monkeypatch.setattr(cache_module, "check_dense_model", lambda model: None)
+    monkeypatch.setattr(cache_module, "check_sparse_model", lambda model, pool: None)
+    monkeypatch.setattr(cache_module.ModelContract, "snapshot", lambda self: ())
+    with pytest.warns(UserWarning) as record:
+        calc = AIMNet2Calculator(
+            stub_model, device="cuda", compile_model=True, compile_kwargs=compile_kwargs, cuda_graph=True
+        )
+    assert calc._compiled_forward is not None
+    refused = _graph_warnings(record)
+    precedence = [w for w in record if "compile_model=True with cuda_graph=True" in str(w.message)]
+    if records and old_torch:
+        assert calc._cuda_graph is None and not precedence
+        assert len(refused) == 1 and "reduce-overhead" in refused[0] and "torch >= 2.12" in refused[0]
+    else:
+        assert calc._cuda_graph is not None and len(precedence) == 1
+        assert not refused
+
+
 @pytest.fixture
 def fresh_triton_probe():
     triton_support._unsupported_reason.cache_clear()
@@ -237,3 +290,62 @@ def test_force_tolerance_rejects_differences_above_fp32_noise():
     off = (torch.zeros(1), ref["forces"] + 5e-4, torch.zeros(1, 4))
     with pytest.raises(RuntimeError, match="forces"):
         cache_module.CUDAGraphCache._compare(*off, ref, forces=True, B=1, N=4)
+
+
+class _Driver:
+    """The three functions of the CUDA driver that ``_create_stream`` calls; ``absent`` names one it does not export."""
+
+    def __init__(self, error=0, absent=None):
+        self.error, self.absent, self.depth, self.flags = error, absent, 0, []
+
+    def __getattribute__(self, name):
+        if name == object.__getattribute__(self, "absent"):
+            raise AttributeError(f"libcuda.so.1: undefined symbol: {name}")
+        return object.__getattribute__(self, name)
+
+    def cuCtxPushCurrent_v2(self, context):
+        self.depth += 1
+        return 0
+
+    def cuCtxPopCurrent_v2(self, context):
+        self.depth -= 1
+        return 0
+
+    def cuStreamCreate(self, stream, flags):
+        self.flags.append(flags)
+        if self.error == 0:
+            stream._obj.value = 0x1234
+        return self.error
+
+
+@pytest.mark.parametrize(
+    ("driver", "error", "message"),
+    [
+        (None, OSError, "aimnet-no-such-driver"),
+        (_Driver(absent="cuCtxPushCurrent_v2"), AttributeError, "cuCtxPushCurrent_v2"),
+        (_Driver(absent="cuStreamCreate"), AttributeError, "cuStreamCreate"),
+        (_Driver(error=2), RuntimeError, r"no CUDA stream could be created .*CUDA driver error 2"),
+    ],
+    ids=["no-library", "no-context-symbol", "no-stream-symbol", "create-fails"],
+)
+def test_capture_stream_failure_is_reported_and_leaves_nothing_behind(monkeypatch, driver, error, message):
+    """Each driver failure raises an error that names it (the cache turns that into a fallback), restores the CUDA
+    context and keeps no stream, so a later attempt works. The GPU suite checks the fallback itself."""
+    load, working = ctypes.CDLL, _Driver()
+    retired = collections.defaultdict(collections.deque)
+    monkeypatch.setattr(_capture, "_RETIRED_STREAMS", retired)
+    context = types.SimpleNamespace(context=1)
+    monkeypatch.setitem(sys.modules, "warp", types.SimpleNamespace(device_from_torch=lambda device: context))
+    monkeypatch.setattr(torch.cuda, "ExternalStream", lambda pointer, device: (pointer, device))
+    device = torch.device("cuda", 0)
+
+    # A missing library is a real loader error; the other drivers load.
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: load("aimnet-no-such-driver") if driver is None else driver)
+    with pytest.raises(error, match=message):
+        _capture.acquire_stream(device)
+    assert not any(retired.values())
+    assert driver is None or driver.depth == 0
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: working)
+    assert _capture.acquire_stream(device) == (0x1234, 0)
+    assert working.depth == 0 and working.flags == [1]  # non-blocking: a capture on torch 2.12 needs it
