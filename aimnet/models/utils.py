@@ -935,6 +935,10 @@ def _check_output_settings(model: nn.Module, archive_outputs: Mapping[str, nn.Mo
     _warn_unchecked_settings(unchecked)
 
 
+class WeightsMismatchError(RuntimeError):
+    """The weights to convert or export do not fit the model built from the YAML config."""
+
+
 def load_state_dict_strict(
     model: nn.Module,
     state_dict: Mapping[str, Tensor],
@@ -964,10 +968,15 @@ def load_state_dict_strict(
 
     Raises
     ------
-    RuntimeError
+    WeightsMismatchError
         If weights are missing, have no place in the model, or differ in shape.
     """
-    load_result = model.load_state_dict(state_dict, strict=False)
+    mismatch = f"The weights in {source} do not match the model built from the YAML config. "
+    advice = f"Check that the YAML describes the architecture of this {container}, including the names of its outputs."
+    try:
+        load_result = model.load_state_dict(state_dict, strict=False)
+    except RuntimeError as exc:  # sizes differ
+        raise WeightsMismatchError(f"{mismatch}{exc}\n{advice}") from exc
     missing, unexpected = validate_state_dict_keys(
         load_result.missing_keys, load_result.unexpected_keys, removed_outputs=removed_outputs
     )
@@ -981,10 +990,8 @@ def load_state_dict_strict(
     missing = [k for k in missing if k not in constant_keys and k not in filled_later]
 
     if missing or unexpected:
-        raise RuntimeError(
-            f"The weights in {source} do not match the model built from the YAML config. "
-            f"Missing from the {container}: {missing}. Not in the model: {unexpected}. "
-            f"Check that the YAML describes the architecture of this {container}, including the names of its outputs."
+        raise WeightsMismatchError(
+            f"{mismatch}Missing from the {container}: {missing}. Not in the model: {unexpected}. {advice}"
         )
 
 

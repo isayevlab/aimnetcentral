@@ -686,6 +686,15 @@ def test_convert_command_fails_without_writing_a_file(tmp_path):
     assert runner.invoke(cli, ["convert", str(archive), str(config), str(out)]).exit_code != 0
     assert not out.exists()
 
+    named, _ = _write_archive(tmp_path, {**BASE, "srrep": SRREP}, indexed=False)
+    config = _write_yaml(tmp_path, BASE)
+    result = runner.invoke(cli, ["convert", str(named), str(config), str(out)])
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # any other exception reaches the user as a traceback
+    assert "Error: The weights in" in result.output
+    assert not out.exists()
+
+    archive, _ = _write_archive(tmp_path, {**BASE, "srrep": SRREP}, indexed=True)
     config = _write_yaml(tmp_path, {**BASE, "srrep": SRREP})
     assert runner.invoke(cli, ["convert", str(archive), str(config), str(out)]).exit_code == 0
     assert out.exists()

@@ -109,6 +109,27 @@ def test_export_fails_on_leftover_weights(tmp_path):
     _assert_refused(result, out, "Not in the model: ['outputs.extra.mlp.0.weight'")
 
 
+def _resize_a_weight(weights):
+    weights["mlps.0.0.weight"] = weights["mlps.0.0.weight"][:, :-1]
+
+
+@pytest.mark.parametrize(
+    ("edit", "text"),
+    [
+        (lambda weights: weights.pop("mlps.0.0.weight"), "Missing from the weights file: ['mlps.0.0.weight']"),
+        (_resize_a_weight, "size mismatch for mlps.0.0.weight"),
+    ],
+    ids=["missing", "resized"],
+)
+def test_export_command_reports_a_mismatch_without_a_traceback(tmp_path, edit, text):
+    result, out, _ = _export(tmp_path, BASE, edit=edit)
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # any other exception reaches the user as a traceback
+    assert result.output.count("Error: The weights in") == 1
+    assert text in result.output
+    assert not out.exists()
+
+
 def test_failed_export_keeps_an_existing_output_file(tmp_path):
     (tmp_path / "exported.pt").write_bytes(b"original artifact")
     result, out, _ = _export(tmp_path, BASE, edit=lambda weights: weights.pop("mlps.0.0.weight"))
