@@ -203,6 +203,55 @@ def test_compile_precedence_warnings(monkeypatch, stub_model):
     assert any("inference_kernels=True has no effect on compiled calls" in m for m in messages)
 
 
+@pytest.mark.parametrize(
+    ("compile_kwargs", "globally", "records"),
+    [
+        ({"mode": "reduce-overhead"}, False, True),
+        ({"mode": "max-autotune"}, False, True),
+        ({"options": {"triton.cudagraphs": True}}, False, True),
+        ({"backend": "cudagraphs"}, False, True),
+        ({}, True, True),
+        ({"mode": "max-autotune-no-cudagraphs"}, True, True),  # the mode leaves the global setting alone
+        ({}, False, False),
+        (None, False, False),
+        ({"mode": "default"}, False, False),
+        ({"mode": "max-autotune-no-cudagraphs"}, False, False),
+        ({"options": {"triton.cudagraphs": False}}, True, False),
+        ({"backend": "aot_eager"}, True, False),
+    ],
+)
+@pytest.mark.parametrize("old_torch", [True, False], ids=["torch-2.11", "torch-2.12"])
+def test_compile_modes_that_record_graphs_refuse_replay_on_old_torch(
+    monkeypatch, stub_model, compile_kwargs, globally, records, old_torch
+):
+    """Before torch 2.12 the compiled forward would invalidate the calculator's own graphs: warn once, keep it
+    compiled, never capture. Later versions and other compile modes keep replay."""
+    from torch._inductor import config
+
+    outlive = _capture._workspaces_outlive_graphs
+    version = "2.11.0" if old_torch else "2.12.0"
+    monkeypatch.setattr(_capture, "_workspaces_outlive_graphs", lambda _: outlive(version))
+    monkeypatch.setattr(config.triton, "cudagraphs", globally)
+    monkeypatch.setattr(torch, "compile", lambda model, **kwargs: model)
+    # The stub passes for a supported model, so that only the compile mode can refuse it.
+    monkeypatch.setattr(cache_module, "check_dense_model", lambda model: None)
+    monkeypatch.setattr(cache_module, "check_sparse_model", lambda model, pool: None)
+    monkeypatch.setattr(cache_module.ModelContract, "snapshot", lambda self: ())
+    with pytest.warns(UserWarning) as record:
+        calc = AIMNet2Calculator(
+            stub_model, device="cuda", compile_model=True, compile_kwargs=compile_kwargs, cuda_graph=True
+        )
+    assert calc._compiled_forward is not None
+    refused = _graph_warnings(record)
+    precedence = [w for w in record if "compile_model=True with cuda_graph=True" in str(w.message)]
+    if records and old_torch:
+        assert calc._cuda_graph is None and not precedence
+        assert len(refused) == 1 and "reduce-overhead" in refused[0] and "torch >= 2.12" in refused[0]
+    else:
+        assert calc._cuda_graph is not None and len(precedence) == 1
+        assert not refused
+
+
 @pytest.fixture
 def fresh_triton_probe():
     triton_support._unsupported_reason.cache_clear()

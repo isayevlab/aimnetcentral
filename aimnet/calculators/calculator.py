@@ -221,7 +221,9 @@ class AIMNet2Calculator:
         disabled. Requested replay that cannot apply warns once per
         calculator and reason (CPU device, ``deterministic=True``,
         unsupported model, ``nvalchemi-toolkit-ops < 0.5.0`` or
-        ``warp-lang < 1.16``, ROCm, or one of the call-level reasons above).
+        ``warp-lang < 1.16``, ROCm, on torch 2.10 and 2.11 a compile mode that
+        records CUDA graphs itself, such as ``reduce-overhead``, or one of the
+        call-level reasons above).
         With ``compile_model=True``, replayed calls run the eager model, not
         the compiled forward. :meth:`clear_cuda_graphs` releases the
         captured graphs and their memory pool.
@@ -333,6 +335,7 @@ class AIMNet2Calculator:
         # ``self.model`` makes checkpoints and higher derivatives operate on a
         # Dynamo wrapper instead of the AIMNet2 instance.
         self._compiled_forward: Callable[[dict[str, Tensor]], dict[str, Tensor]] | None = None
+        self._compile_kwargs: dict[str, Any] | None = None  # as passed to torch.compile; None without compilation
         if compile_model:
             if isinstance(self.model, torch.jit.ScriptModule):
                 raise ValueError("compile_model=True is not supported for legacy TorchScript .jpt models.")
@@ -342,6 +345,7 @@ class AIMNet2Calculator:
                 raise ValueError(
                     "compile_kwargs['fullgraph']=False is not supported; compiled inference requires a full graph."
                 )
+            self._compile_kwargs = kwargs
             self._compiled_forward = cast(
                 Callable[[dict[str, Tensor]], dict[str, Tensor]],
                 torch.compile(self.model, **kwargs),

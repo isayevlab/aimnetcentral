@@ -80,7 +80,7 @@ from .._graph_options import (
     cuda_graph_platform_problem,
     external_stacklevel,
 )
-from ._capture import acquire_stream, release_stream
+from ._capture import acquire_stream, compiled_forward_invalidates_graphs, release_stream
 from .contracts import ModelContract
 from .dense import GraphedEF, StaticDenseAIMNet2, check_dense_model
 from .sparse import AutoGraphedSparseEF, check_sparse_model
@@ -310,6 +310,11 @@ class CUDAGraphCache:
             return "train=True"
         if isinstance(calc.model, torch.jit.ScriptModule):
             return "TorchScript (.jpt) models are not supported"
+        if compiled_forward_invalidates_graphs(getattr(calc, "_compile_kwargs", None)):
+            return (
+                "compile_model=True with a torch.compile mode that records CUDA graphs itself, such as reduce-overhead, "
+                "invalidates captured graphs on torch 2.10 and 2.11; use torch >= 2.12 or another compile mode"
+            )
         try:
             check_dense_model(calc.model)
             check_sparse_model(calc.model, None)

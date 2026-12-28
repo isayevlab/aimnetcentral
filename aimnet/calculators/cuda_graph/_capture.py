@@ -8,6 +8,8 @@ import ctypes
 import re
 import sys
 import warnings
+from collections.abc import Mapping
+from typing import Any
 
 import torch
 
@@ -25,6 +27,25 @@ def _workspaces_outlive_graphs(version: str) -> bool:
     reverse only pins some memory."""
     match = re.match(r"(\d+)\.(\d+)", version)
     return match is not None and (int(match[1]), int(match[2])) < (2, 12)
+
+
+def compiled_forward_invalidates_graphs(compile_kwargs: Mapping[str, Any] | None) -> bool:
+    """Whether a calculator's own ``torch.compile`` forward would invalidate the graphs the calculator caches.
+
+    ``compile_kwargs``: the arguments of ``torch.compile``, None without compilation. True on torch 2.10 and 2.11 (see
+    ``warm_up``) when the compiled code records CUDA graphs. The setting is resolved as the Inductor backend does it:
+    from the options, or else the mode (``reduce-overhead`` and ``max-autotune`` turn it on), or else the global
+    configuration (``TORCHINDUCTOR_CUDAGRAPHS``). A backend passed as a callable is not inspected."""
+    if compile_kwargs is None or not _workspaces_outlive_graphs(torch.__version__):
+        return False
+    backend = compile_kwargs.get("backend", "inductor")
+    if backend != "inductor":
+        return backend == "cudagraphs"
+    from torch._inductor import config, list_mode_options
+
+    mode = compile_kwargs.get("mode")
+    settings = {**(list_mode_options(mode) if mode else {}), **(compile_kwargs.get("options") or {})}
+    return bool(settings.get("triton.cudagraphs", config.triton.cudagraphs))
 
 
 def _create_stream(index: int) -> torch.cuda.Stream:
@@ -122,8 +143,9 @@ def warm_up(fn, x: torch.Tensor, warmup: int, stream: torch.cuda.Stream) -> None
     regular pool, once per stream, and no graph can free them. ``torch._C._cuda_clearCublasWorkspaces()`` can: it frees
     the workspaces of every stream of the process, and ``torch.compile`` calls it around each of its own CUDA-graph
     recordings (``mode="reduce-overhead"`` or ``"max-autotune"``). The next ``empty_cache()`` then unmaps them, and all
-    cached graphs are invalid: a replay overwrites memory that others use by now, or ends in a fatal CUDA error. Nothing
-    here detects that; ``docs/cuda_graph.md`` tells users not to combine the two on these versions. From torch 2.12 on
+    cached graphs are invalid: a replay overwrites memory that others use by now, or ends in a fatal CUDA error. A
+    calculator compiled in such a mode gets no graphs on these versions (``compiled_forward_invalidates_graphs``).
+    Other compiled models of the process are not detected; ``docs/cuda_graph.md`` warns about them. From torch 2.12 on
     the workspaces are blocks of the graph pool, which that call leaves reserved."""
     if not _workspaces_outlive_graphs(torch.__version__):
         for _ in range(warmup):
