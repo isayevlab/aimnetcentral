@@ -584,6 +584,31 @@ class TestNewFormat:
         c6_alpha_kwargs = stripped_config["kwargs"]["outputs"]["c6_alpha"]["kwargs"]
         assert "ptfile" not in c6_alpha_kwargs
 
+    def test_split_lr_modules_names_the_removed_outputs(self):
+        from aimnet.models.utils import split_lr_modules, strip_lr_modules_from_yaml
+
+        dftd3 = {"class": "aimnet.modules.DFTD3", "kwargs": {"s8": 0.4, "a1": 0.5, "a2": 3.0}}
+        outputs = {
+            "disp": dftd3,
+            "lrcoulomb": {"class": "aimnet.modules.LRCoulomb", "kwargs": {"rc": 4.6}},
+            "dipole": {"class": "aimnet.modules.Dipole"},
+        }
+        config = {"class": "aimnet.models.AIMNet2", "kwargs": {"outputs": outputs}}
+        tabulated = {"outputs.disp.c6ab": torch.zeros(1), "outputs.disp.r4r2": torch.zeros(1)}
+
+        split = split_lr_modules(config, tabulated)
+        assert list(split.config["kwargs"]["outputs"]) == ["dipole", "srcoulomb"]
+        assert split.removed_outputs == {"disp", "lrcoulomb"}
+        assert split.unlisted_dispersion == frozenset()
+        assert strip_lr_modules_from_yaml(config, tabulated) == tuple(split)[:7]
+
+        # A learned module in the weights is not replaced by the metadata of a tabulated one.
+        assert split_lr_modules(config, {"outputs.disp.r4r2": torch.zeros(1)}).removed_outputs == {"lrcoulomb"}
+
+        split = split_lr_modules({"kwargs": {"outputs": {}}}, tabulated)
+        assert (split.removed_outputs, split.unlisted_dispersion) == (frozenset(), {"disp"})
+        assert split.needs_dispersion is False
+
     def test_disp_param_shape_mismatch_handling(self, tmp_path):
         """Test that disp_param0 shape mismatch is handled correctly."""
         from aimnet.modules.lr import DispParam

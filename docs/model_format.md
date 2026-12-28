@@ -179,7 +179,7 @@ The envelope function defines how the SR interaction decays at the cutoff:
 
 ### External DFTD3 (`needs_dispersion=True`)
 
-- DFTD3/D3BJ module removed from model during export
+- DFTD3/D3BJ module removed from model during export, whatever its output is called
 - D3 parameters (`s6`, `s8`, `a1`, `a2`) stored in `d3_params` metadata
 - Calculator creates external DFTD3 module
 - Cutoff can be configured via `set_dftd3_cutoff()` for external DFTD3 only
@@ -188,9 +188,13 @@ The envelope function defines how the SR interaction decays at the cutoff:
 
 ### Embedded D3TS
 
-- D3TS (learned parameters) remains embedded in model
-- `needs_dispersion=False` for D3TS models
+- D3TS (learned parameters) remains embedded in model, whatever its output is called
+- `needs_dispersion=False` and `has_embedded_d3ts=True` for D3TS models
 - Cannot be modified at runtime
+
+Versions 0.2.5 and 0.2.6 refuse to load a file with `has_embedded_d3ts=True` if the output has any other name than `d3ts`. Use the name `d3ts` for a model that has to load there.
+
+Export and conversion refuse a model that has both kinds of dispersion, which would count it twice, or more than one DFTD3/D3BJ output.
 
 ### No Dispersion
 
@@ -245,7 +249,7 @@ aimnet export weights.pt model_v2.pt --model config.yaml --sae sae.yaml
 2. Strip LRCoulomb/DFTD3 modules from config
 3. Add SRCoulomb if LRCoulomb was present (requires determinable `rc`)
 4. Build core model from modified config
-5. Load weights (with `strict=False` for module changes)
+5. Load weights and check that none are missing or left over (see [Weights That Do Not Match](#weights-that-do-not-match))
 6. Bake SAE into `atomic_shift.shifts.weight` as float64
 7. Mask unimplemented species (set NaN in `afv.weight`)
 8. Save with metadata
@@ -263,6 +267,18 @@ aimnet export weights.pt model.pt \
 Explicit flags override auto-detection from config, subject to canonical consistency: `--no-coulomb` is invalid when `sr_embedded` is detected, and enabled dispersion requires `s8`, `a1`, and `a2`. For a trusted local custom constructor, repeat `--model-import-path` with each exact dotted path or trusted namespace pattern required by the model YAML.
 
 Export validates the complete canonical artifact before serialization. It writes a sibling temporary file and atomically replaces the destination only after serialization succeeds, so validation or save failures preserve an existing output file.
+
+### Weights That Do Not Match
+
+If the weights file lacks a tensor that the model needs, or has one with no place in the model built from the YAML, the command lists the keys, exits with a nonzero status, and writes no file. Only these differences are accepted:
+
+- Weights of the `LRCoulomb` and `DFTD3`/`D3BJ` outputs, which export replaces by metadata, and the cutoff of the `SRCoulomb` that it adds.
+- The mass table (`outputs.dipole.mass`, `outputs.quadrupole.mass`) of a `dipole` or `quadrupole` output that only the weights file or only the YAML has.
+- The reference data of a `DispParam` with a `ptfile`, which is read from that file.
+
+If the weights contain a tabulated DFT-D3 output that the YAML does not list, export stops as well, because the model would lose its dispersion energy. Add the output to the YAML, or pass `--no-dispersion` to export the model without it.
+
+Models exported with version 0.2.6 or earlier may contain untrained weights if the command printed `WARNING: Unexpected missing keys`. Export those again.
 
 ## Converting Legacy Models
 
@@ -290,8 +306,7 @@ aimnet convert model.jpt config.yaml model_v2.pt
 | Legacy                | New                         |
 | --------------------- | --------------------------- |
 | `outputs.lrcoulomb.*` | Removed                     |
-| `outputs.dftd3.*`     | Removed                     |
-| `outputs.d3bj.*`      | Removed                     |
+| `DFTD3`/`D3BJ` output | Removed                     |
 | (none)                | `outputs.srcoulomb.*` added |
 | `outputs.<index>.*`   | `outputs.<YAML name>.*`     |
 | `impemented_species`  | Removed (sic)               |
@@ -319,7 +334,7 @@ Some legacy archives, such as AQuaRef, store their outputs as a list, so the wei
 
 Only what the archive exposes can be checked. If it does not expose a setting, the converter gives a warning that names the setting, and the value is used without a check. If the warning names a D3 parameter (`s6`, `s8`, `a1` or `a2`), check `d3_params` in the metadata, because a default may have been recorded. Settings that only the archive has are not reported, and the `envelope` of `LRCoulomb` is not checked: the converter always uses `exp`. Values stored as weights or buffers, such as the `rc` of `SRRep`, come from the archive, and so do the Coulomb cutoff and the D3 parameters in the metadata.
 
-For archives with named outputs, only the names and shapes of the weights are checked. Differences in classes and settings are not detected, so compare energies as described in [Validate Conversion](#3-validate-conversion).
+For archives with named outputs, only the names and shapes of the weights are checked, and that a dispersion output is tabulated or learned in both the archive and the YAML. Other differences in classes and settings are not detected, so compare energies as described in [Validate Conversion](#3-validate-conversion).
 
 ## Loading Models
 
@@ -603,6 +618,8 @@ print(list(model.state_dict()))
 - For outputs numbered `0`, `1`, ..., list the same classes in the same order under names of your choice, subject to the rules in [Unnamed Outputs](#unnamed-outputs).
 
 Files converted with version 0.2.6 or earlier may contain untrained weights if the converter printed `WARNING: Unexpected missing keys`. Convert those archives again.
+
+In some legacy archives the learned dispersion module has the class name `D3BJ`. The YAML must list it as `D3TS`. The converter now stops if the YAML omits this output or lists it as `DFTD3` or `D3BJ`, but version 0.2.6 and earlier replaced it by an external DFT-D3 with the wrong parameters. Convert a model again if it was made that way. The converted file no longer contains the module, so loading it gives no error.
 
 #### Issue: Implemented Species Mismatch
 

@@ -1574,6 +1574,19 @@ def test_truthful_embedded_d3ts_config_passes() -> None:
     assert model_config["kwargs"]["outputs"]["d3ts"]["class"] == "aimnet.modules.D3TS"
 
 
+@pytest.mark.parametrize("name", ["d3bj", "dftd3", "disp"])
+def test_embedded_d3ts_is_recognized_under_any_output_name(name) -> None:
+    model_yaml = _D3TS_MODEL_YAML.replace("d3ts:", f"{name}:")
+    flags = {"needs_coulomb": False, "coulomb_mode": "none", "has_embedded_lr": True}
+    validate_v2_artifact(_v2_data(model_yaml, needs_dispersion=False, has_embedded_d3ts=True, **flags))
+    # Artifacts in circulation hold D3TS under `d3bj` without declaring it.
+    validate_v2_artifact(_v2_data(model_yaml, needs_dispersion=False, **{**flags, "has_embedded_lr": False}))
+    with pytest.raises(ValueError, match="counted twice"):
+        validate_v2_artifact(
+            _v2_data(model_yaml, needs_dispersion=True, d3_params={"s8": 1.0, "a1": 0.4, "a2": 4.0}, **flags)
+        )
+
+
 def test_registry_policy_admits_embedded_d3ts_and_disp_param_artifact_shape() -> None:
     """Finding 4 completeness fixture: the allowlist must admit the artifact
     shape this whole change exists for -- a DispParam module feeding a D3TS

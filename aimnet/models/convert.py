@@ -10,7 +10,7 @@ For programmatic use, import load_v1_model from aimnet.models.utils:
 
 import click
 
-from aimnet.models.utils import load_v1_model
+from aimnet.models.utils import WeightsMismatchError, load_v1_model
 
 
 @click.command()
@@ -27,4 +27,7 @@ def convert_legacy_jpt(jpt: str, yaml_config: str, output: str):
     Example:
         aimnet convert model.jpt config.yaml model_new.pt
     """
-    load_v1_model(jpt, yaml_config, output)
+    try:
+        load_v1_model(jpt, yaml_config, output)
+    except WeightsMismatchError as exc:
+        raise click.ClickException(str(exc)) from exc

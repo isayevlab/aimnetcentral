@@ -39,7 +39,11 @@ from aimnet.models.artifact_validation import (
     validate_model_yaml,
     validate_v2_artifact_with_policy,
 )
-from aimnet.models.utils import strip_lr_modules_from_yaml, validate_state_dict_keys
+from aimnet.models.utils import (
+    has_d3ts_in_config,
+    load_state_dict_strict,
+    split_lr_modules,
+)
 
 
 def load_sae(sae_file: str) -> dict[int, float]:
@@ -146,6 +150,9 @@ def export_model(
 
     Example:
         aimnet export weights.pt model.pt --model config.yaml --sae model.sae
+
+    The command fails, and leaves the output path as it was, if the weights do
+    not match the model described by the YAML.
     """
     # Load model YAML
     print(f"Loading config from {model}")
@@ -162,8 +169,9 @@ def export_model(
     source_sd = torch.load(weights, map_location="cpu", weights_only=True)
 
     # Strip LR modules and detect flags
+    split = split_lr_modules(model_config, source_sd)
     core_config, coulomb_mode, needs_dispersion_auto, d3_params, coulomb_sr_rc, coulomb_sr_envelope, disp_ptfile = (
-        strip_lr_modules_from_yaml(model_config, source_sd)
+        split[:7]
     )
 
     # Serialize YAML BEFORE building module (build_module mutates the dict)
@@ -196,6 +204,16 @@ def export_model(
                 f"(missing: {missing}). Provide s8, a1, and a2 or use --no-dispersion."
             )
 
+    removed_outputs = split.removed_outputs
+    if split.unlisted_dispersion:
+        if needs_dispersion is not False:
+            raise click.ClickException(
+                "The weights contain tabulated DFT-D3 dispersion that the model YAML does not list: "
+                f"{sorted(split.unlisted_dispersion)}. "
+                "Add it to the YAML outputs, or use --no-dispersion to export the model without it."
+            )
+        removed_outputs |= split.unlisted_dispersion
+
     # Build model from modified config
     print("Building model...")
     core_model = build_module(
@@ -206,30 +224,32 @@ def export_model(
     if not isinstance(core_model, nn.Module):
         raise TypeError("Built module is not an nn.Module")
 
-    # Load weights with strict=False (modules may differ)
-    load_result = core_model.load_state_dict(source_sd, strict=False)
-
-    # Check for unexpected missing/extra keys
-    real_missing, real_unexpected = validate_state_dict_keys(load_result.missing_keys, load_result.unexpected_keys)
-    if real_missing:
-        print(f"WARNING: Unexpected missing keys: {real_missing}")
-    if real_unexpected:
-        print(f"WARNING: Unexpected extra keys in source: {real_unexpected}")
-    if not real_missing and not real_unexpected:
-        print("Loaded weights successfully")
-
-    # Load dispersion parameters from ptfile and inject into model
-    # (raw training weights don't contain disp_param0 buffer)
+    # The ptfile of a DispParam provides its disp_param0 buffer, which raw
+    # training weights may not contain.
+    disp_name, disp_module = None, None
     if disp_ptfile is not None:
+        disp_name, disp_module = next(
+            ((name, module) for name, module in core_model.named_modules() if hasattr(module, "disp_param0")),
+            (None, None),
+        )
+
+    load_state_dict_strict(
+        core_model,
+        source_sd,
+        source=weights,
+        container="weights file",
+        removed_outputs=removed_outputs,
+        filled_later=() if disp_name is None else (f"{disp_name}.disp_param0",),
+    )
+    print("Loaded weights successfully")
+
+    if disp_ptfile is not None and disp_module is not None:
         disp_params = torch.load(disp_ptfile, map_location="cpu", weights_only=True)
-        for _name, module in core_model.named_modules():
-            if hasattr(module, "disp_param0"):
-                # Resize buffer if needed (ptfile may have different shape than placeholder)
-                if module.disp_param0.shape != disp_params.shape:
-                    module.disp_param0 = torch.zeros_like(disp_params)
-                module.disp_param0.copy_(disp_params)
-                print(f"Loaded disp_param0 from {disp_ptfile}")
-                break
+        # Resize buffer if needed (ptfile may have different shape than placeholder)
+        if disp_module.disp_param0.shape != disp_params.shape:
+            disp_module.disp_param0 = torch.zeros_like(disp_params)
+        disp_module.disp_param0.copy_(disp_params)  # type: ignore[operator, union-attr]
+        print(f"Loaded disp_param0 from {disp_ptfile}")
 
     # Bake SAE into atomic_shift (float64)
     print("Baking SAE into atomic_shift...")
@@ -244,18 +264,9 @@ def export_model(
     # Set model to eval mode
     core_model.eval()
 
-    # Detect if model has any embedded LR modules that need nbmat_lr
-    outputs = model_config.get("kwargs", {}).get("outputs", {})
-    has_embedded_lr = False
-
-    # Check for embedded D3TS (uses NN-predicted C6/alpha, must stay embedded)
-    has_d3ts = any("D3TS" in outputs.get(k, {}).get("class", "") for k in ["dftd3", "d3bj", "d3ts"])
-    if has_d3ts:
-        has_embedded_lr = True
-
-    # Check for embedded SRCoulomb (model had LRCoulomb before conversion)
-    if coulomb_mode == "sr_embedded":
-        has_embedded_lr = True
+    # Embedded LR modules need nbmat_lr: D3TS, or SRCoulomb if the model had LRCoulomb
+    has_d3ts = has_d3ts_in_config(core_config)
+    has_embedded_lr = has_d3ts or coulomb_mode == "sr_embedded"
 
     # Create new format dict
     new_format = {

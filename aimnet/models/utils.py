@@ -12,13 +12,13 @@ from __future__ import annotations
 import contextlib
 import math
 import warnings
-from collections.abc import Iterator, Mapping
-from typing import Literal
+from collections.abc import Collection, Iterator, Mapping
+from typing import Literal, NamedTuple
 
 import torch
 from torch import Tensor, nn
 
-from aimnet.modules import AtomicShift, Dipole
+from aimnet.modules import D3TS, AtomicShift, Dipole
 
 
 def named_children_rec(module: nn.Module) -> Iterator[tuple[str, nn.Module]]:
@@ -114,6 +114,102 @@ def has_dispersion(model: nn.Module) -> bool:
     return any(name in ("dftd3", "d3bj", "d3ts") for name, _ in named_children_rec(model))
 
 
+DispersionKind = Literal["tabulated", "learned"]
+
+# What an output of a class this package does not know stands for, by its name.
+_DISPERSION_BY_NAME: dict[str, DispersionKind] = {"dftd3": "tabulated", "d3bj": "tabulated", "d3ts": "learned"}
+
+
+def _class_name(path: str) -> str:
+    return path.rsplit(".", 1)[-1]
+
+
+def _spec_dispersion_kind(spec: object) -> DispersionKind | None:
+    """Kind of dispersion that a YAML output describes, by its class path."""
+    name = _class_name(str(spec.get("class"))) if isinstance(spec, Mapping) else ""
+    if "D3TS" in name:
+        return "learned"
+    return "tabulated" if name in ("DFTD3", "D3BJ") else None
+
+
+def _module_dispersion_kind(module: nn.Module) -> DispersionKind | None:
+    """Kind of dispersion that a module computes, by its class or its reference data.
+
+    The class name ``D3BJ`` was used for both kinds, so it does not count. Only
+    a tabulated module holds the C6 reference table ``c6ab``; both kinds hold
+    ``r4r2``. Legacy archives store these as buffers or as parameters.
+    """
+    name = str(getattr(module, "original_name", type(module).__name__))
+    if "D3TS" in name:
+        return "learned"
+    if name == "DFTD3":
+        return "tabulated"
+    if hasattr(module, "c6ab"):
+        return "tabulated"
+    return "learned" if hasattr(module, "r4r2") else None
+
+
+def classify_dispersion_outputs(outputs: object, source_model: nn.Module | None = None) -> dict[str, DispersionKind]:
+    """Name every dispersion output of a model and say which kind it is.
+
+    ``DFTD3`` (formerly ``D3BJ``) has tabulated parameters and is moved out of
+    a converted model. ``D3TS`` uses parameters predicted by the network and
+    must stay in it. Either may be called ``dftd3``, ``d3bj``, or anything else,
+    so the class decides. The name decides only for a class that is neither.
+
+    Parameters
+    ----------
+    outputs : object
+        The ``outputs`` section of a model YAML.
+    source_model : nn.Module, optional
+        The model being converted. If given, only its modules are reported,
+        including those that the YAML does not list.
+
+    Returns
+    -------
+    dict
+        ``{name: "tabulated" | "learned"}``
+
+    Raises
+    ------
+    ValueError
+        If a module and the YAML output of the same name are of different kinds.
+    """
+    specs: Mapping = outputs if isinstance(outputs, Mapping) else {}
+    kinds: dict[str, DispersionKind] = {}
+    if source_model is None:
+        for name, spec in specs.items():
+            kind = _spec_dispersion_kind(spec) or _DISPERSION_BY_NAME.get(name)
+            if kind is not None:
+                kinds[name] = kind
+        return kinds
+
+    for name, module in named_children_rec(source_model):
+        found, stated = _module_dispersion_kind(module), _spec_dispersion_kind(specs.get(name))
+        if found is not None and stated is not None and found != stated:
+            raise ValueError(
+                f"Output {name!r} is a {found} dispersion module in the model but a {stated} one in the YAML. "
+                "DFTD3 is tabulated and D3TS is learned; the YAML must give the class that the model has."
+            )
+        kind = found or stated or _DISPERSION_BY_NAME.get(name)
+        if kind is not None:
+            kinds.setdefault(name, kind)
+    return kinds
+
+
+def classify_dispersion_weights(state_dict: Mapping[str, Tensor]) -> dict[str, DispersionKind]:
+    """Like :func:`classify_dispersion_outputs`, from the reference data in a state dict."""
+    kinds: dict[str, DispersionKind] = {}
+    for key in state_dict:
+        parts = key.split(".")
+        if len(parts) == 3 and parts[0] == "outputs":
+            if parts[2] == "c6ab":
+                kinds[parts[1]] = "tabulated"
+            elif parts[2] == "r4r2":
+                kinds.setdefault(parts[1], "learned")
+    return kinds
+
+
 def has_externalizable_dftd3(model: nn.Module) -> bool:
     """Check if model has DFTD3/D3BJ that can be externalized.
 
@@ -155,7 +251,9 @@ def has_embedded_tabulated_dftd3(model: nn.Module) -> bool:
 def has_d3ts(model: nn.Module) -> bool:
     """Check if model has D3TS module (learned dispersion parameters).
 
-    D3TS uses learned parameters from the NN and must stay embedded.
+    D3TS uses learned parameters from the NN and must stay embedded. It is found
+    by class under any name, and by the name ``d3ts`` in TorchScript models,
+    whose submodules are not ``D3TS`` instances.
 
     Parameters
     ----------
@@ -167,7 +265,7 @@ def has_d3ts(model: nn.Module) -> bool:
     bool
         True if D3TS module is found.
     """
-    return any(name == "d3ts" for name, _ in named_children_rec(model))
+    return any(name == "d3ts" or isinstance(module, D3TS) for name, module in named_children_rec(model))
 
 
 def has_lrcoulomb(model: nn.Module) -> bool:
@@ -233,7 +331,9 @@ def extract_d3_params(model: nn.Module) -> dict[str, float] | None:
         Dictionary with s6, s8, a1, a2 parameters, or None if not found.
     """
     for name, module in named_children_rec(model):
-        if name in ("dftd3", "d3bj"):  # NOT d3ts - it uses learned params
+        # By class first: D3TS is commonly registered under `d3bj`, and its damping
+        # parameters belong to learned C6 coefficients.
+        if (_module_dispersion_kind(module) or _DISPERSION_BY_NAME.get(name)) == "tabulated":
             return {
                 "s8": get_jit_attr(module, "s8", 0.0),
                 "a1": get_jit_attr(module, "a1", 0.0),
@@ -298,7 +398,7 @@ def extract_species(model: nn.Module) -> list[int]:
 
 
 def has_d3ts_in_config(config: dict) -> bool:
-    """Check if YAML config contains D3TS module.
+    """Check if YAML config contains a D3TS module, whatever the output is called.
 
     Parameters
     ----------
@@ -310,8 +410,8 @@ def has_d3ts_in_config(config: dict) -> bool:
     bool
         True if D3TS is in the outputs section.
     """
-    outputs = config.get("kwargs", {}).get("outputs", {})
-    return "d3ts" in outputs
+    outputs = (config.get("kwargs") or {}).get("outputs")
+    return "learned" in classify_dispersion_outputs(outputs).values()
 
 
 # --- State dict key validation ---
@@ -320,6 +420,8 @@ def has_d3ts_in_config(config: dict) -> bool:
 def validate_state_dict_keys(
     missing_keys: list[str],
     unexpected_keys: list[str],
+    *,
+    removed_outputs: Collection[str] = ("lrcoulomb", "dftd3", "d3bj"),
 ) -> tuple[list[str], list[str]]:
     """Filter out expected missing/unexpected keys during format migration.
 
@@ -333,6 +435,10 @@ def validate_state_dict_keys(
         Keys missing from the state dict.
     unexpected_keys : list[str]
         Keys in the state dict that weren't expected.
+    removed_outputs : Collection[str]
+        Names of the outputs taken out of the model, whose weights may be left
+        over. The default covers the usual names of long-range modules, for
+        callers that do not know what was removed.
 
     Returns
     -------
@@ -341,11 +447,7 @@ def validate_state_dict_keys(
     """
     # Prefixes for keys that are expected to be missing/unexpected
     EXPECTED_MISSING_PREFIXES = ("outputs.srcoulomb.",)
-    EXPECTED_UNEXPECTED_PREFIXES = (
-        "outputs.lrcoulomb.",
-        "outputs.dftd3.",
-        "outputs.d3bj.",
-    )
+    EXPECTED_UNEXPECTED_PREFIXES = tuple(f"outputs.{name}." for name in removed_outputs)
     EXPECTED_UNEXPECTED_KEYS = {
         # Older artifacts may carry persistent mass buffers from dipole and
         # quadrupole heads even when those heads are absent from model_yaml.
@@ -403,10 +505,37 @@ _DOUBLE_DISPERSION_MESSAGE = (
 )
 
 
+class LRSplit(NamedTuple):
+    """A model config without its long-range modules, and what was taken out of it."""
+
+    config: dict  # LR modules removed, SRCoulomb added
+    coulomb_mode: str  # "sr_embedded" if LRCoulomb was present, else "none"
+    needs_dispersion: bool  # True if DFTD3/D3BJ was present
+    d3_params: dict[str, float] | None
+    coulomb_sr_rc: float | None  # short-range Coulomb cutoff
+    coulomb_sr_envelope: str  # "exp" or "cosine"
+    disp_ptfile: str | None  # path to the DispParam ptfile, for loading its buffer
+    # Outputs replaced by metadata. Only their weights may be left over.
+    removed_outputs: frozenset[str] = frozenset()
+    # Tabulated dispersion that a source state dict holds and the YAML does not
+    # list. It is neither in the config nor in the metadata.
+    unlisted_dispersion: frozenset[str] = frozenset()
+
+
 def strip_lr_modules_from_yaml(
     config: dict,
     source: dict | nn.Module,
 ) -> tuple[dict, str, bool, dict[str, float] | None, float | None, str, str | None]:
+    """Remove LRCoulomb and DFTD3 from YAML config, add SRCoulomb.
+
+    Returns the first seven fields of :func:`split_lr_modules`, see there for
+    the parameters and errors: ``(config, coulomb_mode, needs_dispersion,
+    d3_params, coulomb_sr_rc, coulomb_sr_envelope, disp_ptfile)``.
+    """
+    return split_lr_modules(config, source)[:7]
+
+
+def split_lr_modules(config: dict, source: dict | nn.Module) -> LRSplit:
     """Remove LRCoulomb and DFTD3 from YAML config, add SRCoulomb.
 
     This is the unified function for both export (from state dict) and
@@ -422,20 +551,16 @@ def strip_lr_modules_from_yaml(
 
     Returns
     -------
-    tuple
-        (config, coulomb_mode, needs_dispersion, d3_params, coulomb_sr_rc, coulomb_sr_envelope, disp_ptfile):
-        - config: Modified config with LR modules removed and SRCoulomb added
-        - coulomb_mode: "sr_embedded" if LRCoulomb was present, else "none"
-        - needs_dispersion: True if DFTD3/D3BJ was present
-        - d3_params: D3 parameters dict or None
-        - coulomb_sr_rc: Short-range Coulomb cutoff or None
-        - coulomb_sr_envelope: Envelope function ("exp" or "cosine")
-        - disp_ptfile: Path to DispParam ptfile (if any) for loading buffer
+    LRSplit
+        The modified config, the metadata, and the names of the removed outputs.
 
     Raises
     ------
     ValueError
-        If model has both D3TS and DFTD3/D3BJ (double dispersion).
+        If model has both D3TS and DFTD3/D3BJ (double dispersion), or more
+        than one DFTD3/D3BJ, whatever the outputs are called.
+        If the source model has D3TS where the YAML has DFTD3/D3BJ, or the
+        other way round.
         If LRCoulomb is present but rc cannot be determined.
 
     Notes
@@ -495,88 +620,54 @@ def strip_lr_modules_from_yaml(
         )
 
     # --- Detect Dispersion ---
-    if source_model is not None:
-        # Check if model has dftd3/d3bj modules
-        has_d3_module = any(name in ("dftd3", "d3bj") for name, _ in named_children_rec(source_model))
+    # DFTD3/D3BJ is externalized; D3TS uses NN-predicted C6/alpha and stays embedded.
+    dispersion = classify_dispersion_outputs(outputs, source_model)
+    tabulated = [name for name, kind in dispersion.items() if kind == "tabulated"]
+    needs_dispersion = bool(tabulated)
+    if needs_dispersion and ("learned" in dispersion.values() or has_d3ts_in_config(config)):
+        raise ValueError(_DOUBLE_DISPERSION_MESSAGE)
+    if len(tabulated) > 1:
+        # Only one set of D3 parameters is recorded, so the others would be dropped without a trace.
+        raise ValueError(
+            f"The model has {len(tabulated)} tabulated dispersion (DFTD3/D3BJ) outputs {tabulated}, "
+            "but an exported or converted model records the parameters of one. Remove the others from the model."
+        )
 
-        # Check YAML to determine if it's D3TS (not externalizable)
-        # D3TS uses NN-predicted C6/alpha and must stay embedded
-        is_d3ts = False
-        if has_d3_module:
-            for key in ["dftd3", "d3bj"]:
-                if key in outputs:
-                    d3_class = outputs[key].get("class", "")
-                    if "D3TS" in d3_class:
-                        is_d3ts = True
-                        break
-
-        # Only externalize if NOT D3TS (DFTD3/D3BJ with tabulated params can be externalized)
-        needs_dispersion = has_d3_module and not is_d3ts
-
-        if needs_dispersion:
-            # Try to extract from JIT model first
+    d3_params: dict[str, float] | None = None
+    if needs_dispersion:
+        # The model itself first, then the YAML if it has no parameters to read
+        if source_model is not None:
             d3_params = extract_d3_params(source_model)
-            # If extraction failed or returned zeros, try YAML config
-            if d3_params is None or (
-                d3_params.get("s8") == 0.0 and d3_params.get("a1") == 0.0 and d3_params.get("a2") == 0.0
-            ):
-                for key in ["dftd3", "d3bj"]:
-                    if key in outputs:
-                        d3_config = outputs[key]
-                        d3_kwargs = d3_config.get("kwargs", {})
-                        d3_params = {
-                            "s8": d3_kwargs.get("s8", 0.0),
-                            "a1": d3_kwargs.get("a1", 0.0),
-                            "a2": d3_kwargs.get("a2", 0.0),
-                            "s6": d3_kwargs.get("s6", 1.0),
-                        }
-                        break
-        else:
-            d3_params = None
-    else:
-        # State dict path - check YAML config
-        needs_dispersion = False
-        d3_params = None
-        for key in ["dftd3", "d3bj"]:
-            if key in outputs:
-                d3_config = outputs[key]
-                # Check if it's D3TS (must stay embedded, not externalizable)
-                module_class = d3_config.get("class", "")
-                if "D3TS" in module_class:
-                    # D3TS uses NN-predicted C6/alpha, must stay embedded
-                    needs_dispersion = False
-                    d3_params = None
-                    break
-                # DFTD3/D3BJ with tabulated params can be externalized
-                needs_dispersion = True
-                d3_kwargs = d3_config.get("kwargs", {})
+        if d3_params is None or not any(d3_params[key] for key in ("s8", "a1", "a2")):
+            d3_spec = outputs.get(tabulated[0])
+            if d3_spec is not None:
+                d3_kwargs = d3_spec.get("kwargs") or {}
                 d3_params = {
                     "s8": d3_kwargs.get("s8", 0.0),
                     "a1": d3_kwargs.get("a1", 0.0),
                     "a2": d3_kwargs.get("a2", 0.0),
                     "s6": d3_kwargs.get("s6", 1.0),
                 }
-                break
-
-    # Validate: D3TS + DFTD3/D3BJ is invalid (would cause double dispersion)
-    has_d3ts_model = has_d3ts(source_model) if source_model is not None else False
-    if needs_dispersion and (has_d3ts_model or has_d3ts_in_config(config)):
-        raise ValueError(_DOUBLE_DISPERSION_MESSAGE)
 
     # --- Rebuild outputs dict ---
-    new_outputs = {}
-    for key, value in outputs.items():
-        if key == "lrcoulomb":
-            pass  # Will be added externally by calculator
-        elif key in ["dftd3", "d3bj"]:
-            # Check if it's D3TS (must stay embedded)
-            module_class = value.get("class", "")
-            if "D3TS" in module_class:
-                new_outputs[key] = value  # Keep D3TS embedded
-            else:
-                pass  # Remove DFTD3/D3BJ for externalization
-        else:
-            new_outputs[key] = value
+    # LRCoulomb and DFTD3/D3BJ are added externally by the calculator. The YAML is
+    # classified on its own here: it may list a DFTD3 that the source model lacks.
+    yaml_dispersion = classify_dispersion_outputs(outputs)
+    stripped = {name for name, kind in yaml_dispersion.items() if kind == "tabulated"}
+    new_outputs = {key: value for key, value in outputs.items() if key != "lrcoulomb" and key not in stripped}
+
+    # The weights of a removed output may be left over, unless the source holds a
+    # learned module there: metadata does not replace that one.
+    unlisted: set[str] = set()
+    if source_model is not None:
+        found = dispersion
+        stripped.update(tabulated)  # with those that only the model has; their parameters are recorded
+    else:
+        found = classify_dispersion_weights(source_sd or {})
+        unlisted = {name for name, kind in found.items() if kind == "tabulated" and name not in yaml_dispersion}
+    removed = {name for name in stripped if found.get(name) != "learned"}
+    if has_coulomb:
+        removed.add("lrcoulomb")
 
     # Strip ptfile from DispParam configs but save the path
     # (raw training weights don't contain disp_param0 buffer, need to load from ptfile)
@@ -604,14 +695,16 @@ def strip_lr_modules_from_yaml(
     config["kwargs"]["outputs"] = new_outputs
     coulomb_mode = "sr_embedded" if has_coulomb else "none"
 
-    return (
-        config,
-        coulomb_mode,
-        needs_dispersion,
-        d3_params,
-        coulomb_sr_rc,
-        coulomb_sr_envelope if coulomb_sr_envelope else "exp",
-        disp_ptfile,
+    return LRSplit(
+        config=config,
+        coulomb_mode=coulomb_mode,
+        needs_dispersion=needs_dispersion,
+        d3_params=d3_params,
+        coulomb_sr_rc=coulomb_sr_rc,
+        coulomb_sr_envelope=coulomb_sr_envelope if coulomb_sr_envelope else "exp",
+        disp_ptfile=disp_ptfile,
+        removed_outputs=frozenset(removed),
+        unlisted_dispersion=frozenset(unlisted),
     )
 
 
@@ -633,8 +726,16 @@ _RESERVED_OUTPUT_CLASSES = {
 
 def _output_class_name(path: str) -> str:
     """Last component of a class path; ``D3BJ`` is the former name of ``DFTD3``."""
-    name = path.rsplit(".", 1)[-1]
+    name = _class_name(path)
     return "DFTD3" if name == "D3BJ" else name
+
+
+def _archived_output_class(module: nn.Module) -> str:
+    """Class of an archived output in the terms of a YAML; an archived ``D3BJ`` may be a ``D3TS``."""
+    name = str(module.original_name)
+    if name == "D3BJ" and _module_dispersion_kind(module) == "learned":
+        return "D3TS"
+    return _output_class_name(name)
 
 
 def _mismatched_keys(child: nn.Module, kwargs: Mapping) -> list[str]:
@@ -716,8 +817,8 @@ def _resolve_indexed_outputs(jit_model: nn.Module, config: dict) -> dict[str, tu
         raise TypeError("The YAML `outputs` must be a mapping of names to modules to convert a legacy archive.")
 
     children = list(archive_outputs.named_children())
-    archive_classes = [_output_class_name(str(child.original_name)) for _, child in children]
-    # By class: D3TS may be named `d3bj` or `dftd3`, where the later check does not see it.
+    archive_classes = [_archived_output_class(child) for _, child in children]
+    # Before the comparison with the YAML, because no YAML makes such an archive convertible.
     if {"DFTD3", "D3TS"} <= set(archive_classes):
         raise ValueError(_DOUBLE_DISPERSION_MESSAGE)
     if archive_classes.count("DFTD3") > 1:
@@ -816,7 +917,7 @@ def _check_output_settings(model: nn.Module, archive_outputs: Mapping[str, nn.Mo
             if built is None or archived is None:
                 problems.append(f"{where} exists only in the {'archive' if built is None else 'YAML'}")
                 continue
-            archive_class = _output_class_name(str(archived.original_name))
+            archive_class = _archived_output_class(archived)
             if archive_class != type(built).__name__:
                 problems.append(f"{where} is {archive_class} in the archive but {type(built).__name__} in the YAML")
                 continue
@@ -834,10 +935,51 @@ def _check_output_settings(model: nn.Module, archive_outputs: Mapping[str, nn.Mo
     _warn_unchecked_settings(unchecked)
 
 
-def _load_legacy_state_dict(model: nn.Module, state_dict: Mapping[str, Tensor], *, source: str) -> None:
-    """Load legacy weights, failing if any weight is left over or left uninitialized."""
-    load_result = model.load_state_dict(state_dict, strict=False)
-    missing, unexpected = validate_state_dict_keys(load_result.missing_keys, load_result.unexpected_keys)
+class WeightsMismatchError(RuntimeError):
+    """The weights to convert or export do not fit the model built from the YAML config."""
+
+
+def load_state_dict_strict(
+    model: nn.Module,
+    state_dict: Mapping[str, Tensor],
+    *,
+    source: str,
+    container: str = "archive",
+    removed_outputs: Collection[str],
+    filled_later: Collection[str] = (),
+) -> None:
+    """Load weights for conversion or export, failing if any is left over or left uninitialized.
+
+    Parameters
+    ----------
+    model : nn.Module
+        The model built from the YAML without its long-range modules.
+    state_dict : Mapping[str, Tensor]
+        The weights to load.
+    source : str
+        Path of the weights, for the error message.
+    container : str
+        What the error message calls the source.
+    removed_outputs : Collection[str]
+        Names of the outputs taken out of the model on purpose. Only their
+        weights may be left over.
+    filled_later : Collection[str]
+        Keys that the caller sets after loading, so they may be missing.
+
+    Raises
+    ------
+    WeightsMismatchError
+        If weights are missing, have no place in the model, or differ in shape.
+    """
+    mismatch = f"The weights in {source} do not match the model built from the YAML config. "
+    advice = f"Check that the YAML describes the architecture of this {container}, including the names of its outputs."
+    try:
+        load_result = model.load_state_dict(state_dict, strict=False)
+    except RuntimeError as exc:  # sizes differ
+        raise WeightsMismatchError(f"{mismatch}{exc}\n{advice}") from exc
+    missing, unexpected = validate_state_dict_keys(
+        load_result.missing_keys, load_result.unexpected_keys, removed_outputs=removed_outputs
+    )
 
     # A dipole or quadrupole head has no weights. Its only state is the table of
     # atomic masses, which the constructor fills, so the YAML may add one.
@@ -845,13 +987,11 @@ def _load_legacy_state_dict(model: nn.Module, state_dict: Mapping[str, Tensor], 
     constant_keys = {
         f"outputs.{name}.mass" for name in ("dipole", "quadrupole") if isinstance(getattr(outputs, name, None), Dipole)
     }
-    missing = [k for k in missing if k not in constant_keys]
+    missing = [k for k in missing if k not in constant_keys and k not in filled_later]
 
     if missing or unexpected:
-        raise RuntimeError(
-            f"The weights in {source} do not match the model built from the YAML config. "
-            f"Missing from the archive: {missing}. Not in the model: {unexpected}. "
-            "Check that the YAML describes the architecture of this archive, including the names of its outputs."
+        raise WeightsMismatchError(
+            f"{mismatch}Missing from the {container}: {missing}. Not in the model: {unexpected}. {advice}"
         )
 
 
@@ -955,10 +1095,9 @@ def load_v1_model(
         If the archive stores its outputs without names (``outputs.0``,
         ``outputs.1``, ...) and they do not match the YAML outputs in number,
         order, class, submodules or settings, or cannot be told apart.
-        If the archive has unnamed outputs with both tabulated and learned
-        dispersion, or with more than one tabulated dispersion output.
-        If a tabulated dispersion output is found next to a learned one named
-        ``d3ts``.
+        If the archive has both tabulated (``DFTD3``) and learned (``D3TS``)
+        dispersion, or more than one tabulated dispersion output, or if the
+        YAML gives an output the other kind of dispersion than the archive.
     TypeError
         If the archive stores its outputs without names and the YAML does not
         name them either.
@@ -1011,9 +1150,10 @@ def load_v1_model(
 
     # Strip LR modules from YAML and add SRCoulomb
     # Note: disp_ptfile is unused here because JIT model already has disp_param0 in its state dict
-    core_config, coulomb_mode, needs_dispersion, d3_params, coulomb_sr_rc, coulomb_sr_envelope, _disp_ptfile = (
-        strip_lr_modules_from_yaml(model_config, lr_source)
-    )
+    split = split_lr_modules(model_config, lr_source)
+    core_config, coulomb_mode, needs_dispersion, d3_params, coulomb_sr_rc, coulomb_sr_envelope = split[:6]
+
+    has_embedded_d3ts = has_d3ts_in_config(core_config)
 
     # Inform user about dispersion handling
     if verbose:
@@ -1031,23 +1171,11 @@ def load_v1_model(
                 )
         else:
             # Check if D3TS is embedded
-            outputs = model_config.get("kwargs", {}).get("outputs", {})
-            has_embedded_d3ts = any("D3TS" in outputs.get(k, {}).get("class", "") for k in ["dftd3", "d3bj", "d3ts"])
             if has_embedded_d3ts:
                 print("  D3TS dispersion kept embedded (uses NN-predicted C6/alpha)")
 
-    # Detect if model has any embedded LR modules that need nbmat_lr
-    outputs = model_config.get("kwargs", {}).get("outputs", {})
-    has_embedded_lr = False
-
-    # Check for embedded D3TS
-    has_embedded_d3ts = any("D3TS" in outputs.get(k, {}).get("class", "") for k in ["dftd3", "d3bj", "d3ts"])
-    if has_embedded_d3ts:
-        has_embedded_lr = True
-
-    # Check for embedded SRCoulomb (model had LRCoulomb before conversion)
-    if coulomb_mode == "sr_embedded":
-        has_embedded_lr = True
+    # Embedded LR modules need nbmat_lr: D3TS, or SRCoulomb if the model had LRCoulomb
+    has_embedded_lr = has_embedded_d3ts or coulomb_mode == "sr_embedded"
 
     # Convert config to YAML string
     core_yaml_str = yaml.dump(core_config, default_flow_style=False, sort_keys=False)
@@ -1086,7 +1214,7 @@ def load_v1_model(
         convert_atomic_shifts_to_float64(core_model)
         _check_output_settings(core_model, dict(indexed_outputs.values()))
         jit_sd = _rename_indexed_output_keys(jit_sd, {i: name for i, (name, _module) in indexed_outputs.items()})
-    _load_legacy_state_dict(core_model, jit_sd, source=jpt_path)
+    load_state_dict_strict(core_model, jit_sd, source=jpt_path, removed_outputs=split.removed_outputs)
     if verbose:
         print("Loaded weights successfully")
 
