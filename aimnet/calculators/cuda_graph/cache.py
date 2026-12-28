@@ -165,14 +165,19 @@ class _Generation:
         return self._stream
 
     def measure(self) -> list:
-        """The pool's segments from the allocator snapshot (capture / rebuild / diagnostic boundaries only)."""
+        """The pool's segments from the allocator snapshot (capture / rebuild / diagnostic boundaries only).
+
+        Reads the snapshot of all pools and keeps the segments of this one. The pool id is never passed to
+        ``torch.cuda.memory_snapshot``: PyTorch 2.14.1 releases one reference to each number of an id it is given.
+        Python never frees the integers up to 256, so nothing happened for the first 256 pools of a process; the id
+        of a later pool was freed while still in use, and a capture soon ended in a segmentation fault."""
         if self.pool is None:
             self.pool_bytes = 0
             return []
         pid = tuple(self.pool.id)
         try:
-            segments = torch.cuda.memory_snapshot(pid, include_traces=False)
-        except TypeError:  # no per-pool snapshot: filter the full one
+            segments = torch.cuda.memory_snapshot(include_traces=False)
+        except TypeError:  # a PyTorch whose snapshot takes no ``include_traces``
             segments = torch.cuda.memory_snapshot()
         segments = [s for s in segments if tuple(s.get("segment_pool_id", ())) == pid]
         self.pool_bytes = sum(int(s["total_size"]) for s in segments)
