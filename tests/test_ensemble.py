@@ -251,6 +251,13 @@ def test_flat_mol_idx_with_padding_and_a_skipped_index(ensemble):
     assert out["forces_std"][-1] == 0
 
 
+def test_nonfinite_coordinates_raise(ensemble):
+    data = _single(0)
+    data["coord"][1, 0] = float("nan")
+    with pytest.raises(ValueError, match="Coordinates must be finite"):
+        ensemble(data, forces=True)
+
+
 @pytest.mark.parametrize("with_padding_row", [False, True])
 def test_flat_input_with_explicit_nbmat(ensemble, with_padding_row):
     # Two water molecules; each atom lists the other two, and row 6 is the padding row.

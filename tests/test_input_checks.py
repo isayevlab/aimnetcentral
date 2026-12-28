@@ -182,3 +182,197 @@ def test_flat_nbmat_checks_cuda(cuda_calc):
             actual = cuda_calc({**good, **lists}, forces=True)
             for key in expected:
                 torch.testing.assert_close(actual[key], expected[key], atol=1e-4, rtol=1e-6)
+
+
+# --- non-finite input (#177) ----------------------------------------------------------------------------------------
+
+BAD_VALUES = [float("nan"), float("inf"), float("-inf")]
+LAYOUTS = ["single", "large", "batch", "flat", "padded", "large batch"]
+
+
+def _layout(name, device="cpu"):
+    """A valid input and the index of one coordinate of a real atom in it."""
+    if name in ("single", "large"):
+        copies = 1 if name == "single" else 30  # 150 atoms, above the default nb_threshold
+        coord = torch.cat([torch.tensor(METHANE) + torch.tensor([4.0 * i, 0.0, 0.0]) for i in range(copies)])
+        data, bad = {"coord": coord, "numbers": torch.tensor(SPECIES * copies), "charge": torch.zeros(1)}, (2, 0)
+    elif name == "large batch":
+        single = _layout("large")[0]
+        data = {key: torch.stack([single[key], single[key]]) for key in ("coord", "numbers")}
+        data["charge"], bad = torch.zeros(2), (1, 7, 1)
+    else:
+        data = {
+            "coord": torch.stack([torch.tensor(METHANE), 1.03 * torch.tensor(METHANE)]),
+            "numbers": torch.tensor([SPECIES, SPECIES]),
+            "charge": torch.zeros(2),
+        }
+        bad = (1, 3, 2)
+        if name == "flat":
+            data = {**data, "coord": data["coord"].flatten(0, 1), "numbers": data["numbers"].flatten()}
+            data["mol_idx"], bad = torch.tensor([0] * 5 + [1] * 5), (8, 2)
+        elif name == "padded":
+            data["coord"] = torch.cat([torch.full((2, 1, 3), float("nan")), data["coord"]], dim=1)
+            data["numbers"] = torch.cat([torch.zeros(2, 1, dtype=torch.long), data["numbers"]], dim=1)
+            bad = (1, 4, 2)
+    return {key: value.to(device) for key, value in data.items()}, bad
+
+
+def _spoil(data, index, value=float("nan")):
+    coord = data["coord"].clone()
+    coord[index] = value
+    return {**data, "coord": coord}
+
+
+@pytest.mark.parametrize("value", BAD_VALUES)
+@pytest.mark.parametrize("request_", REQUESTS)
+def test_nonfinite_coordinates_raise(calc, request_, value):
+    data, bad = _layout("single")
+    with pytest.raises(ValueError, match=r"Coordinates must be finite; got NaN or infinity for atoms \[2\]"):
+        _run(calc, _spoil(data, bad, value), request_)
+
+
+@pytest.mark.parametrize("request_", ["forces", "hessian"])
+@pytest.mark.parametrize("name", LAYOUTS)
+def test_nonfinite_coordinates_raise_in_every_layout(calc, name, request_):
+    data, bad = _layout(name)
+    calc._validate_finite(data)
+    with pytest.raises(ValueError, match="Coordinates must be finite") as error:
+        calc(_spoil(data, bad), **{request_: True})
+    assert str(list(bad[:-1]) if len(bad) == 3 else bad[0]) in str(error.value)  # the caller's own indices
+
+
+def test_nonfinite_coordinates_raise_without_species_validation(calc):
+    data = _spoil(*_layout("single"))
+    with pytest.raises(ValueError, match="Coordinates must be finite"):
+        calc(data, validate_species=False)
+    with pytest.raises(ValueError, match="Coordinates must be finite"):
+        calc.hessian_vector_product(data, torch.ones(5, 3), validate_species=False)
+
+
+@pytest.mark.parametrize("convert", [torch.Tensor.tolist, torch.Tensor.numpy, torch.Tensor.double])
+def test_nonfinite_check_reads_every_input_type(calc, convert):
+    data = _spoil(*_layout("single"))
+    with pytest.raises(ValueError, match="Coordinates must be finite"):
+        calc({key: convert(value) for key, value in data.items()})
+
+
+def test_finite_check_uses_the_model_precision(calc):
+    """A value beyond float32 becomes infinite on conversion; a sum beyond float32 of valid values is no error."""
+    data = _layout("single")[0]
+    with pytest.raises(ValueError, match="Coordinates must be finite"):
+        calc(_spoil({**data, "coord": data["coord"].double()}, (2, 0), 1e300))
+    calc._validate_finite({**data, "coord": torch.full((5, 3), 3e38)})
+
+
+@pytest.mark.parametrize("name", ["single", "batch", "flat"])
+@pytest.mark.parametrize("value", BAD_VALUES)
+def test_nonfinite_cell_raises(calc, name, value):
+    data, _ = _layout(name)
+    cells = [torch.eye(3) * 12.0]
+    if name != "single":
+        cells.append(cells[0].repeat(2, 1, 1))
+    for cell in cells:
+        cell.view(-1, 3, 3)[-1, 0, 0] = value
+        with pytest.raises(ValueError, match="The cell must be finite"):
+            calc({**data, "cell": cell}, forces=True)
+
+
+@pytest.mark.filterwarnings("ignore:Switching to DSF Coulomb")
+@pytest.mark.parametrize("flat", [False, True])
+def test_system_made_only_of_padding_may_have_any_cell(calc, flat):
+    data, _ = _layout("batch")
+    data["numbers"][0] = 0
+    data["cell"] = (torch.eye(3) * 12.0).repeat(2, 1, 1)
+    data["cell"][0] = float("nan")
+    if flat:
+        data["mol_idx"] = torch.tensor([0] * 5 + [1] * 5)
+        data.update(coord=data["coord"].flatten(0, 1), numbers=data["numbers"].flatten())
+    reference = calc(_periodic(_methane(scale=1.03)))
+    torch.testing.assert_close(calc(data)["energy"][1:], reference["energy"], atol=1e-5, rtol=0)
+
+
+@pytest.mark.filterwarnings("ignore:Switching to DSF Coulomb")
+@pytest.mark.parametrize("value", BAD_VALUES)
+@pytest.mark.parametrize("name", ["single", "large", "batch", "flat"])
+def test_nonfinite_charge_gives_nan(calc, name, value):
+    """A bad charge already shows in the result, so it does not raise."""
+    data, _ = _layout(name)
+    data["charge"][-1] = value
+    for request in (data, _periodic(data)):
+        out = calc(request, forces=True)
+        assert out["energy"][-1].isnan()
+        assert out["energy"][:-1].isfinite().all()
+        assert out["forces"].reshape(-1, 3)[-1].isnan().all()
+
+
+def test_ase_raises_for_nonfinite_coordinates(calc):
+    ase = pytest.importorskip("ase")
+    from aimnet.calculators import AIMNet2ASE
+
+    atoms = ase.Atoms(SPECIES, METHANE, calculator=AIMNet2ASE(calc))
+    atoms.positions[2, 0] = float("nan")
+    with pytest.raises(ValueError, match="Coordinates must be finite"):
+        atoms.get_potential_energy()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("name", LAYOUTS)
+def test_nonfinite_coordinates_cuda(cuda_calc, name):
+    """Raised on the first call, before a capture and instead of a replay, after which valid calls replay again."""
+    data, bad = _layout(name, "cuda")
+    data["coord"] = data["coord"] * 1.001  # a layout is keyed by its composition, not by its geometry
+    graphs = cuda_calc._cuda_graph
+    if graphs is not None:
+        graphs.clear()
+
+    def refused():
+        for value in BAD_VALUES:
+            for forces in (True, False):
+                with pytest.raises(ValueError, match="Coordinates must be finite"):
+                    cuda_calc(_spoil(data, bad, value), forces=forces)
+
+    refused()
+    expected = cuda_calc(data, forces=True)
+    refused()
+    cuda_calc(data, forces=True)
+    if graphs is not None:
+        captures, engines = graphs.captures, len(graphs._engines)
+        assert engines == (0 if name == "flat" else 1)
+    refused()
+    actual = cuda_calc(data, forces=True)
+    for key in expected:
+        torch.testing.assert_close(actual[key], expected[key], atol=1e-3, rtol=1e-6)
+    if graphs is not None:
+        assert (graphs.captures, len(graphs._engines)) == (captures, engines)
+
+
+@pytest.mark.gpu
+def test_nonfinite_coordinates_other_requests_cuda(cuda_calc):
+    data, bad = _layout("single", "cuda")
+    for request in ("stress", "hessian", "hvp"):
+        with pytest.raises(ValueError, match="Coordinates must be finite"):
+            _run(cuda_calc, _spoil(data, bad), request)
+    for value in BAD_VALUES:
+        cell = torch.eye(3, device="cuda") * 12.0
+        cell[0, 0] = value
+        for where in ("cuda", "cpu"):
+            with pytest.raises(ValueError, match="The cell must be finite"):
+                cuda_calc({**data, "cell": cell.to(where)}, forces=True)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("name", LAYOUTS)
+def test_nonfinite_charge_gives_nan_cuda(cuda_calc, name):
+    """Also in a replayed dense batch, whose charges are inputs of the graph. In a large packed batch the other
+    structure turns ``nan`` too."""
+    data, _ = _layout(name, "cuda")
+    for _ in range(3):
+        cuda_calc(data, forces=True)
+    data["charge"] = data["charge"].clone()
+    data["charge"][-1] = float("nan")
+    for _ in range(3):
+        out = cuda_calc(data, forces=True)
+        assert out["energy"][-1].isnan()
+        if name != "large batch":
+            assert out["energy"][:-1].isfinite().all()
+        assert out["forces"].reshape(-1, 3)[-1].isnan().all()

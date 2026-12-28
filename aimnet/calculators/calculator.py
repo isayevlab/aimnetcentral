@@ -1168,6 +1168,59 @@ class AIMNet2Calculator:
             version,
         )
 
+    def _validate_finite(self, data: dict[str, Any]) -> None:
+        """Raise ``ValueError`` for NaN or infinite coordinates or cell, which the model does not pass on.
+
+        Distances to a non-finite atom fail every cutoff comparison, so the
+        atom drops out of the neighbor lists and the energy and forces come
+        out finite and wrong. The values are read in the model's precision on
+        the device the caller keeps them on. A finite sum proves that every
+        term is finite, so valid input costs one reduction and one host read.
+        """
+        if data.get("coord") is None:
+            return  # to_input_tensors reports the missing key
+        coord = torch.as_tensor(data["coord"], dtype=self.keys_in["coord"]).detach()
+        cell = data.get("cell")
+        total = coord.sum()
+        if cell is not None:
+            cell = torch.as_tensor(cell, dtype=self.keys_in_optional["cell"]).detach()
+            total = total + cell.sum().to(total.device)
+        if not math.isfinite(total.item()):
+            self._reject_nonfinite(data, coord.cpu(), None if cell is None else cell.cpu())
+
+    @staticmethod
+    def _reject_nonfinite(data: dict[str, Any], coord: Tensor, cell: Tensor | None) -> None:
+        """Raise if a non-finite value belongs to a real atom or to the cell of a system that has one.
+
+        Zero-number padding may have any coordinates, and a system made only
+        of padding any cell.
+        """
+        real = torch.ones(coord.shape[:-1], dtype=torch.bool)
+        if data.get("numbers") is not None:
+            numbers = torch.as_tensor(data["numbers"]).cpu()
+            if numbers.shape == real.shape:
+                real = numbers != 0
+        bad = (real & ~torch.isfinite(coord).all(dim=-1)).nonzero().squeeze(-1).tolist()
+        if bad:
+            more = f" and {len(bad) - 5} more" if len(bad) > 5 else ""
+            raise ValueError(f"Coordinates must be finite; got NaN or infinity for atoms {bad[:5]}{more}")
+        if cell is None:
+            return
+        bad_cells = (~torch.isfinite(cell)).flatten(-2).any(dim=-1)
+        if bad_cells.numel() > 1:  # one cell per system
+            mol_idx = data.get("mol_idx")
+            if real.ndim == 2:
+                systems = real.nonzero()[:, 0]
+            elif mol_idx is not None and len(mol_idx) == len(real):
+                systems = torch.as_tensor(mol_idx).cpu()[real]
+            else:
+                systems = torch.arange(bad_cells.numel())
+            hit = torch.isin(bad_cells.nonzero(), systems).any()
+        else:
+            hit = bad_cells.any() and real.any()
+        if hit:
+            raise ValueError("The cell must be finite; got NaN or infinity")
+
     def _reject_embedded_tabulated_dftd3(self, quantity: str) -> None:
         """Refuse a derivative an embedded tabulated DFT-D3 module cannot contribute to.
 
@@ -1210,7 +1263,12 @@ class AIMNet2Calculator:
         Hessians cover the real atoms only. A flat ``(rows, M)`` ``nbmat``
         (mode 1) reserves its final row for a dummy atom, and every earlier
         row must be a real atom; any other layout raises ``ValueError``.
+
+        NaN or infinite coordinates of a real atom, or such a ``cell``, raise
+        ``ValueError`` on every path, whatever ``validate_species`` is. A
+        non-finite ``charge`` gives ``nan`` results instead.
         """
+        self._validate_finite(data)
         graphs = getattr(self, "_cuda_graph", None)
         if graphs is not None:
             if stress or hessian:
@@ -2846,6 +2904,7 @@ class AIMNet2Calculator:
                 DeprecationWarning,
                 stacklevel=2,
             )
+        self._validate_finite(data)
         # Same species/charge validation contract as `eval` (opt-out via
         # validate_species=False); otherwise unsupported elements / charged
         # systems would yield undefined output silently.

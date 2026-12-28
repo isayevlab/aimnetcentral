@@ -105,7 +105,7 @@ nbmat_global = nbops.convert_mode2_local_to_global(
 
 The helper does not reorder slots. If exclusions are interleaved, the producer must repack both the neighbor matrix and its aligned shifts together; moving indices alone would assign the wrong periodic image. This is an intentional API break for callers that previously supplied local 3D mode-2 indices.
 
-Mode-2 input is validated before any neighbor tensor is narrowed or handed to a kernel: index bounds, per-system ownership, packed sentinel tails, shift alignment, finite coordinates, and the dummy-row layout. A plain evaluation validates once: the calculator validates its converted batch and marks it so the model's `prepare_input` does not repeat the work (the mark never reaches the caller's dict). A standalone model validates on every call. A Hessian request on a batch validates the batch once before splitting it and each subsystem once more in its own evaluation. Layout errors that need no tensor read (a wrong rank, dtype, or shape) raise `ValueError` in eager code; inside a `fullgraph=True` trace they surface as the compiler's error instead. Content errors depend on where they are detected: eager CPU raises `ValueError`; CUDA and any `torch.compile` trace queue a device-side assertion that raises `RuntimeError` without a host synchronization, and on CUDA the assertion poisons the context, so restart the CUDA process after a validation failure there. Partial or mixed periodicity is a content error and follows the same rule.
+Mode-2 input is validated before any neighbor tensor is narrowed or handed to a kernel: index bounds, per-system ownership, packed sentinel tails, shift alignment, finite coordinates, and the dummy-row layout. A plain evaluation validates once: the calculator validates its converted batch and marks it so the model's `prepare_input` does not repeat the work (the mark never reaches the caller's dict). A standalone model validates on every call. A Hessian request on a batch validates the batch once before splitting it and each subsystem once more in its own evaluation. Layout errors that need no tensor read (a wrong rank, dtype, or shape) raise `ValueError` in eager code; inside a `fullgraph=True` trace they surface as the compiler's error instead. Content errors depend on where they are detected: eager CPU raises `ValueError`; CUDA and any `torch.compile` trace queue a device-side assertion that raises `RuntimeError` without a host synchronization, and on CUDA the assertion poisons the context, so restart the CUDA process after a validation failure there. The calculator checks the coordinates of real atoms and the cell for [non-finite values](#non-finite-input) first and raises `ValueError` for those on CUDA too. Partial or mixed periodicity is a content error and follows the same rule.
 
 ### Changing Coulomb Methods
 
@@ -607,6 +607,10 @@ The calculator automatically converts:
 
 Any keys not listed in required/optional tables are ignored during input conversion.
 
+### Non-finite Input
+
+NaN or infinite coordinates raise `ValueError` on every path: `eval` and its wrappers, `hessian_vector_product`, and CUDA-graph replay. Without the check such an atom would drop out of every neighbor list, and the energy and forces would be finite and wrong. The error names the atoms by their position in the input. A non-finite `cell` raises as well. The check does not depend on `validate_species`. Zero-number padding may have any coordinates, as described below, and a structure made only of padding may have any cell of its own. `extract_features` is stricter and also refuses non-finite padding coordinates. A non-finite `charge` does not raise in `eval`: the energy, charges, and forces of that structure are `nan`, and in a batch those of other structures can be as well.
+
 ### Zero Padding
 
 Atoms with `numbers == 0` are padding, so structures of different sizes can share one `(B, N, 3)` batch. Padding is also accepted in a single `(N, 3)` structure and in flat `mol_idx` input. It may sit anywhere in a structure, in any amount and with any coordinates (including `NaN`), and it never affects the real atoms: a padded structure gives the same result as the structure alone, on CPU and CUDA, with or without a cell.
@@ -914,6 +918,7 @@ Their synthesized runtime metadata remains format version 1 and records `has_emb
 | `hessian_vector_product` with more than one structure (`B > 1` or a multi-system `mol_idx`) | `NotImplementedError` (`eval(..., hessian=True)` accepts both and evaluates each structure in turn) |
 | PME with nvalchemi-toolkit-ops < 0.4.1 | `RuntimeError` |
 | Negative, unsorted, or wrong-length `mol_idx` (without a caller-supplied `nbmat`) | `ValueError` |
+| NaN or infinite coordinates of a real atom, or a NaN or infinite `cell` | `ValueError` |
 | Flat `nbmat` with a zero-number atom before the final row, or without a final dummy row | `ValueError` |
 | `charge`, `mult`, `cell`, or `pbc` with neither one entry nor one per system | `ValueError` |
 | Invalid Coulomb method | `ValueError` |
