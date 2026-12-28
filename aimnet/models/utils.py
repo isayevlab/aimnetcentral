@@ -137,17 +137,16 @@ def _module_dispersion_kind(module: nn.Module) -> DispersionKind | None:
 
     The class name ``D3BJ`` was used for both kinds, so it does not count. Only
     a tabulated module holds the C6 reference table ``c6ab``; both kinds hold
-    ``r4r2``.
+    ``r4r2``. Legacy archives store these as buffers or as parameters.
     """
     name = str(getattr(module, "original_name", type(module).__name__))
     if "D3TS" in name:
         return "learned"
     if name == "DFTD3":
         return "tabulated"
-    buffers = {key for key, _ in module.named_buffers(recurse=False)}
-    if "c6ab" in buffers:
+    if hasattr(module, "c6ab"):
         return "tabulated"
-    return "learned" if "r4r2" in buffers else None
+    return "learned" if hasattr(module, "r4r2") else None
 
 
 def classify_dispersion_outputs(outputs: object, source_model: nn.Module | None = None) -> dict[str, DispersionKind]:
@@ -695,6 +694,14 @@ def _output_class_name(path: str) -> str:
     return "DFTD3" if name == "D3BJ" else name
 
 
+def _archived_output_class(module: nn.Module) -> str:
+    """Class of an archived output in the terms of a YAML; an archived ``D3BJ`` may be a ``D3TS``."""
+    name = str(module.original_name)
+    if name == "D3BJ" and _module_dispersion_kind(module) == "learned":
+        return "D3TS"
+    return _output_class_name(name)
+
+
 def _mismatched_keys(child: nn.Module, kwargs: Mapping) -> list[str]:
     """Data keys that the YAML states and the archive module contradicts."""
     return [
@@ -774,7 +781,7 @@ def _resolve_indexed_outputs(jit_model: nn.Module, config: dict) -> dict[str, tu
         raise TypeError("The YAML `outputs` must be a mapping of names to modules to convert a legacy archive.")
 
     children = list(archive_outputs.named_children())
-    archive_classes = [_output_class_name(str(child.original_name)) for _, child in children]
+    archive_classes = [_archived_output_class(child) for _, child in children]
     # Before the comparison with the YAML, because no YAML makes such an archive convertible.
     if {"DFTD3", "D3TS"} <= set(archive_classes):
         raise ValueError(_DOUBLE_DISPERSION_MESSAGE)
@@ -874,7 +881,7 @@ def _check_output_settings(model: nn.Module, archive_outputs: Mapping[str, nn.Mo
             if built is None or archived is None:
                 problems.append(f"{where} exists only in the {'archive' if built is None else 'YAML'}")
                 continue
-            archive_class = _output_class_name(str(archived.original_name))
+            archive_class = _archived_output_class(archived)
             if archive_class != type(built).__name__:
                 problems.append(f"{where} is {archive_class} in the archive but {type(built).__name__} in the YAML")
                 continue

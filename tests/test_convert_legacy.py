@@ -109,11 +109,22 @@ def _mirror(module: nn.Module, class_name: str | None = None, hidden=()) -> nn.M
 SPECIES = [1, 6]
 
 
-def _write_archive(tmp_path, outputs, *, indexed, class_names=None, hidden=None, edit=None, listed_species=SPECIES):
+def _write_archive(
+    tmp_path,
+    outputs,
+    *,
+    indexed,
+    class_names=None,
+    hidden=None,
+    parameters=None,
+    edit=None,
+    listed_species=SPECIES,
+):
     """Write a legacy archive for ``outputs``; return its path and its weights by output name.
 
-    ``class_names`` and ``hidden`` give, by output name, the class name to
-    record and the attributes to leave out.
+    ``class_names``, ``hidden`` and ``parameters`` give, by output name, the
+    class name to record, the attributes to leave out, and the tensors to store
+    as parameters instead of buffers.
     """
     torch.manual_seed(7)
     model = build_module(_config(outputs))
@@ -127,6 +138,10 @@ def _write_archive(tmp_path, outputs, *, indexed, class_names=None, hidden=None,
         name: _mirror(child, class_names.get(name), hidden.get(name, ()))
         for name, child in model.get_submodule("outputs").named_children()
     }
+    for name, tensors in (parameters or {}).items():
+        for tensor in tensors:
+            value = children[name]._buffers.pop(tensor)
+            children[name].register_parameter(tensor, nn.Parameter(value, requires_grad=False))
     root.outputs = nn.ModuleList(children.values()) if indexed else nn.ModuleDict(children)
     root.cutoff = 5.0
     root.register_buffer("impemented_species", torch.tensor(listed_species))
@@ -274,16 +289,63 @@ def test_named_archive_and_yaml_must_agree_on_dispersion(tmp_path, archive_outpu
     assert not (tmp_path / "converted.pt").exists()
 
 
-def test_class_name_d3bj_of_a_learned_module_is_resolved_by_its_buffers(tmp_path):
-    # Archives exist in which D3BJ is the learned module: it has no C6 reference table.
-    outputs = {**BASE, "d3bj": D3TS}
-    archive, _ = _write_archive(tmp_path, outputs, indexed=False, class_names={"d3bj": "D3BJ"})
+# Archives exist in which the class D3BJ is the learned module, with `r4r2` as a
+# parameter, and others in which it is the tabulated one, with all tables as parameters.
+@pytest.mark.parametrize("stored_as", ["buffers", "parameters"])
+@pytest.mark.parametrize(
+    ("yaml_class", "error", "match"),
+    [
+        ("D3TS", None, None),
+        ("D3BJ", ValueError, "'d3bj' is a learned dispersion module in the model but a tabulated one in the YAML"),
+        ("DFTD3", ValueError, "'d3bj' is a learned dispersion module in the model but a tabulated one in the YAML"),
+        (None, RuntimeError, r"Not in the model: \['outputs.d3bj.r4r2'\]"),
+    ],
+)
+def test_learned_module_of_class_d3bj(tmp_path, stored_as, yaml_class, error, match):
+    parameters = {"d3bj": ["r4r2"]} if stored_as == "parameters" else None
+    archive, _ = _write_archive(
+        tmp_path, {**BASE, "d3bj": D3TS}, indexed=False, class_names={"d3bj": "D3BJ"}, parameters=parameters
+    )
+    module = torch.jit.load(str(archive)).outputs.d3bj
+    assert module.original_name == "D3BJ"
+    assert [name for name, _ in getattr(module, f"named_{stored_as}")()] == ["r4r2"]
     assert extract_d3_params(torch.jit.load(str(archive))) is None
-    _, metadata, _ = _convert(tmp_path, archive, outputs)
-    assert (metadata["needs_dispersion"], metadata["has_embedded_d3ts"]) == (False, True)
 
-    archive, _ = _write_archive(tmp_path, {**BASE, "d3bj": DFTD3}, indexed=False, class_names={"d3bj": "D3BJ"})
-    _, metadata, _ = _convert(tmp_path, archive, BASE)
+    yaml_outputs = dict(BASE)
+    if yaml_class is not None:
+        yaml_outputs["d3bj"] = {**D3TS, "class": f"aimnet.modules.{yaml_class}"}
+    if error is None:
+        _, metadata, _ = _convert(tmp_path, archive, yaml_outputs)
+        assert (metadata["needs_dispersion"], metadata["d3_params"]) == (False, None)
+        assert metadata["has_embedded_d3ts"] is True
+    else:
+        with pytest.raises(error, match=match):
+            _convert(tmp_path, archive, yaml_outputs)
+        assert not (tmp_path / "converted.pt").exists()
+
+
+@pytest.mark.parametrize("stored_as", ["buffers", "parameters"])
+def test_unnamed_learned_module_of_class_d3bj(tmp_path, stored_as):
+    parameters = {"d3bj": ["r4r2"]} if stored_as == "parameters" else None
+    outputs = {**BASE, "d3bj": D3TS}
+    archive, _ = _write_archive(tmp_path, outputs, indexed=True, class_names={"d3bj": "D3BJ"}, parameters=parameters)
+    _, metadata, _ = _convert(tmp_path, archive, outputs)
+    assert (metadata["needs_dispersion"], metadata["d3_params"]) == (False, None)
+    assert metadata["has_embedded_d3ts"] is True
+
+    with pytest.raises(ValueError, match="class is D3TS in the archive but DFTD3 in the YAML"):
+        _convert(tmp_path, archive, {**BASE, "d3bj": {**D3TS, "class": "aimnet.modules.D3BJ"}})
+
+
+@pytest.mark.parametrize("stored_as", ["buffers", "parameters"])
+@pytest.mark.parametrize("yaml_outputs", [BASE, {**BASE, "d3bj": DFTD3}], ids=["omitted", "listed"])
+def test_tabulated_module_of_class_d3bj(tmp_path, stored_as, yaml_outputs):
+    parameters = {"d3bj": ["rcov", "r4r2", "c6ab", "cn_ref"]} if stored_as == "parameters" else None
+    archive, _ = _write_archive(
+        tmp_path, {**BASE, "d3bj": DFTD3}, indexed=False, class_names={"d3bj": "D3BJ"}, parameters=parameters
+    )
+    _, metadata, _ = _convert(tmp_path, archive, yaml_outputs)
+    assert metadata["needs_dispersion"] is True
     assert metadata["d3_params"]["s8"] == pytest.approx(0.25)
 
 
