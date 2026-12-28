@@ -2743,7 +2743,7 @@ python<span class="w"> </span>-c<span class="w"> </span><span class="s2">&quot;f
 </code></pre></div>
 <div class="admonition warning">
 <p class="admonition-title">Hessian limitations</p>
-<p>The Hessian computation is supported for <strong>single molecules only</strong>. If <code>mol_idx</code> indicates multiple molecules, the calculator raises <code>NotImplementedError</code>. With <code>compile_model=True</code>, the Hessian uses the original eager model rather than the compiled inference forward. The Hessian output has shape <code>(N, 3, N, 3)</code> and should be flattened to <code>(3N, 3N)</code> for eigenvalue analysis.</p>
+<p>Each structure's Hessian is computed separately. For several structures, <code>eval(..., hessian=True)</code> evaluates them in turn and returns a stacked tensor for a <code>(B, N, 3)</code> batch or a list with one Hessian per structure for flat <code>mol_idx</code> input. <code>hessian_vector_product</code> accepts one structure only. With <code>compile_model=True</code>, the Hessian uses the original eager model rather than the compiled inference forward. The Hessian output has shape <code>(N, 3, N, 3)</code> and should be flattened to <code>(3N, 3N)</code> for eigenvalue analysis.</p>
 </div>
 <h3 id="vibrational-frequency-analysis">Vibrational Frequency Analysis<a class="headerlink" href="#vibrational-frequency-analysis" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>

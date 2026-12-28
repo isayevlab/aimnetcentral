@@ -2246,11 +2246,11 @@
 </code></pre></div>
 <div class="admonition warning">
 <p class="admonition-title">mol_idx must be sorted in non-decreasing order</p>
-<p>The <code>mol_idx</code> tensor <strong>must</strong> be sorted: all atoms for molecule 0 come first, then all atoms for molecule 1, and so on. Values like <code>[0, 1, 0, 1]</code> will produce incorrect results. Always use <code>[0, 0, 1, 1]</code>.</p>
+<p>The <code>mol_idx</code> tensor <strong>must</strong> be sorted: all atoms for molecule 0 come first, then all atoms for molecule 1, and so on. Values like <code>[0, 1, 0, 1]</code> raise a <code>ValueError</code>. Always use <code>[0, 0, 1, 1]</code>.</p>
 </div>
 <div class="admonition warning">
 <p class="admonition-title">charge shape must match number of molecules</p>
-<p>When using <code>mol_idx</code>, the <code>charge</code> tensor must have shape <code>(num_molecules,)</code> with one charge value per molecule. A scalar charge only works for single-molecule calculations.</p>
+<p>When using <code>mol_idx</code>, the <code>charge</code> tensor must have shape <code>(num_molecules,)</code> with one charge value per molecule, or be a single value that is applied to every molecule.</p>
 </div>
 <h2 id="step-2-processing-a-multi-frame-xyz-file">Step 2: Processing a Multi-Frame XYZ File<a class="headerlink" href="#step-2-processing-a-multi-frame-xyz-file" title="Permanent link">&para;</a></h2>
 <p>A common workflow is reading conformers or trajectory frames from an XYZ file and processing them in batches. Here is how to do it with ASE for reading and the low-level calculator for batched inference:</p>

@@ -2051,6 +2051,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#zero-padding" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Zero Padding
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#autograd-graph-preservation" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3503,6 +3514,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#zero-padding" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Zero Padding
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#autograd-graph-preservation" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4076,7 +4098,7 @@
 <span class="n">nbmat</span><span class="p">[</span><span class="n">b</span><span class="p">,</span> <span class="n">i</span><span class="p">,</span> <span class="n">k</span><span class="p">]</span> <span class="o">==</span> <span class="n">b</span> <span class="o">*</span> <span class="n">N</span> <span class="o">+</span> <span class="n">j</span>       <span class="c1"># valid neighbor</span>
 <span class="n">nbmat</span><span class="p">[</span><span class="n">b</span><span class="p">,</span> <span class="n">i</span><span class="p">,</span> <span class="n">k</span><span class="p">]</span> <span class="o">==</span> <span class="n">B</span> <span class="o">*</span> <span class="n">N</span>           <span class="c1"># excluded slot</span>
 </code></pre></div>
-<p>Periodic mode 2 uses full three-dimensional cells. A <code>(B, 3, 3)</code> tensor gives each system its own cell; a single <code>(3, 3)</code> or <code>(1, 3, 3)</code> cell is broadcast to every system of the batch, the same way a <code>(3,)</code> <code>pbc</code> is. <code>pbc</code> is optional when a cell is supplied; if present, all three components must be true (partial or mixed periodicity is a content error, see the error semantics below). Each periodic neighbor matrix must have aligned integral lattice coefficients in <code>shifts.shape == (B, N, M, 3)</code>. Coordinates must be finite in every row, dummy rows included: they reach the periodic kernels with zero charge, and a non-finite dummy coordinate would still poison the Ewald structure factor. A system may consist of dummy rows only (a batch padded to a static size, for example); it contributes zero energy and does not influence the parameters estimated for the other systems. It must still carry a non-singular cell, so copy a real system's cell into the placeholder slot: a zero cell has no reciprocal lattice and would poison that system's energy and stress with <code>nan</code>, and it is rejected. Prefer a real cell over an artificially large one, since the batch shares one k-vector set sized from the largest cell. Ewald estimates its splitting parameter and k-space cutoff per system and PME one shared parameter set per batch, both from the real atoms only, so a system's energy does not depend on how much padding its batch carries and matches the flat evaluation to rounding (for PME the flat reference is the same batch of systems, because its parameters are shared across a batch in both layouts). Energy, forces, stress, and Hessian requests preserve the 3D execution path; Hessians select only real atoms and return <code>(R, 3, R, 3)</code> per system, where <code>R</code> excludes the padded tail. Batched Hessians stack when all systems have the same <code>R</code>, otherwise they return a list. Slab and mixed-periodicity inputs are not supported yet.</p>
+<p>Periodic mode 2 uses full three-dimensional cells. A <code>(B, 3, 3)</code> tensor gives each system its own cell; a single <code>(3, 3)</code> or <code>(1, 3, 3)</code> cell is broadcast to every system of the batch, the same way a <code>(3,)</code> <code>pbc</code> is. <code>pbc</code> is optional when a cell is supplied; if present, all three components must be true (partial or mixed periodicity is a content error, see the error semantics below). Each periodic neighbor matrix must have aligned integral lattice coefficients in <code>shifts.shape == (B, N, M, 3)</code>. Coordinates must be finite in every row, dummy rows included: they reach the periodic kernels with zero charge, and a non-finite dummy coordinate would still poison the Ewald structure factor. A system may consist of dummy rows only (a batch padded to a static size, for example); it contributes zero energy and does not influence the parameters estimated for the other systems. It must still carry a non-singular cell, so copy a real system's cell into the placeholder slot: a zero cell has no reciprocal lattice and would poison that system's energy and stress with <code>nan</code>, and it is rejected. Prefer a real cell over an artificially large one, since the batch shares one k-vector set sized from the largest cell. Ewald estimates its splitting parameter and k-space cutoff per system and PME one shared parameter set per batch, both from the real atoms only, so a system's energy does not depend on how much padding its batch carries and matches the flat evaluation to rounding (for PME the flat reference is the same batch of systems, because its parameters are shared across a batch in both layouts). Energy, forces, stress, and Hessian requests preserve the 3D execution path; Hessians select only real atoms and return <code>(R, 3, R, 3)</code> per system, where <code>R</code> excludes the padded tail (without an explicit <code>nbmat</code>, a padded batch returns the <a href="#zero-padding">caller's layout</a> instead). Batched Hessians stack when all systems have the same <code>R</code>, otherwise they return a list. Slab and mixed-periodicity inputs are not supported yet.</p>
 <p>All four periodic long-range producers—DSF, DFT-D3, Ewald, and PME—use the same global indices and aligned shifts. Their periodic neighbor lists must represent each physical interaction symmetrically: if an edge uses shift <code>s</code>, the reverse edge must use the opposite shift <code>-s</code>. A directed or half neighbor list is not a valid input for these long-range observables. A full-observable request can be made directly:</p>
 <div class="highlight"><pre><span></span><code><span class="n">result</span> <span class="o">=</span> <span class="n">calc</span><span class="p">(</span>
     <span class="p">{</span>
@@ -4736,7 +4758,7 @@
 <td><code>mol_idx</code></td>
 <td><code>int64</code></td>
 <td><code>(N,)</code></td>
-<td>Molecule index per atom</td>
+<td>Nonnegative system index per atom, atoms listed system by system in ascending order</td>
 </tr>
 <tr>
 <td><code>cell</code></td>
@@ -4839,6 +4861,21 @@
 <li>All tensors → Correct dtype and device</li>
 </ul>
 <p>Any keys not listed in required/optional tables are ignored during input conversion.</p>
+<h3 id="zero-padding">Zero Padding<a class="headerlink" href="#zero-padding" title="Permanent link">&para;</a></h3>
+<p>Atoms with <code>numbers == 0</code> are padding, so structures of different sizes can share one <code>(B, N, 3)</code> batch. Padding is also accepted in a single <code>(N, 3)</code> structure and in flat <code>mol_idx</code> input. It may sit anywhere in a structure, in any amount and with any coordinates (including <code>NaN</code>), and it never affects the real atoms: a padded structure gives the same result as the structure alone, on CPU and CUDA, with or without a cell.</p>
+<div class="highlight"><pre><span></span><code><span class="n">result</span> <span class="o">=</span> <span class="n">calc</span><span class="p">({</span>
+    <span class="s2">&quot;coord&quot;</span><span class="p">:</span> <span class="n">coord</span><span class="p">,</span>      <span class="c1"># (2, 3, 3)</span>
+    <span class="s2">&quot;numbers&quot;</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([[</span><span class="mi">8</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">],</span> <span class="p">[</span><span class="mi">8</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">0</span><span class="p">]]),</span>  <span class="c1"># water and hydroxide</span>
+    <span class="s2">&quot;charge&quot;</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([</span><span class="mf">0.0</span><span class="p">,</span> <span class="o">-</span><span class="mf">1.0</span><span class="p">]),</span>
+<span class="p">},</span> <span class="n">forces</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<span class="n">result</span><span class="p">[</span><span class="s2">&quot;forces&quot;</span><span class="p">]</span>  <span class="c1"># (2, 3, 3), zeros in the last row of the second structure</span>
+</code></pre></div>
+<ul>
+<li><strong>Outputs keep the caller's layout.</strong> <code>charges</code>, <code>spin_charges</code>, and <code>forces</code> are zero at padding. The Hessian of one structure is <code>(N, 3, N, 3)</code> with zero rows and columns at padding, and a padded <code>(B, N, 3)</code> batch returns a stacked <code>(B, N, 3, N, 3)</code> tensor, like an unpadded batch. <code>hessian_vector_product</code> takes one row per input atom, <code>(N, 3)</code>, ignores the padding rows, and returns zeros there. Remove the padding rows and columns before diagonalizing a padded Hessian; otherwise each padding atom adds three zero eigenvalues.</li>
+<li><strong>A structure made only of padding</strong> returns zero energy, stress, and per-atom outputs, whatever its <code>charge</code> entry and cell. This allows batches of a fixed size. Gradients with respect to its inputs are zero, also when no structure of the input has a real atom. Such structures are left out before the packed model call, so with <code>compile_model=True</code>, batches whose number of non-empty structures varies can compile additional graphs. Unless every structure shares one value, a structure made only of padding still needs its own entry in <code>charge</code>, <code>mult</code>, <code>cell</code>, and <code>pbc</code>.</li>
+<li><strong>Flat <code>mol_idx</code> input:</strong> padding rows may carry any valid system index. The number of systems is the largest index of any row plus one, so a system tagged only by padding rows keeps its place in the per-system outputs, and so does an index that no row uses (in a Hessian request its per-atom outputs are empty tensors; an Ewald or PME evaluation of unpadded input needs an atom for every index). A <code>mol_idx</code> of the wrong length, negative indices, real atoms that are not in ascending system order, and per-system inputs of the wrong length raise <code>ValueError</code>, with or without <code>hessian=True</code>.</li>
+</ul>
+<p>A caller-supplied <code>nbmat</code> follows its own contract instead. In <a href="#batched-sparse-neighbor-matrices-mode-2">mode 2</a> the caller marks the padding, which must be a contiguous tail with finite coordinates, and the Hessian covers the real atoms only: <code>(R, 3, R, 3)</code> per system. In a flat (mode 1) <code>nbmat</code>, only the final row may be padding.</p>
 <h3 id="autograd-graph-preservation">Autograd Graph Preservation<a class="headerlink" href="#autograd-graph-preservation" title="Permanent link">&para;</a></h3>
 <p>When <code>coord</code> is passed as a PyTorch tensor with <code>requires_grad=True</code>, the calculator preserves the full autograd graph from <code>coord</code> to the output energy. This allows external higher-order differentiation — for example, computing a Hessian via <code>torch.autograd.functional.hessian()</code> without using the built-in <code>hessian=True</code> flag:</p>
 <div class="highlight"><pre><span></span><code><span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
@@ -4870,7 +4907,7 @@
 <p><code>charges</code>: <code>(N,)</code> or <code>(B, N)</code>, atomic partial charges.</p>
 <p><code>forces</code>: <code>(N, 3)</code> or <code>(B, N, 3)</code>, when requested.</p>
 <p><code>stress</code>: <code>(3, 3)</code> or <code>(B, 3, 3)</code>, when requested.</p>
-<p><code>hessian</code>: <code>(N, 3, N, 3)</code> or batched mode-2 equivalents, over real atoms.</p>
+<p><code>hessian</code>: <code>(N, 3, N, 3)</code> or <code>(B, N, 3, N, 3)</code>, with zero rows and columns at <a href="#zero-padding">zero padding</a>; one tensor per system in a list for <code>mol_idx</code> input. An explicit mode-2 batch returns <code>(R, 3, R, 3)</code> per system over its real atoms.</p>
 <p><strong>Notes:</strong></p>
 <ul>
 <li><code>forces</code> requires <code>forces=True</code> in <code>eval()</code></li>
@@ -5184,16 +5221,20 @@
 <td><code>KeyError</code></td>
 </tr>
 <tr>
-<td>Hessian with hand-flattened multi-molecule input, or a dense 3D batch with <code>B &gt; 1</code></td>
-<td><code>NotImplementedError</code> (a global mode-2 batch splits per system instead)</td>
+<td><code>hessian_vector_product</code> with more than one structure (<code>B &gt; 1</code> or a multi-system <code>mol_idx</code>)</td>
+<td><code>NotImplementedError</code> (<code>eval(..., hessian=True)</code> accepts both and evaluates each structure in turn)</td>
 </tr>
 <tr>
 <td>PME with nvalchemi-toolkit-ops &lt; 0.4.1</td>
 <td><code>RuntimeError</code></td>
 </tr>
 <tr>
-<td>PBC with multiple molecules in a dense 3D batch</td>
-<td><code>NotImplementedError</code> (supported in global mode 2)</td>
+<td>Negative, unsorted, or wrong-length <code>mol_idx</code> (without a caller-supplied <code>nbmat</code>)</td>
+<td><code>ValueError</code></td>
+</tr>
+<tr>
+<td><code>charge</code>, <code>mult</code>, <code>cell</code>, or <code>pbc</code> with neither one entry nor one per system</td>
+<td><code>ValueError</code></td>
 </tr>
 <tr>
 <td>Invalid Coulomb method</td>
