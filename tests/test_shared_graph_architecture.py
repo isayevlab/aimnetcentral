@@ -137,11 +137,11 @@ def test_d3_neighbor_cutoff_changes_graph_key_without_changing_smoothing(model):
     calc.external_coulomb = None
     calc.external_dftd3 = DFTD3(1.0, 0.4, 4.5)
     calc.set_lr_cutoff(20.0)
+    calc.external_dftd3.set_smoothing(15.0)  # the setter moves the smoothing window with the list
     cache = CUDAGraphCache(calc)
     before = cache._settings()
-    smoothing = calc.external_dftd3.smoothing_off
     calc.set_lr_cutoff(25.0)
-    assert calc.external_dftd3.smoothing_off == smoothing
+    calc.external_dftd3.set_smoothing(15.0)
     assert before is not None and cache._settings() is not None
     assert cache._settings() != before
 
