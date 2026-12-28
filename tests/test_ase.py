@@ -717,10 +717,11 @@ def test_aimnet2ase_set_charge_invalidates_cached_results():
 
 
 @pytest.mark.ase
-def test_aimnet2ase_set_mult_invalidates_cached_results():
-    """Calling AIMNet2ASE.set_mult() must clear cached results so subsequent
-    property queries recalculate with the new multiplicity (issue #191)."""
+def test_aimnet2ase_set_mult_and_charge_invalidate_cached_results():
+    """Calling AIMNet2ASE.set_mult() or set_charge() must clear cached results so
+    subsequent property queries (including get_spin_charges()) recalculate (issue #191)."""
     ase = pytest.importorskip("ase", reason="ASE not installed")
+    import torch
 
     from aimnet.calculators.aimnet2ase import AIMNet2ASE
 
@@ -737,15 +738,19 @@ def test_aimnet2ase_set_mult_invalidates_cached_results():
             charge = float(data["charge"].item())
             mult = float(data["mult"].item())
             self.calls.append((charge, mult))
-            n = int(data["numbers"].shape[0])
+            numbers = data["numbers"]
+            batched = numbers.ndim == 2
+            n = int(numbers.shape[-1])
             energy = torch.tensor(-10.0 * mult - charge, dtype=torch.float32)
+            charges = torch.full((1, n) if batched else (n,), charge / n, dtype=torch.float32)
+            spin_charges = torch.full((1, n) if batched else (n,), (mult - 1.0) / n, dtype=torch.float32)
             out = {
-                "energy": energy,
-                "charges": torch.full((n,), charge / n, dtype=torch.float32),
-                "spin_charges": torch.full((n,), (mult - 1.0) / n, dtype=torch.float32),
+                "energy": energy.unsqueeze(0) if batched else energy,
+                "charges": charges,
+                "spin_charges": spin_charges,
             }
             if forces:
-                out["forces"] = torch.full((n, 3), mult, dtype=torch.float32)
+                out["forces"] = torch.full((1, n, 3) if batched else (n, 3), mult, dtype=torch.float32)
             return out
 
     dummy = _DummyNSECalc()
@@ -756,8 +761,11 @@ def test_aimnet2ase_set_mult_invalidates_cached_results():
     assert np.isclose(e_singlet, -10.0)
     assert len(dummy.calls) == 1
 
+    # Querying get_spin_charges() immediately after set_mult() must recalculate instead of raising or returning stale values.
     atoms.calc.set_mult(3)
     assert atoms.calc.results == {}
+    spin_triplet = atoms.calc.get_spin_charges()
+    np.testing.assert_allclose(spin_triplet, np.full(3, 2.0 / 3.0), atol=1e-6)
     e_triplet = atoms.get_potential_energy()
     assert np.isclose(e_triplet, -30.0)
     assert len(dummy.calls) == 2
@@ -767,5 +775,6 @@ def test_aimnet2ase_set_mult_invalidates_cached_results():
     assert atoms.calc.results == {}
     e_cation_triplet = atoms.get_potential_energy()
     assert np.isclose(e_cation_triplet, -31.0)
+    np.testing.assert_allclose(atoms.get_charges(), np.full(3, 1.0 / 3.0), atol=1e-6)
     assert len(dummy.calls) == 3
     assert dummy.calls[-1] == (1.0, 3.0)

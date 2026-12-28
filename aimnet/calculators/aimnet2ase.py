@@ -210,9 +210,9 @@ class AIMNet2ASE(Calculator):
         return Properties(results)
 
     def get_spin_charges(self, atoms=None):
-        if "spin_charges" not in self.results:
+        if not self.base_calc.is_nse:
             raise PropertyNotImplementedError("spin_charges is not available. Use an NSE model (e.g. 'aimnet2nse').")
-        return self.results["spin_charges"]
+        return self.get_property("spin_charges", atoms)
 
     def get_hessian(self, atoms=None):
         """Return Cartesian Hessian as a (3N, 3N) ndarray in eV/Å^2.
