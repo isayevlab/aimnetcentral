@@ -726,12 +726,11 @@ def test_aimnet2ase_set_mult_and_charge_invalidate_cached_results():
     from aimnet.calculators.aimnet2ase import AIMNet2ASE
 
     class _DummyNSECalc:
-        device = torch.device("cpu")
-        is_nse = True
-        keys_in = {"coord": torch.float32}
-        implemented_species = [1, 8]
-
         def __init__(self):
+            self.device = torch.device("cpu")
+            self.is_nse = True
+            self.keys_in = {"coord": torch.float32}
+            self.implemented_species = [1, 8]
             self.calls = []
 
         def __call__(self, data, forces=False, stress=False, hessian=False, validate_species=True):
@@ -761,7 +760,8 @@ def test_aimnet2ase_set_mult_and_charge_invalidate_cached_results():
     assert np.isclose(e_singlet, -10.0)
     assert len(dummy.calls) == 1
 
-    # Querying get_spin_charges() immediately after set_mult() must recalculate instead of raising or returning stale values.
+    # Querying get_spin_charges() right after set_mult() must recalculate
+    # instead of raising or returning stale values.
     atoms.calc.set_mult(3)
     assert atoms.calc.results == {}
     spin_triplet = atoms.calc.get_spin_charges()

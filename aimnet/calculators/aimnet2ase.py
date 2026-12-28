@@ -212,6 +212,10 @@ class AIMNet2ASE(Calculator):
     def get_spin_charges(self, atoms=None):
         if not self.base_calc.is_nse:
             raise PropertyNotImplementedError("spin_charges is not available. Use an NSE model (e.g. 'aimnet2nse').")
+        if atoms is None and getattr(self, "atoms", None) is None:
+            raise PropertyNotImplementedError(
+                "get_spin_charges() requires an attached Atoms object or an explicit argument."
+            )
         return self.get_property("spin_charges", atoms)
 
     def get_hessian(self, atoms=None):
