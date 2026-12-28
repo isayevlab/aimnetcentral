@@ -29,6 +29,7 @@ except ImportError as exc:
 else:
     _ASE_IMPORT_ERROR = None
 
+from ._cuda_lock import cuda_work
 from .calculator import AIMNet2Calculator
 from .ensemble import AIMNet2EnsembleCalculator
 
@@ -175,20 +176,21 @@ class AIMNet2ASE(Calculator):
                 self._t_mult = None
 
     def update_tensors(self, atoms=None):
-        if atoms is None:
-            atoms = getattr(self, "atoms", None)
-        if atoms is not None:
-            new_numbers = torch.as_tensor(atoms.numbers, dtype=torch.int64, device=self.base_calc.device)
-            if (
-                self._t_numbers is None
-                or self._t_numbers.shape != new_numbers.shape
-                or not torch.equal(self._t_numbers, new_numbers)
-            ):
-                self._t_numbers = new_numbers
-        if self._t_charge is None:
-            self._t_charge = torch.tensor(self.charge, dtype=torch.float32, device=self.base_calc.device)
-        if self._t_mult is None:
-            self._t_mult = torch.tensor(self.mult, dtype=torch.float32, device=self.base_calc.device)
+        with cuda_work(self.base_calc.device):
+            if atoms is None:
+                atoms = getattr(self, "atoms", None)
+            if atoms is not None:
+                new_numbers = torch.as_tensor(atoms.numbers, dtype=torch.int64, device=self.base_calc.device)
+                if (
+                    self._t_numbers is None
+                    or self._t_numbers.shape != new_numbers.shape
+                    or not torch.equal(self._t_numbers, new_numbers)
+                ):
+                    self._t_numbers = new_numbers
+            if self._t_charge is None:
+                self._t_charge = torch.tensor(self.charge, dtype=torch.float32, device=self.base_calc.device)
+            if self._t_mult is None:
+                self._t_mult = torch.tensor(self.mult, dtype=torch.float32, device=self.base_calc.device)
 
     def export_properties(self):
         """Return the results that ASE defines, as an ``ase.outputs.Properties``.
@@ -251,20 +253,21 @@ class AIMNet2ASE(Calculator):
             )
 
         self._update_charge_spin_from_info(atoms)
-        self.update_tensors(atoms)
+        with cuda_work(self.base_calc.device):
+            self.update_tensors(atoms)
 
-        # Pass coord as 2D (N, 3) — not batched — so mol_flatten takes the
-        # ndim==2 path and calculate_hessian sees the expected (N+1, 3) coord
-        # after padding. Batching (unsqueeze(0)) triggers the ndim==3 path
-        # which may skip flattening when N < nb_threshold on GPU, causing
-        # calculate_hessian to produce an incorrect (N, 3, 1, 3) shape.
-        coord = torch.tensor(atoms.positions, dtype=self.base_calc.keys_in["coord"], device=self.base_calc.device)
-        _in = {
-            "coord": coord,
-            "numbers": self._t_numbers,
-            "charge": self._t_charge,
-            "mult": self._t_mult,
-        }
+            # Pass coord as 2D (N, 3) — not batched — so mol_flatten takes the
+            # ndim==2 path and calculate_hessian sees the expected (N+1, 3) coord
+            # after padding. Batching (unsqueeze(0)) triggers the ndim==3 path
+            # which may skip flattening when N < nb_threshold on GPU, causing
+            # calculate_hessian to produce an incorrect (N, 3, 1, 3) shape.
+            coord = torch.tensor(atoms.positions, dtype=self.base_calc.keys_in["coord"], device=self.base_calc.device)
+            _in = {
+                "coord": coord,
+                "numbers": self._t_numbers,
+                "charge": self._t_charge,
+                "mult": self._t_mult,
+            }
 
         results = self.base_calc(
             _in,
@@ -272,9 +275,10 @@ class AIMNet2ASE(Calculator):
             hessian=True,
             validate_species=self.validate_species,
         )
-        H = results["hessian"].detach()  # (N, 3, N, 3)
-        N = H.shape[0]
-        return H.reshape(N * 3, N * 3).cpu().numpy()
+        with cuda_work(self.base_calc.device):
+            H = results["hessian"].detach()  # (N, 3, N, 3)
+            N = H.shape[0]
+            return H.reshape(N * 3, N * 3).cpu().numpy()
 
     def calculate(self, atoms=None, properties=None, system_changes=all_changes):
         if properties is None:
@@ -284,25 +288,26 @@ class AIMNet2ASE(Calculator):
             self.results = {}
         super().calculate(atoms, properties, system_changes)
         self._update_charge_spin_from_info()
-        self.update_tensors()
+        with cuda_work(self.base_calc.device):
+            self.update_tensors()
 
-        cell = self.atoms.cell.array if self.atoms.cell is not None and self.atoms.pbc.any() else None
+            cell = self.atoms.cell.array if self.atoms.cell is not None and self.atoms.pbc.any() else None
 
-        _in = {
-            "coord": torch.tensor(self.atoms.positions, dtype=torch.float32, device=self.base_calc.device),
-            "numbers": self._t_numbers,
-            "charge": self._t_charge,
-            "mult": self._t_mult,
-        }
+            _in = {
+                "coord": torch.tensor(self.atoms.positions, dtype=torch.float32, device=self.base_calc.device),
+                "numbers": self._t_numbers,
+                "charge": self._t_charge,
+                "mult": self._t_mult,
+            }
 
-        _unsqueezed = False
-        if cell is not None:
-            _in["cell"] = cell
-            _in["pbc"] = self.atoms.pbc
-        else:
-            for k, v in _in.items():
-                _in[k] = v.unsqueeze(0)
-            _unsqueezed = True
+            _unsqueezed = False
+            if cell is not None:
+                _in["cell"] = cell
+                _in["pbc"] = self.atoms.pbc
+            else:
+                for k, v in _in.items():
+                    _in[k] = v.unsqueeze(0)
+                _unsqueezed = True
 
         # The force disagreement is part of every ensemble result, so an ensemble always computes forces.
         forces = "forces" in properties or self._is_ensemble
@@ -313,10 +318,11 @@ class AIMNet2ASE(Calculator):
             validate_species=self.validate_species,
         )
 
-        for k, v in results.items():
-            if _unsqueezed:
-                v = v.squeeze(0)
-            results[k] = v.detach().cpu().numpy()  # type: ignore
+        with cuda_work(self.base_calc.device):
+            for k, v in results.items():
+                if _unsqueezed:
+                    v = v.squeeze(0)
+                results[k] = v.detach().cpu().numpy()  # type: ignore
 
         self.results["energy"] = results["energy"].item()
         self.results["charges"] = results["charges"]

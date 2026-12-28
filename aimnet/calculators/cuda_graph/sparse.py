@@ -15,6 +15,7 @@ from torch import nn
 
 from aimnet.calculators.neighbor_buffers import ReusableNeighborMatrix
 
+from .._cuda_lock import cuda_work
 from ._capture import capture, warm_up
 from ._nonfinite import NonfiniteCoordinatesError, mark_outputs, nonfinite_mark
 
@@ -137,8 +138,9 @@ class GraphedSparseEF:
     def __init__(self, engine, coord_example, warmup: int = 1, forces: bool = True, *, pool):
         self.engine = engine  # ``pool``: as GraphedEF (dense.py)
         fn = engine if forces else engine.energy_only
-        self.x = coord_example.detach().clone()
-        warm_up(fn, self.x, warmup, pool.stream)
+        with cuda_work(coord_example.device):
+            self.x = coord_example.detach().clone()
+            warm_up(fn, self.x, warmup, pool.stream)
         self.g = torch.cuda.CUDAGraph()
         with capture(self, pool):
             self.e, self.f, self.q, self.overflow = fn(self.x)
@@ -182,7 +184,10 @@ class AutoGraphedSparseEF:
 
     def _build(self, coord, capacity):
         calc, numbers, charge = self._args
-        engine = StaticSparseAIMNet2(calc, numbers, charge, coord, capacity=capacity, margin=self.margin, **self._kw)
+        with cuda_work(coord.device):
+            engine = StaticSparseAIMNet2(
+                calc, numbers, charge, coord, capacity=capacity, margin=self.margin, **self._kw
+            )
         self.graph = GraphedSparseEF(engine, coord, forces=self.forces, pool=self._pool)
 
     @property
@@ -196,18 +201,21 @@ class AutoGraphedSparseEF:
 
     def result(self):
         coord, self._launched = self._launched, None
-        try:
-            return self.graph.result()
-        except NeighborCapacityError:
-            if not bool(torch.isfinite(coord).all()):
-                raise NonfiniteCoordinatesError("coordinates must be finite to rebuild a graph") from None
-            need = int(self.graph.engine._nn_buf.max())
-        # Rebuild after the handler: its traceback references the old graph, whose pool blocks the new capture reuses
-        # once it is gone. The caller accounts for the rebuilt graph's memory.
+        with cuda_work(coord.device):
+            try:
+                return self.graph.result()
+            except NeighborCapacityError:
+                if not bool(torch.isfinite(coord).all()):
+                    raise NonfiniteCoordinatesError("coordinates must be finite to rebuild a graph") from None
+                need = int(self.graph.engine._nn_buf.max())
+        # Rebuild after the handler (and outside cuda_work so capture can take exclusive access): the traceback
+        # references the old graph, whose pool blocks the new capture reuses once it is gone. The caller accounts for
+        # the rebuilt graph's memory.
         self.graph = None
         self._build(coord, _round16(math.ceil(need * self.margin)))
         self.rebuilds += 1
-        return self.graph(coord)
+        with cuda_work(coord.device):
+            return self.graph(coord)
 
     def __call__(self, coord):
         self.launch(coord)

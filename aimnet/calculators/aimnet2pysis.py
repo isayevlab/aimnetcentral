@@ -1,6 +1,7 @@
 import numpy as np
 import torch
 
+from ._cuda_lock import cuda_work
 from .calculator import AIMNet2Calculator
 
 try:
@@ -47,30 +48,37 @@ class AIMNet2Pysis(Calculator):
 
     def _prepare_input(self, atoms, coord):
         device = self.model.device
-        numbers = torch.as_tensor([ATOMIC_NUMBERS[a.lower()] for a in atoms], device=device)
-        # CPU-side float64→float32 cast and Bohr→Å scalar before H2D halves PCIe bandwidth.
-        coord_np = (np.asarray(coord, dtype=np.float32) * BOHR2ANG).reshape(-1, 3)
-        coord = torch.from_numpy(coord_np).to(device)
-        charge = torch.as_tensor([self.charge], dtype=torch.float, device=device)
-        mult = torch.as_tensor([self.mult], dtype=torch.float, device=device)
-        return {"coord": coord, "numbers": numbers, "charge": charge, "mult": mult}
+        with cuda_work(device):
+            numbers = torch.as_tensor([ATOMIC_NUMBERS[a.lower()] for a in atoms], device=device)
+            # CPU-side float64→float32 cast and Bohr→Å scalar before H2D halves PCIe bandwidth.
+            coord_np = (np.asarray(coord, dtype=np.float32) * BOHR2ANG).reshape(-1, 3)
+            coord = torch.from_numpy(coord_np).to(device)
+            charge = torch.as_tensor([self.charge], dtype=torch.float, device=device)
+            mult = torch.as_tensor([self.mult], dtype=torch.float, device=device)
+            return {"coord": coord, "numbers": numbers, "charge": charge, "mult": mult}
 
     @staticmethod
     def _results_get_energy(results):
-        return results["energy"].item() * EV2AU
+        energy = results["energy"]
+        with cuda_work(energy.device):
+            return energy.item() * EV2AU
 
     @staticmethod
     def _results_get_forces(results):
-        return (results["forces"].detach() * (EV2AU / ANG2BOHR)).flatten().to(torch.double).cpu().numpy()
+        forces = results["forces"]
+        with cuda_work(forces.device):
+            return (forces.detach() * (EV2AU / ANG2BOHR)).flatten().to(torch.double).cpu().numpy()
 
     @staticmethod
     def _results_get_hessian(results):
-        return (
-            (results["hessian"].detach().flatten(0, 1).flatten(-2, -1) * (EV2AU / ANG2BOHR / ANG2BOHR))
-            .to(torch.double)
-            .cpu()
-            .numpy()
-        )
+        hessian = results["hessian"]
+        with cuda_work(hessian.device):
+            return (
+                (hessian.detach().flatten(0, 1).flatten(-2, -1) * (EV2AU / ANG2BOHR / ANG2BOHR))
+                .to(torch.double)
+                .cpu()
+                .numpy()
+            )
 
     def get_energy(self, atoms, coords):
         key = (tuple(atoms), np.asarray(coords).tobytes())

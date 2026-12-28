@@ -7,6 +7,7 @@ import weakref
 import torch
 from torch import nn
 
+from .._cuda_lock import cuda_work
 from ._capture import capture, warm_up
 from ._nonfinite import mark_outputs, nonfinite_mark
 
@@ -104,8 +105,9 @@ class GraphedEF:
         contract), so their intermediates can reuse the same memory."""
         self.engine = engine
         fn = engine if forces else engine.energy_only
-        self.x = coord_example.detach().clone()
-        warm_up(fn, self.x, warmup, pool.stream)
+        with cuda_work(coord_example.device):
+            self.x = coord_example.detach().clone()
+            warm_up(fn, self.x, warmup, pool.stream)
         self.g = torch.cuda.CUDAGraph()
         with capture(self, pool):
             self.e, self.f, self.q = fn(self.x)

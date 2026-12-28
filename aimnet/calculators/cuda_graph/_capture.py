@@ -13,6 +13,8 @@ from typing import Any
 
 import torch
 
+from .._cuda_lock import cuda_capture, cuda_work
+
 # Streams of retired graph pools, per device: (stream, id of the pool it captured into).
 _RETIRED_STREAMS: collections.defaultdict[int, collections.deque] = collections.defaultdict(collections.deque)
 
@@ -109,21 +111,22 @@ def acquire_stream(device: torch.device) -> torch.cuda.Stream:
     if index is None:
         index = torch.cuda.current_device()
     retired = _RETIRED_STREAMS[index]
-    if retired:
-        in_use = {
-            tuple(segment.get("segment_pool_id", ()))
-            for segment in torch.cuda.memory_snapshot()
-            if any(block["state"] != "inactive" for block in segment["blocks"])
-        }
-        for _ in range(len(retired)):  # no lock: ``release_stream`` may run in a finalizer at any point
-            try:
-                stream, pool_id = retired.popleft()
-            except IndexError:
-                break
-            if pool_id not in in_use:
-                return stream
-            retired.append((stream, pool_id))
-    return _create_stream(index)
+    with cuda_work(device):
+        if retired:
+            in_use = {
+                tuple(segment.get("segment_pool_id", ()))
+                for segment in torch.cuda.memory_snapshot()
+                if any(block["state"] != "inactive" for block in segment["blocks"])
+            }
+            for _ in range(len(retired)):  # no lock: ``release_stream`` may run in a finalizer at any point
+                try:
+                    stream, pool_id = retired.popleft()
+                except IndexError:
+                    break
+                if pool_id not in in_use:
+                    return stream
+                retired.append((stream, pool_id))
+        return _create_stream(index)
 
 
 def release_stream(stream: torch.cuda.Stream, pool_id: tuple[int, int]) -> None:
@@ -199,20 +202,24 @@ def capture(runner, pool):
     import warp as wp
 
     stream = pool.stream
-    # The stream is wrapped before the capture begins: Warp's first use of a device allocates, which a capture forbids.
-    # It is Warp's current stream for the whole capture, so that kernel launches reuse this wrapper; a second one
-    # would drop Warp's record of the capture when released.
-    wp_stream = wp.stream_from_torch(stream)
-    with (
-        torch.cuda.stream(torch.cuda.current_stream(stream.device)),  # torch.cuda.graph keeps its stream if it fails
-        wp.ScopedStream(wp_stream, sync_enter=False),
-        torch.cuda.graph(runner.g, pool=pool.id, stream=stream),
-    ):
-        wp.capture_begin(stream=wp_stream, external=True, capture_mode=wp.CaptureMode.GLOBAL)
-        try:
-            yield
-        except BaseException:
-            with contextlib.suppress(Exception):  # the body's error is the one to report
-                _end_warp_capture(wp, wp_stream, stream)
-            raise
-        runner.warp_graph = _end_warp_capture(wp, wp_stream, stream)
+    # Serialize against other AIMNet GPU calls while global capture mode and Warp's device-wide stream are active.
+    with cuda_capture():
+        # The stream is wrapped before the capture begins: Warp's first use of a device allocates, which a capture forbids.
+        # It is Warp's current stream for the whole capture, so that kernel launches reuse this wrapper; a second one
+        # would drop Warp's record of the capture when released.
+        wp_stream = wp.stream_from_torch(stream)
+        with (
+            torch.cuda.stream(
+                torch.cuda.current_stream(stream.device)
+            ),  # torch.cuda.graph keeps its stream if it fails
+            wp.ScopedStream(wp_stream, sync_enter=False),
+            torch.cuda.graph(runner.g, pool=pool.id, stream=stream),
+        ):
+            wp.capture_begin(stream=wp_stream, external=True, capture_mode=wp.CaptureMode.GLOBAL)
+            try:
+                yield
+            except BaseException:
+                with contextlib.suppress(Exception):  # the body's error is the one to report
+                    _end_warp_capture(wp, wp_stream, stream)
+                raise
+            runner.warp_graph = _end_warp_capture(wp, wp_stream, stream)

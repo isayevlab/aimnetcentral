@@ -22,6 +22,7 @@ from aimnet.modules import DFTD3, LRCoulomb
 from aimnet.modules.lr import ExternalDerivativeTerms, _require_pme_capable_nvalchemiops
 
 from . import derivatives
+from ._cuda_lock import cuda_work
 from ._graph_options import cuda_graph_enabled, external_stacklevel
 from .neighbors import (  # noqa: F401  (re-exported for backwards compatibility)
     AdaptiveNeighborList,
@@ -386,7 +387,8 @@ class AIMNet2Calculator:
                 envelope="exp" if coulomb_sr_envelope is None else coulomb_sr_envelope,
                 subtract_sr=not sr_embedded,
             )
-            self.external_coulomb = self.external_coulomb.to(self.device)
+            with cuda_work(getattr(self, "device", None)):
+                self.external_coulomb = self.external_coulomb.to(self.device)
 
         # Set up external DFTD3 if needed
         if final_needs_dispersion:
@@ -402,7 +404,8 @@ class AIMNet2Calculator:
                 a2=d3_params["a2"],
                 s6=d3_params.get("s6", 1.0),
             )
-            self.external_dftd3 = self.external_dftd3.to(self.device)
+            with cuda_work(getattr(self, "device", None)):
+                self.external_dftd3 = self.external_dftd3.to(self.device)
 
         # A tabulated DFT-D3 left inside the model tree reaches autograd through a
         # first-order-only Function, so second derivatives and cell gradients are
@@ -976,51 +979,52 @@ class AIMNet2Calculator:
         ``RuntimeError`` on older versions (0.4.0 silently corrupts train-mode
         PME forces).
         """
-        if method not in ("simple", "dsf", "ewald", "pme"):
-            raise ValueError(f"Invalid method: {method}")
-        if method == "pme":
-            _require_pme_capable_nvalchemiops()
+        with cuda_work(getattr(self, "device", None)):
+            if method not in ("simple", "dsf", "ewald", "pme"):
+                raise ValueError(f"Invalid method: {method}")
+            if method == "pme":
+                _require_pme_capable_nvalchemiops()
 
-        # Warn if model has embedded Coulomb (legacy models)
-        if self._has_embedded_coulomb() and self.external_coulomb is None:
-            warnings.warn(
-                "Model has embedded Coulomb module (legacy format). "
-                "set_lrcoulomb_method() only affects external Coulomb modules. "
-                "For legacy models, the Coulomb method cannot be changed at runtime.",
-                stacklevel=2,
-            )
-            return
+            # Warn if model has embedded Coulomb (legacy models)
+            if self._has_embedded_coulomb() and self.external_coulomb is None:
+                warnings.warn(
+                    "Model has embedded Coulomb module (legacy format). "
+                    "set_lrcoulomb_method() only affects external Coulomb modules. "
+                    "For legacy models, the Coulomb method cannot be changed at runtime.",
+                    stacklevel=2,
+                )
+                return
 
-        # Update external LRCoulomb module if present
-        if self.external_coulomb is not None:
-            self.external_coulomb.method = method
-            if method == "dsf":
-                self.external_coulomb.dsf_alpha = dsf_alpha
-                self.external_coulomb.dsf_rc = cutoff
+            # Update external LRCoulomb module if present
+            if self.external_coulomb is not None:
+                self.external_coulomb.method = method
+                if method == "dsf":
+                    self.external_coulomb.dsf_alpha = dsf_alpha
+                    self.external_coulomb.dsf_rc = cutoff
+                elif method in ("ewald", "pme"):
+                    self.external_coulomb.ewald_accuracy = ewald_accuracy
+
+            # Update _coulomb_cutoff based on method
+            if method == "simple":
+                self._coulomb_cutoff = float("inf")
+            elif method == "dsf":
+                self._coulomb_cutoff = cutoff
             elif method in ("ewald", "pme"):
-                self.external_coulomb.ewald_accuracy = ewald_accuracy
+                # Ewald/PME estimate their own real-space cutoff per call.
+                self._coulomb_cutoff = None
 
-        # Update _coulomb_cutoff based on method
-        if method == "simple":
-            self._coulomb_cutoff = float("inf")
-        elif method == "dsf":
-            self._coulomb_cutoff = cutoff
-        elif method in ("ewald", "pme"):
-            # Ewald/PME estimate their own real-space cutoff per call.
-            self._coulomb_cutoff = None
+            # Update cutoff_lr for backward compatibility
+            if self._coulomb_cutoff is not None:
+                self.cutoff_lr = self._coulomb_cutoff
+            else:
+                # Ewald/PME - use DFTD3 cutoff if available, else None
+                self.cutoff_lr = self._dftd3_cutoff if self.external_dftd3 is not None else None
 
-        # Update cutoff_lr for backward compatibility
-        if self._coulomb_cutoff is not None:
-            self.cutoff_lr = self._coulomb_cutoff
-        else:
-            # Ewald/PME - use DFTD3 cutoff if available, else None
-            self.cutoff_lr = self._dftd3_cutoff if self.external_dftd3 is not None else None
-
-        self._coulomb_method = method
-        # Method/cutoff changed; the memoized auto-switch DSF state is stale.
-        self._auto_dsf_state = None
-        self._update_lr_nblists()
-        self._clear_static_nbmat_cache()
+            self._coulomb_method = method
+            # Method/cutoff changed; the memoized auto-switch DSF state is stale.
+            self._auto_dsf_state = None
+            self._update_lr_nblists()
+            self._clear_static_nbmat_cache()
 
     def set_lr_cutoff(self, cutoff: float) -> None:
         """Set the unified long-range cutoff for all LR modules.
@@ -1057,35 +1061,36 @@ class AIMNet2Calculator:
         lose the pairs beyond ``cutoff``, wherever neighbor lists are used,
         without a warning.
         """
-        if not cutoff > 0:  # also catches NaN
-            raise ValueError(f"cutoff must be positive, got {cutoff}")
-        external_dsf = self.external_coulomb is not None and self._coulomb_method == "dsf"
-        if external_dsf and not math.isfinite(cutoff):
-            raise ValueError(
-                "DSF Coulomb needs a finite cutoff; call set_lrcoulomb_method('simple') to include all pairs."
-            )
-        self._warn_embedded_lr_cutoff(cutoff)
+        with cuda_work(getattr(self, "device", None)):
+            if not cutoff > 0:  # also catches NaN
+                raise ValueError(f"cutoff must be positive, got {cutoff}")
+            external_dsf = self.external_coulomb is not None and self._coulomb_method == "dsf"
+            if external_dsf and not math.isfinite(cutoff):
+                raise ValueError(
+                    "DSF Coulomb needs a finite cutoff; call set_lrcoulomb_method('simple') to include all pairs."
+                )
+            self._warn_embedded_lr_cutoff(cutoff)
 
-        # Update both cutoffs (but not for ewald/pme which manage their own)
-        if self._coulomb_method not in ("ewald", "pme"):
-            self._coulomb_cutoff = cutoff
-        if external_dsf:
-            assert self.external_coulomb is not None
-            self.external_coulomb.dsf_rc = cutoff
-        self._dftd3_cutoff = cutoff if math.isfinite(cutoff) else self._finite_dftd3_cutoff()
-        if self.external_dftd3 is not None:
-            d3 = self.external_dftd3
-            has_window = 0 < d3.smoothing_off < math.inf
-            fraction = 1 - d3.smoothing_on / d3.smoothing_off if has_window else self._default_dftd3_smoothing
-            d3.set_smoothing(self._dftd3_cutoff, fraction)
-        self.cutoff_lr = cutoff
-        if self._coulomb_method in ("ewald", "pme") and not math.isfinite(cutoff):
-            # No list has an infinite cutoff here; same value as in set_lrcoulomb_method().
-            self.cutoff_lr = self._dftd3_cutoff if self.external_dftd3 is not None else None
-        # Cutoffs changed; the memoized auto-switch DSF state is stale.
-        self._auto_dsf_state = None
-        self._update_lr_nblists()
-        self._clear_static_nbmat_cache()
+            # Update both cutoffs (but not for ewald/pme which manage their own)
+            if self._coulomb_method not in ("ewald", "pme"):
+                self._coulomb_cutoff = cutoff
+            if external_dsf:
+                assert self.external_coulomb is not None
+                self.external_coulomb.dsf_rc = cutoff
+            self._dftd3_cutoff = cutoff if math.isfinite(cutoff) else self._finite_dftd3_cutoff()
+            if self.external_dftd3 is not None:
+                d3 = self.external_dftd3
+                has_window = 0 < d3.smoothing_off < math.inf
+                fraction = 1 - d3.smoothing_on / d3.smoothing_off if has_window else self._default_dftd3_smoothing
+                d3.set_smoothing(self._dftd3_cutoff, fraction)
+            self.cutoff_lr = cutoff
+            if self._coulomb_method in ("ewald", "pme") and not math.isfinite(cutoff):
+                # No list has an infinite cutoff here; same value as in set_lrcoulomb_method().
+                self.cutoff_lr = self._dftd3_cutoff if self.external_dftd3 is not None else None
+            # Cutoffs changed; the memoized auto-switch DSF state is stale.
+            self._auto_dsf_state = None
+            self._update_lr_nblists()
+            self._clear_static_nbmat_cache()
 
     def _finite_dftd3_cutoff(self) -> float:
         """Dispersion cutoff for an infinite LR cutoff: the largest finite one in use, at least the default."""
@@ -1140,18 +1145,19 @@ class AIMNet2Calculator:
 
         Updates _dftd3_cutoff and rebuilds neighbor lists.
         """
-        if cutoff is None:
-            cutoff = self._default_dftd3_cutoff
-        if smoothing_fraction is None:
-            smoothing_fraction = self._default_dftd3_smoothing
+        with cuda_work(getattr(self, "device", None)):
+            if cutoff is None:
+                cutoff = self._default_dftd3_cutoff
+            if smoothing_fraction is None:
+                smoothing_fraction = self._default_dftd3_smoothing
 
-        self._dftd3_cutoff = cutoff
-        if self.external_dftd3 is not None:
-            self.external_dftd3.set_smoothing(cutoff, smoothing_fraction)
-        # Cutoffs changed; the memoized auto-switch DSF state is stale.
-        self._auto_dsf_state = None
-        self._update_lr_nblists()
-        self._clear_static_nbmat_cache()
+            self._dftd3_cutoff = cutoff
+            if self.external_dftd3 is not None:
+                self.external_dftd3.set_smoothing(cutoff, smoothing_fraction)
+            # Cutoffs changed; the memoized auto-switch DSF state is stale.
+            self._auto_dsf_state = None
+            self._update_lr_nblists()
+            self._clear_static_nbmat_cache()
 
     def _validate_species_and_charge(self, data: dict[str, Any]) -> None:
         """Validate input elements and net charge against model metadata.
@@ -1375,6 +1381,14 @@ class AIMNet2Calculator:
                 out = graphs.eval(data, forces=forces, validate_species=validate_species)
                 if out is not None:
                     return out
+        with cuda_work(getattr(self, "device", None)):
+            return self._eval_regular(
+                data, forces=forces, stress=stress, hessian=hessian, validate_species=validate_species
+            )
+
+    def _eval_regular(
+        self, data: dict[str, Any], forces=False, stress=False, hessian=False, *, validate_species: bool = True
+    ) -> dict[str, Any]:
         self._validate_finite(data)
         # Species validation — opt-out via validate_species=False.
         if validate_species:
@@ -1443,38 +1457,39 @@ class AIMNet2Calculator:
         models whose output heads overwrite a feature key, and training-mode
         calculators fail explicitly. No input is mutated.
         """
-        self._check_feature_model()
-        raw_numbers = torch.as_tensor(data["numbers"], device=self.device)
-        integral = raw_numbers.dtype != torch.bool and bool(
-            (torch.isfinite(raw_numbers) & (raw_numbers >= 0) & (raw_numbers == raw_numbers.to(torch.int64))).all()
-        )
-        if not integral:
-            raise ValueError("Atomic numbers must be nonnegative integers; zero is reserved for padding")
-        if validate_species:
-            self._validate_species_and_charge(data)
-        self._maybe_warn_mult_ignored(data)
-        tensors = self.to_input_tensors(data)
-        numbers = tensors["numbers"]
-        mask, all_real = self._validate_feature_input(data, tensors)
-        # The flat mode-1 layout reserves only the model's final dummy row, so
-        # caller padding must not be flattened as if it were real atoms. Pack
-        # the real atoms for the sparse neighbor builder and restore the
-        # caller's layout below. A dense mode-0 batch masks padding itself, and
-        # explicit mode-2 lists carry validated per-system padding.
-        real: tuple[Tensor, ...] | None = None
-        if not all_real and "nbmat" not in tensors:
-            coord = tensors["coord"]
-            if coord.ndim == 2 or self._flattens_batch(coord.shape[1], periodic=tensors.get("cell") is not None):
-                real = mask.nonzero(as_tuple=True)
-                if coord.ndim == 3:
-                    tensors["mol_idx"] = real[0]
-                else:
-                    tensors["mol_idx"] = tensors.get("mol_idx", torch.zeros_like(numbers))[real]
-                tensors["coord"] = coord[real]
-                tensors["numbers"] = numbers[real]
-        prepared = self._prepare_input(tensors, hessian=False, features_only=True)
-        feature_forward = cast(Callable[[dict[str, Tensor]], dict[str, Tensor]], self.model.forward_features)
-        return self._align_features(feature_forward(prepared), prepared["numbers"].shape, mask, real)
+        with cuda_work(getattr(self, "device", None)):
+            self._check_feature_model()
+            raw_numbers = torch.as_tensor(data["numbers"], device=self.device)
+            integral = raw_numbers.dtype != torch.bool and bool(
+                (torch.isfinite(raw_numbers) & (raw_numbers >= 0) & (raw_numbers == raw_numbers.to(torch.int64))).all()
+            )
+            if not integral:
+                raise ValueError("Atomic numbers must be nonnegative integers; zero is reserved for padding")
+            if validate_species:
+                self._validate_species_and_charge(data)
+            self._maybe_warn_mult_ignored(data)
+            tensors = self.to_input_tensors(data)
+            numbers = tensors["numbers"]
+            mask, all_real = self._validate_feature_input(data, tensors)
+            # The flat mode-1 layout reserves only the model's final dummy row, so
+            # caller padding must not be flattened as if it were real atoms. Pack
+            # the real atoms for the sparse neighbor builder and restore the
+            # caller's layout below. A dense mode-0 batch masks padding itself, and
+            # explicit mode-2 lists carry validated per-system padding.
+            real: tuple[Tensor, ...] | None = None
+            if not all_real and "nbmat" not in tensors:
+                coord = tensors["coord"]
+                if coord.ndim == 2 or self._flattens_batch(coord.shape[1], periodic=tensors.get("cell") is not None):
+                    real = mask.nonzero(as_tuple=True)
+                    if coord.ndim == 3:
+                        tensors["mol_idx"] = real[0]
+                    else:
+                        tensors["mol_idx"] = tensors.get("mol_idx", torch.zeros_like(numbers))[real]
+                    tensors["coord"] = coord[real]
+                    tensors["numbers"] = numbers[real]
+            prepared = self._prepare_input(tensors, hessian=False, features_only=True)
+            feature_forward = cast(Callable[[dict[str, Tensor]], dict[str, Tensor]], self.model.forward_features)
+            return self._align_features(feature_forward(prepared), prepared["numbers"].shape, mask, real)
 
     def _check_feature_model(self) -> None:
         """Reject calculators and models ``extract_features`` cannot serve faithfully."""
@@ -3011,41 +3026,42 @@ class AIMNet2Calculator:
                 DeprecationWarning,
                 stacklevel=2,
             )
-        self._validate_finite(data)
-        # Same species/charge validation contract as `eval` (opt-out via
-        # validate_species=False); otherwise unsupported elements / charged
-        # systems would yield undefined output silently.
-        if validate_species:
-            self._validate_species_and_charge(data)
-        # Warn once if the caller requests an open-shell `mult` this model ignores.
-        self._maybe_warn_mult_ignored(data)
-        self._reject_embedded_tabulated_dftd3("A Hessian-vector product")
-        coord_in = torch.as_tensor(data["coord"])
-        if coord_in.ndim == 3 and coord_in.shape[0] > 1:
-            raise NotImplementedError("hessian_vector_product supports a single structure only (got 3D batch).")
-        if coord_in.ndim == 2 and data.get("mol_idx") is not None:
-            mol_idx_t = torch.as_tensor(data["mol_idx"])
-            if mol_idx_t.numel() and int(mol_idx_t.max()) > 0:
-                raise NotImplementedError(
-                    "hessian_vector_product supports a single structure only (got mol_idx batch)."
-                )
+        with cuda_work(getattr(self, "device", None)):
+            self._validate_finite(data)
+            # Same species/charge validation contract as `eval` (opt-out via
+            # validate_species=False); otherwise unsupported elements / charged
+            # systems would yield undefined output silently.
+            if validate_species:
+                self._validate_species_and_charge(data)
+            # Warn once if the caller requests an open-shell `mult` this model ignores.
+            self._maybe_warn_mult_ignored(data)
+            self._reject_embedded_tabulated_dftd3("A Hessian-vector product")
+            coord_in = torch.as_tensor(data["coord"])
+            if coord_in.ndim == 3 and coord_in.shape[0] > 1:
+                raise NotImplementedError("hessian_vector_product supports a single structure only (got 3D batch).")
+            if coord_in.ndim == 2 and data.get("mol_idx") is not None:
+                mol_idx_t = torch.as_tensor(data["mol_idx"])
+                if mol_idx_t.numel() and int(mol_idx_t.max()) > 0:
+                    raise NotImplementedError(
+                        "hessian_vector_product supports a single structure only (got mol_idx batch)."
+                    )
 
-        # prepare_input / set_grad_tensors mutate instance scratch state and can
-        # persistently flip Coulomb method/cutoff/list-builder state via
-        # prepare_input's simple->dsf PBC auto-switch. Snapshot now and restore
-        # in the finally so a single HVP call leaves the calculator unmodified.
-        # The per-vector loop reads self._saved_for_grad and self.external_coulomb,
-        # so the result must be fully computed inside the try before state is
-        # restored.
-        eval_state = self._snapshot_eval_state()
-        try:
-            result = self._hessian_vector_product_impl(data, vectors, create_graph=create_graph)
-        finally:
-            self._restore_eval_state(eval_state)
-            # _restore_eval_state already undid any PBC auto-switch from
-            # prepare_input; drop the (now-redundant) pending restore marker.
-            self._pbc_coulomb_restore = None
-        return result
+            # prepare_input / set_grad_tensors mutate instance scratch state and can
+            # persistently flip Coulomb method/cutoff/list-builder state via
+            # prepare_input's simple->dsf PBC auto-switch. Snapshot now and restore
+            # in the finally so a single HVP call leaves the calculator unmodified.
+            # The per-vector loop reads self._saved_for_grad and self.external_coulomb,
+            # so the result must be fully computed inside the try before state is
+            # restored.
+            eval_state = self._snapshot_eval_state()
+            try:
+                result = self._hessian_vector_product_impl(data, vectors, create_graph=create_graph)
+            finally:
+                self._restore_eval_state(eval_state)
+                # _restore_eval_state already undid any PBC auto-switch from
+                # prepare_input; drop the (now-redundant) pending restore marker.
+                self._pbc_coulomb_restore = None
+            return result
 
     @staticmethod
     def _check_hvp_vectors(vectors: Tensor, n_atoms: int) -> None:

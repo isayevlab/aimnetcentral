@@ -11,6 +11,7 @@ from typing import Any, Literal, NamedTuple
 import torch
 from torch import Tensor, nn
 
+from ._cuda_lock import cuda_work
 from .calculator import AIMNet2Calculator
 from .model_registry import FamilyPolicy, get_cache_dir, get_family_policy, load_model_registry
 from .resolve import ModelSource, classify_model_source
@@ -341,30 +342,33 @@ class AIMNet2EnsembleCalculator:
         """
         self._check_no_cuda_graphs()
         self._check_same(_adjustable_settings)
-        results = [
-            _run_member(calc, data, forces=forces, stress=stress, hessian=hessian, validate_species=validate_species)
-            for calc in self._calculators
-        ]
-        requested = [key for key, on in (("forces", forces), ("stress", stress), ("hessian", hessian)) if on]
-        self._check_outputs(results, requested)
+        with cuda_work(self.device):
+            results = [
+                _run_member(
+                    calc, data, forces=forces, stress=stress, hessian=hessian, validate_species=validate_species
+                )
+                for calc in self._calculators
+            ]
+            requested = [key for key, on in (("forces", forces), ("stress", stress), ("hessian", hessian)) if on]
+            self._check_outputs(results, requested)
 
-        out: dict[str, Any] = {}
-        spread: dict[str, Any] = {}
-        for key in results[0]:
-            values = [result[key] for result in results]
-            out[key] = self._combine(key, values, _mean)
-            if key in _ELEMENTWISE_STD:
-                spread[f"{key}_std"] = self._combine(key, values, _std)
-            elif key == "forces":
-                spread["forces_std"] = self._combine(key, values, _vector_std)
-        if "forces_std" in spread:
-            mol_idx = data.get("mol_idx")
-            if "energy" in out:
-                shape: Any = _shape(out["energy"])
-            else:  # not in keys_out of the members
-                shape = _energy_shape(spread["forces_std"], mol_idx, hessian=hessian)
-            spread["max_force_std"] = _max_per_structure(spread["forces_std"], shape, mol_idx)
-        return {**out, **spread}
+            out: dict[str, Any] = {}
+            spread: dict[str, Any] = {}
+            for key in results[0]:
+                values = [result[key] for result in results]
+                out[key] = self._combine(key, values, _mean)
+                if key in _ELEMENTWISE_STD:
+                    spread[f"{key}_std"] = self._combine(key, values, _std)
+                elif key == "forces":
+                    spread["forces_std"] = self._combine(key, values, _vector_std)
+            if "forces_std" in spread:
+                mol_idx = data.get("mol_idx")
+                if "energy" in out:
+                    shape: Any = _shape(out["energy"])
+                else:  # not in keys_out of the members
+                    shape = _energy_shape(spread["forces_std"], mol_idx, hessian=hessian)
+                spread["max_force_std"] = _max_per_structure(spread["forces_std"], shape, mol_idx)
+            return {**out, **spread}
 
     def _check_no_cuda_graphs(self) -> None:
         """Raise when a member replays CUDA graphs.
