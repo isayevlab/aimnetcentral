@@ -309,3 +309,23 @@ def test_a_warp_capture_that_cannot_be_closed_is_reported(capture_still_valid, r
     else:
         assert len(reported) == 1
         assert "Until this process exits" in reported[0]
+
+
+@pytest.mark.parametrize(
+    ("version", "outlive"),
+    [
+        ("2.10.0+cu126", True),
+        ("2.11.0", True),
+        ("2.12.0", False),
+        ("2.12.0a0+git1234567", False),
+        ("2.14.1+cu130", False),
+        ("3.0.0", False),
+        ("unknown", False),
+    ],
+)
+def test_torch_versions_whose_blas_workspaces_outlive_graphs(version, outlive):
+    """Only 2.10 and 2.11 keep the cuBLAS workspaces of a destroyed graph's stream. An unreadable version counts as
+    newer: the capture then allocates them in the graph pool, which is safe on every version."""
+    from aimnet.calculators.cuda_graph import _capture
+
+    assert _capture._workspaces_outlive_graphs(version) is outlive

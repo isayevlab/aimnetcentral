@@ -124,13 +124,13 @@ class GraphedSparseEF:
     After every replay the overflow flag is read (one sync; the caller reads the results anyway); on overflow
     ``NeighborCapacityError`` is raised."""
 
-    def __init__(self, engine, coord_example, warmup: int = 1, forces: bool = True, pool=None):
-        self.engine = engine
+    def __init__(self, engine, coord_example, warmup: int = 1, forces: bool = True, *, pool):
+        self.engine = engine  # ``pool``: as GraphedEF (dense.py)
         fn = engine if forces else engine.energy_only
         self.x = coord_example.detach().clone()
-        stream = warm_up(fn, self.x, warmup)  # as GraphedEF (dense.py)
+        warm_up(fn, self.x, warmup, pool.stream)
         self.g = torch.cuda.CUDAGraph()
-        with capture(self, pool, stream):
+        with capture(self, pool):
             self.e, self.f, self.q, self.overflow = fn(self.x)
 
     def launch(self, coord):
@@ -155,11 +155,11 @@ class AutoGraphedSparseEF:
     The overflowing call's result is discarded, engine + graph are rebuilt with capacity from the true count (the
     nvalchemiops kernel counts past capacity), and the same coordinates are evaluated again.
 
-    ``pool``: owner of the graph memory pool (anything with an ``id``, e.g. ``torch.cuda.MemPool``), read at every
-    capture, so a rebuild fails instead of capturing into a pool its owner has released."""
+    ``pool``: owner of the graph memory pool and capture stream (``id``, ``stream``), read at every capture, so a
+    rebuild fails instead of capturing into a pool its owner has released."""
 
     def __init__(
-        self, calc, numbers, charge, coord_example, margin: float = 1.15, forces: bool = True, pool=None, **engine_kw
+        self, calc, numbers, charge, coord_example, margin: float = 1.15, forces: bool = True, *, pool, **engine_kw
     ):
         # Keep rebuilds independent of mutations to the caller's input buffers.
         self._args = (calc, numbers.detach().clone(), charge.detach().clone())
@@ -171,8 +171,7 @@ class AutoGraphedSparseEF:
     def _build(self, coord, capacity):
         calc, numbers, charge = self._args
         engine = StaticSparseAIMNet2(calc, numbers, charge, coord, capacity=capacity, margin=self.margin, **self._kw)
-        pool = None if self._pool is None else self._pool.id
-        self.graph = GraphedSparseEF(engine, coord, forces=self.forces, pool=pool)
+        self.graph = GraphedSparseEF(engine, coord, forces=self.forces, pool=self._pool)
 
     @property
     def capacity(self) -> int:

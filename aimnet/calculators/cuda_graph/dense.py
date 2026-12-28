@@ -95,18 +95,16 @@ class GraphedEF:
     Coordinate contents may change between calls (copied into a static buffer); everything else is fixed at
     capture. Returned tensors alias graph-owned memory until the next call (clone to keep)."""
 
-    def __init__(self, engine, coord_example, warmup: int = 1, forces: bool = True, pool=None):
+    def __init__(self, engine, coord_example, warmup: int = 1, forces: bool = True, *, pool):
+        """``pool``: owner of the memory pool (``id``) and of the capture stream (``stream``), shared with other graphs
+        that are never replayed concurrently and whose outputs are copied right after their replay (the cache's
+        contract), so their intermediates can reuse the same memory."""
         self.engine = engine
         fn = engine if forces else engine.energy_only
         self.x = coord_example.detach().clone()
-        # Warm up and capture on the shared capture stream (``_capture.py``): a throwaway side stream per capture left
-        # memory allocated after the calculator was deleted (measured: 210 MiB allocated / 470 MiB reserved left over
-        # vs 35 / 80 MiB), and a capture on a stream that was not warmed up pins part of the graph pool.
-        stream = warm_up(fn, self.x, warmup)
+        warm_up(fn, self.x, warmup, pool.stream)
         self.g = torch.cuda.CUDAGraph()
-        # ``pool``: a memory pool shared with other graphs that are never replayed concurrently and whose outputs are
-        # copied right after their replay (the cache's contract), so their intermediates can reuse the same memory.
-        with capture(self, pool, stream):
+        with capture(self, pool):
             self.e, self.f, self.q = fn(self.x)
 
     def launch(self, coord, numbers=None, charge=None):

@@ -1,52 +1,126 @@
-"""The stream on which the engines of this package are warmed up and captured."""
+"""The streams on which the graphs of this package are captured, and the capture itself."""
 
 from __future__ import annotations
 
+import collections
 import contextlib
-import threading
+import ctypes
+import re
+import sys
 import warnings
 
 import torch
 
-_STREAMS: dict[int, torch.cuda.Stream] = {}
-_STREAMS_LOCK = threading.Lock()
+# Streams of retired graph pools, per device: (stream, id of the pool it captured into).
+_RETIRED_STREAMS: collections.defaultdict[int, collections.deque] = collections.defaultdict(collections.deque)
 
 
-def capture_stream(device: torch.device) -> torch.cuda.Stream:
-    """One side stream per device, shared by every warm-up and capture (thread-safe creation).
+def _workspaces_outlive_graphs(version: str) -> bool:
+    """Whether this PyTorch keeps a stream's cuBLAS workspaces when a graph captured on the stream is destroyed.
 
-    PyTorch keeps a cuBLAS workspace per (handle, stream) for the life of the process. Warming up on the capture
-    stream allocates it there, in the regular allocator pool; a capture on a stream without a workspace allocates it
-    inside the graph's pool, where it keeps a segment reserved after every graph of the pool is gone (measured: 42 MiB
-    of a released pool). One shared stream also avoids a new workspace per capture, which a fresh warm-up stream per
-    capture costs."""
+    True for 2.10 and 2.11. Since 2.12 ``CUDAGraph::reset`` frees them, and 2.15 caches them only with
+    ``TORCH_CUBLAS_WORKSPACE_CACHE=1``; by default its captures take them from the graph pool like any tensor. An unreadable version counts as newer, which
+    is the safe answer: taken for an old one, a new version would crash; the reverse only pins some memory."""
+    match = re.match(r"(\d+)\.(\d+)", version)
+    return match is not None and (int(match[1]), int(match[2])) < (2, 12)
+
+
+def _create_stream(index: int) -> torch.cuda.Stream:
+    """A new non-blocking stream that nothing else in the process has a handle to.
+
+    Neither library offers one. ``torch.cuda.Stream()`` returns one of 32 streams per device in turn, so another user
+    of the same stream would bring the shared workspaces back (see ``acquire_stream``). ``warp.Stream`` is blocking:
+    no work may be sent to the device's default stream while such a stream is captured, which torch 2.12 does."""
+    import warp as wp
+
+    non_blocking = 1  # CU_STREAM_NON_BLOCKING
+    driver = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
+    context = ctypes.c_void_p(wp.device_from_torch(torch.device("cuda", index)).context)
+    stream = ctypes.c_void_p()
+    error = driver.cuCtxPushCurrent_v2(context)
+    if error == 0:
+        try:
+            error = driver.cuStreamCreate(ctypes.byref(stream), non_blocking)
+        finally:
+            driver.cuCtxPopCurrent_v2(ctypes.byref(ctypes.c_void_p()))
+    if error != 0:
+        raise RuntimeError(f"no CUDA stream could be created for the capture (CUDA driver error {error})")
+    return torch.cuda.ExternalStream(stream.value, device=index)
+
+
+def acquire_stream(device: torch.device) -> torch.cuda.Stream:
+    """A stream for the captures of one graph pool, used by nothing else until ``release_stream``.
+
+    A captured graph contains the address of the cuBLAS workspace that PyTorch keeps for each (handle, stream) pair,
+    two blocks of 8.1 MiB on an L40S (one for the calling thread, one for the autograd thread). Since torch 2.12,
+    destroying a graph frees the workspaces of its capture stream, whichever other graphs were captured there. The
+    blocks go back to the pool they came from:
+
+    * to the regular pool: the next ``torch.cuda.empty_cache()`` unmaps them, and the next replay of any other graph of
+      that stream fails with an illegal memory access or, if the addresses are in use again, overwrites another tensor
+      without an error. One capture stream per device, warmed up before its first capture, did that to all
+      graph-enabled calculators of the process (#184);
+    * to the graph pool: they stay mapped for as long as the pool has an owner, and later captures into the pool may
+      use them. Graphs of one pool are never replayed concurrently, so this is the sharing of intermediates that the
+      pool exists for.
+
+    Hence each pool has its own stream, and no cuBLAS call runs on it outside a capture (see ``warm_up``): the
+    workspaces are allocated by the first capture, inside the pool, and counted with it. A stream per graph would be
+    safe as well, but the allocator reuses a block only on the stream that allocated it, so the graphs could not share
+    the pool (measured, torch 2.14.1, 96 atoms, batch shrinking 64 -> 1: 4879 MiB retained by eleven graphs instead of
+    1257 MiB; four 300-atom layouts: 300 MiB instead of 76 MiB).
+
+    Streams are never destroyed (cuBLAS handles and the allocator may still refer to them). The stream of a retired pool is reused once nothing is
+    allocated in that pool, which proves that none of its workspaces is left (a capture that failed on torch 2.12 or
+    2.13 leaves them behind; its stream is not used again)."""
     index = torch.device(device).index
     if index is None:
         index = torch.cuda.current_device()
-    with _STREAMS_LOCK:
-        stream = _STREAMS.get(index)
-        if stream is None:
-            stream = _STREAMS[index] = torch.cuda.Stream(device=index)
-    return stream
+    retired = _RETIRED_STREAMS[index]
+    if retired:
+        in_use = {
+            tuple(segment.get("segment_pool_id", ()))
+            for segment in torch.cuda.memory_snapshot()
+            if any(block["state"] != "inactive" for block in segment["blocks"])
+        }
+        for _ in range(len(retired)):  # no lock: ``release_stream`` may run in a finalizer at any point
+            try:
+                stream, pool_id = retired.popleft()
+            except IndexError:
+                break
+            if pool_id not in in_use:
+                return stream
+            retired.append((stream, pool_id))
+    return _create_stream(index)
 
 
-def warm_up(fn, x: torch.Tensor, warmup: int) -> torch.cuda.Stream:
-    """``fn(x)`` ``warmup`` times on the capture stream, which is returned for the capture.
+def release_stream(stream: torch.cuda.Stream, pool_id: tuple[int, int]) -> None:
+    """Return a stream whose pool ``pool_id`` gets no further captures (its graphs may still exist)."""
+    _RETIRED_STREAMS[stream.device.index].append((stream, tuple(pool_id)))
 
-    Blocks cached for other streams cannot serve this stream, so they are returned to the device first (as
-    ``torch.cuda.graph`` does before capturing): the warm-up's memory does not stack on the regular path's cache
-    (measured, shrinking 64 -> 1 batch: peak reserved 1904 MiB without this, 1508 MiB with it). This is the same
-    process-wide ``empty_cache`` the capture that follows performs anyway, once per new layout. Ordering is
-    stream-scoped: the capture stream waits for the caller's stream before the warm-up and the caller's stream waits
-    for the warm-up after it; the device-wide synchronize is left to ``torch.cuda.graph``, which does it per capture."""
-    stream = capture_stream(x.device)
+
+def warm_up(fn, x: torch.Tensor, warmup: int, stream: torch.cuda.Stream) -> None:
+    """``fn(x)`` ``warmup`` times before its capture on ``stream``.
+
+    It creates what a capture must not create (cuBLAS handles, Warp and Triton kernels) and runs on the caller's
+    stream, not on ``stream``, whose cuBLAS workspaces have to come from the graph pool (see ``acquire_stream``). It
+    reuses the blocks that the regular path left cached for the caller's stream (measured as above: peak reserved
+    2636 MiB, against 2902 MiB when it ran on the capture stream after an ``empty_cache``).
+
+    On torch 2.10 and 2.11 a workspace lives until the process exits, so in the graph pool it would keep a released
+    pool reserved (measured: 42 MiB). There the warm-up does run on ``stream``: its workspaces are allocated in the
+    regular pool, once per stream, and no graph can free them."""
+    if not _workspaces_outlive_graphs(torch.__version__):
+        for _ in range(warmup):
+            fn(x)
+        return
+    # Blocks cached for the caller's stream cannot serve ``stream``: return them first, so that they do not add up.
     torch.cuda.empty_cache()
     stream.wait_stream(torch.cuda.current_stream(x.device))
     with torch.cuda.stream(stream):
         for _ in range(warmup):
             fn(x)
     torch.cuda.current_stream(x.device).wait_stream(stream)
-    return stream
 
 
 def _end_warp_capture(wp, wp_stream, stream: torch.cuda.Stream):
@@ -75,8 +149,8 @@ def _end_warp_capture(wp, wp_stream, stream: torch.cuda.Stream):
 
 
 @contextlib.contextmanager
-def capture(runner, pool, stream: torch.cuda.Stream):
-    """``torch.cuda.graph`` on ``stream`` into ``runner.g``; Warp kernels launched inside stay loaded with the graph.
+def capture(runner, pool):
+    """``torch.cuda.graph`` on ``pool.stream`` into ``runner.g`` and ``pool.id``; Warp kernels launched inside stay loaded with the graph.
 
     A captured graph holds raw pointers into the CUDA code of every Warp kernel it launches. Warp unloads that code
     when the kernel's module is rebuilt (a kernel variant registered later changes the module) unless a capture it
@@ -86,6 +160,7 @@ def capture(runner, pool, stream: torch.cuda.Stream):
     graph whose kernels are not retained is never replayed."""
     import warp as wp
 
+    stream = pool.stream
     # The stream is wrapped before the capture begins: Warp's first use of a device allocates, which a capture forbids.
     # It is Warp's current stream for the whole capture, so that kernel launches reuse this wrapper; a second one
     # would drop Warp's record of the capture when released.
@@ -93,7 +168,7 @@ def capture(runner, pool, stream: torch.cuda.Stream):
     with (
         torch.cuda.stream(torch.cuda.current_stream(stream.device)),  # torch.cuda.graph keeps its stream if it fails
         wp.ScopedStream(wp_stream, sync_enter=False),
-        torch.cuda.graph(runner.g, pool=pool, stream=stream),
+        torch.cuda.graph(runner.g, pool=pool.id, stream=stream),
     ):
         wp.capture_begin(stream=wp_stream, external=True, capture_mode=wp.CaptureMode.GLOBAL)
         try:

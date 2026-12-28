@@ -528,12 +528,12 @@ print(
 """
 
 
-def _run_child(script, *args):
-    """The JSON report that ``script`` prints last, run in a fresh interpreter on this checkout."""
+def _start_child(script, *args):
+    """Run ``script`` in a fresh interpreter on this checkout, to its end or its crash."""
     root = Path(__file__).resolve().parents[1]
     env = os.environ.copy()
     env["PYTHONPATH"] = str(root) + os.pathsep + env.get("PYTHONPATH", "")
-    child = subprocess.run(  # noqa: S603 -- fixed test source, current Python interpreter, no shell
+    return subprocess.run(  # noqa: S603 -- fixed test source, current Python interpreter, no shell
         [sys.executable, "-c", script, *args],
         env=env,
         cwd=root,
@@ -542,9 +542,14 @@ def _run_child(script, *args):
         timeout=600,
         check=False,
     )
+
+
+def _run_child(script, *args):
+    """The JSON report that ``script`` prints last."""
+    child = _start_child(script, *args)
     assert child.returncode == 0, child.stderr[-3000:]
     report = json.loads(child.stdout.splitlines()[-1])
-    assert Path(report["aimnet"]).is_relative_to(root)
+    assert Path(report["aimnet"]).is_relative_to(Path(__file__).resolve().parents[1])
     return report
 
 
@@ -592,3 +597,225 @@ print(json.dumps({"aimnet": aimnet.__file__, "engines": len(calc._cuda_graph._en
 def test_capture_without_warp_kernels_in_a_fresh_process():
     """Warp allocates when it first uses a device, which a running capture forbids: that must happen before it."""
     assert _run_child(_NO_WARP_KERNEL_CHILD)["engines"] == 1
+
+
+_SURVIVOR_CHILD = """
+import gc
+import json
+import sys
+import warnings
+
+import torch
+
+import aimnet
+from aimnet.calculators import AIMNet2Calculator
+from aimnet.calculators.cuda_graph import cache as cache_module
+from aimnet.calculators.cuda_graph import dense, sparse
+
+warnings.simplefilter("ignore")
+print(json.dumps({"aimnet": aimnet.__file__}), flush=True)
+engine, *scenarios = sys.argv[1:]
+WATER = torch.tensor([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]])
+WORKSPACE = 4096 * 1024 * 2 + 16 * 1024 * 8  # bytes of a default cuBLAS workspace
+calls = {"replay": 0, "capture": 0}
+replay, capture_begin = torch.cuda.CUDAGraph.replay, torch.cuda.CUDAGraph.capture_begin
+
+
+def counted_replay(self):
+    calls["replay"] += 1
+    return replay(self)
+
+
+def counted_capture_begin(self, *args, **kwargs):
+    calls["capture"] += 1
+    return capture_begin(self, *args, **kwargs)
+
+
+torch.cuda.CUDAGraph.replay, torch.cuda.CUDAGraph.capture_begin = counted_replay, counted_capture_begin
+empty_cache = torch.cuda.empty_cache
+others = []  # what the rest of the process allocates whenever memory was given back to the device
+occupy = False
+
+
+def empty_cache_and_occupy():
+    # Without other allocations, the memory of a dropped graph often comes back to the same address, which hides that
+    # another graph still uses it.
+    empty_cache()
+    if occupy:
+        others.extend(torch.full((WORKSPACE,), 7, dtype=torch.uint8, device="cuda") for _ in range(4))
+
+
+torch.cuda.empty_cache = empty_cache_and_occupy
+
+
+def layout(index, spacing=3.1):
+    # Waters on a grid: 300 or more atoms use the sparse engine, 90 or more the dense one.
+    molecules = (100 if engine == "sparse" else 30) + index
+    grid = spacing * torch.cartesian_prod(*[torch.arange(5.0)] * 3)[:molecules]
+    return {
+        "coord": (grid[:, None] + WATER).reshape(-1, 3).cuda(),
+        "numbers": torch.tensor([8, 1, 1] * molecules, device="cuda"),
+        "charge": torch.zeros(1, device="cuda"),
+    }
+
+
+def calculator(cuda_graph=True):
+    return AIMNet2Calculator("aimnet2", device="cuda", cuda_graph=cuda_graph)
+
+
+regular, first, second = calculator(cuda_graph=False), calculator(), calculator()
+
+
+def graphed(calc, *layouts):
+    global occupy
+    calc.clear_cuda_graphs()
+    calc._cuda_graph.cache_size = 16
+    for data in layouts:
+        for _ in range(3):
+            calc(dict(data), forces=True)
+    assert len(calc._cuda_graph._engines) == len(layouts)
+    occupy = True
+    return calc
+
+
+def replays(calc, *layouts):
+    global occupy
+    # Largest errors of three alternating replays of each layout, which must not write to other allocations. Unused
+    # memory is given back to the device around each of them, so that memory a graph no longer owns is not left mapped.
+    references = [regular(dict(data), forces=True) for data in layouts]
+    errors = {"energy": 0.0, "forces": 0.0}
+    torch.cuda.empty_cache()
+    before = dict(calls)
+    for data, reference in list(zip(layouts, references)) * 3:
+        result = calc(dict(data), forces=True)
+        torch.cuda.synchronize()
+        for key in errors:
+            errors[key] = max(errors[key], float((result[key] - reference[key]).abs().max()))
+        torch.cuda.empty_cache()
+    counts = {"replay": (calls["replay"] - before["replay"]) / len(layouts), "capture": calls["capture"] - before["capture"]}
+    intact = all(bool((other == 7).all()) for other in others)
+    occupy = False
+    others.clear()
+    return {"errors": errors, "counts": counts, "intact": intact}
+
+
+def clear_one_calculator():
+    graphed(first, layout(0)), graphed(second, layout(0))
+    first.clear_cuda_graphs()
+    return replays(second, layout(0))
+
+
+def evict_from_the_cache():
+    calc = graphed(first, layout(0), layout(1))
+    calc._cuda_graph.cache_size = 2
+    for _ in range(3):
+        calc(layout(2), forces=True)
+    assert len(calc._cuda_graph._engines) == 2
+    return replays(calc, layout(1), layout(2))  # the new graph may have taken over blocks of the one that stayed
+
+
+def rebuild_on_overflow():
+    calc = graphed(first, layout(0), layout(1))
+    calc(layout(0, spacing=2.6), forces=True)
+    assert [entry.runner.rebuilds for entry in calc._cuda_graph._engines.values()] == [0, 1]
+    return replays(calc, layout(1), layout(0, spacing=2.6))
+
+
+def delete_one_calculator():
+    deleted, kept = graphed(calculator(), layout(0)), graphed(first, layout(1))
+    del deleted
+    gc.collect()
+    before = replays(kept, layout(1))
+    # The next calculator may take over what the deleted one left, and is dropped in turn.
+    graphed(second, layout(0)).clear_cuda_graphs()
+    after = replays(kept, layout(1))
+    return {
+        "errors": {key: max(before["errors"][key], after["errors"][key]) for key in before["errors"]},
+        "counts": after["counts"],
+        "intact": before["intact"] and after["intact"],
+    }
+
+
+def reject_a_capture():
+    calc = graphed(first, layout(0))
+    compare = cache_module.CUDAGraphCache._compare
+
+    def disagree(*args):
+        raise RuntimeError("injected disagreement")
+
+    cache_module.CUDAGraphCache._compare = staticmethod(disagree)
+    try:
+        for _ in range(2):
+            calc(layout(1), forces=True)
+    finally:
+        cache_module.CUDAGraphCache._compare = staticmethod(compare)
+    assert len(calc._cuda_graph._engines) == 1 and calls["capture"] >= 2
+    return replays(calc, layout(0))
+
+
+def fail_inside_a_capture():
+    calc = graphed(first, layout(0))
+    model = sparse.StaticSparseAIMNet2 if engine == "sparse" else dense.StaticDenseAIMNet2
+    forward = model.forward
+
+    def failing(self, coord):
+        result = forward(self, coord)
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("injected capture failure")
+        return result
+
+    model.forward = failing
+    try:
+        for _ in range(2):
+            calc(layout(1), forces=True)
+    finally:
+        model.forward = forward
+    gc.collect()
+    assert len(calc._cuda_graph._engines) == 1
+    calc(layout(2), forces=True), calc(layout(2), forces=True)  # the pool still takes captures
+    assert len(calc._cuda_graph._engines) == 2
+    return replays(calc, layout(0), layout(2))
+
+
+for scenario in scenarios:
+    print(json.dumps({"scenario": scenario, **globals()[scenario]()}), flush=True)
+"""
+
+_SURVIVOR_SCENARIOS = {
+    "sparse": (
+        "clear_one_calculator",
+        "evict_from_the_cache",
+        "rebuild_on_overflow",
+        "delete_one_calculator",
+        "reject_a_capture",
+        "fail_inside_a_capture",
+    ),
+    "dense": (
+        "clear_one_calculator",
+        "evict_from_the_cache",
+        "delete_one_calculator",
+        "reject_a_capture",
+        "fail_inside_a_capture",
+    ),
+}
+_survivor_reports: dict[str, tuple[dict, str]] = {}
+
+
+@pytest.mark.slow  # one fresh interpreter per engine: a failure is a CUDA error that no later test would survive
+@pytest.mark.parametrize(
+    ("engine", "scenario"), [(engine, name) for engine, names in _SURVIVOR_SCENARIOS.items() for name in names]
+)
+def test_dropping_a_graph_leaves_the_others_replayable(engine, scenario):
+    """However a graph is dropped, the graphs that stay replay correctly and touch no memory that is not theirs."""
+    if engine not in _survivor_reports:
+        child = _start_child(_SURVIVOR_CHILD, engine, *_SURVIVOR_SCENARIOS[engine])
+        lines = [json.loads(line) for line in child.stdout.splitlines() if line.startswith("{")]
+        assert Path(lines[0]["aimnet"]).is_relative_to(Path(__file__).resolve().parents[1])
+        _survivor_reports[engine] = {line["scenario"]: line for line in lines[1:]}, child.stderr[-3000:]
+    reports, stderr = _survivor_reports[engine]
+    assert scenario in reports, f"the child process ended after {list(reports)}: {stderr}"
+    report = reports[scenario]
+    assert report["counts"] == {"replay": 3, "capture": 0}, report
+    assert report["errors"]["energy"] <= 1e-3, report
+    assert report["errors"]["forces"] <= 2e-4, report
+    assert report["intact"], report
