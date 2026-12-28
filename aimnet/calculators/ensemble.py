@@ -654,7 +654,7 @@ def _adjustable_settings(calc: AIMNet2Calculator) -> dict[str, Any]:
     coulomb, dispersion = calc.external_coulomb, calc.external_dftd3
     if coulomb is not None and coulomb.method == "dsf":
         settings["dsf_alpha"] = coulomb.dsf_alpha
-        # The radius in the energy; coulomb_cutoff is that of the neighbor list, and set_lr_cutoff() changes only it.
+        # The radius in the energy; coulomb_cutoff is that of the neighbor list. The setters keep the two equal.
         settings["dsf_rc"] = coulomb.dsf_rc
     if coulomb is not None and coulomb.method in ("ewald", "pme"):
         settings["ewald_accuracy"] = coulomb.ewald_accuracy

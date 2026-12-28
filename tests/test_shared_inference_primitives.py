@@ -182,8 +182,8 @@ def test_d3_only_sparse_recaptures_when_unified_neighbor_cutoff_changes():
     graph = AIMNet2Calculator("aimnet2-2025", cuda_graph=True, nb_threshold=0)
     for calc in (regular, graph):
         calc.external_coulomb = None
-        calc.external_dftd3.set_smoothing(2.5)
         calc.set_lr_cutoff(3.0)
+        calc.external_dftd3.set_smoothing(2.5)  # the setter moves the smoothing window with the list
     data = {
         "coord": torch.tensor([[[0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [3.4, 0.0, 0.0], [4.8, 0.0, 0.0]]], device="cuda"),
         "numbers": torch.full((1, 4), 6, device="cuda", dtype=torch.long),
@@ -197,7 +197,7 @@ def test_d3_only_sparse_recaptures_when_unified_neighbor_cutoff_changes():
         captures = cache.captures
         for calc in (regular, graph):
             calc.set_lr_cutoff(4.5)
-            assert calc.external_dftd3.smoothing_off == 2.5
+            calc.external_dftd3.set_smoothing(2.5)
         for _ in range(3):
             actual, expected = graph(data, forces=True), regular(data, forces=True)
             torch.testing.assert_close(actual["energy"], expected["energy"], rtol=0, atol=5e-5)

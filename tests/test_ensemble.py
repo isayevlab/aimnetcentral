@@ -1093,12 +1093,17 @@ def test_different_coulomb_parameters_raise(first, second, setting):
 
 def _dsf_then_cutoff(calc):
     calc.set_lrcoulomb_method("dsf")
-    calc.set_lr_cutoff(9.0)  # changes the neighbor list, not the radius in the DSF energy
+    calc.set_lr_cutoff(9.0)
 
 
 def _cutoff_then_dsf(calc):
     calc.set_lr_cutoff(9.0)
     calc.set_lrcoulomb_method("dsf", cutoff=9.0)
+
+
+def _other_dsf_radius(calc):
+    _dsf_then_cutoff(calc)
+    calc.external_coulomb.dsf_rc = 8.0  # only the radius in the energy; coulomb_cutoff stays 9
 
 
 def _ewald_then_cutoff(calc):
@@ -1119,7 +1124,7 @@ def _wider_smoothing(calc):
 @pytest.mark.parametrize(
     ("first", "second", "setting"),
     [
-        (_cutoff_then_dsf, _dsf_then_cutoff, "dsf_rc"),
+        (_cutoff_then_dsf, _other_dsf_radius, "dsf_rc"),
         (_cutoff_then_ewald, _ewald_then_cutoff, "cutoff_lr"),
         (lambda calc: calc.set_lr_cutoff(15.0), _wider_smoothing, "DFT-D3 smoothing range"),
     ],
@@ -1133,6 +1138,13 @@ def test_setter_order_that_leaves_one_setting_different_raises(first, second, se
         ensemble(_single(0))
     with pytest.raises(ValueError, match=f"but {setting} is"):
         AIMNet2EnsembleCalculator(calcs)
+
+
+def test_order_of_the_dsf_and_cutoff_setters_does_not_matter():
+    calcs = [_dispersion(1), _dispersion(2)]
+    _cutoff_then_dsf(calcs[0])
+    _dsf_then_cutoff(calcs[1])
+    AIMNet2EnsembleCalculator(calcs)(_single(0))
 
 
 def test_unused_dsf_radius_may_differ():

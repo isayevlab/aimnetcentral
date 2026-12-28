@@ -2,7 +2,7 @@ import copy
 import math
 import warnings
 import weakref
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from types import MappingProxyType
 from typing import Any, ClassVar, Literal, NamedTuple, Self, cast
 
@@ -1028,22 +1028,97 @@ class AIMNet2Calculator:
         Parameters
         ----------
         cutoff : float
-            Cutoff distance in Angstroms for LR neighbor lists.
+            Cutoff distance in Angstroms, for the LR neighbor lists and for the
+            external modules that read them. ``inf`` keeps all Coulomb pairs and
+            is not allowed with DSF.
 
         Notes
         -----
-        This updates both _coulomb_cutoff and _dftd3_cutoff.
-        Ewald/PME use their own per-call neighbor lists and ignore this cutoff.
+        Has the same effect as setting the Coulomb and the DFTD3 cutoff separately:
+
+        - With DSF, the cutoff radius of the DSF potential changes too.
+        - The smoothing window of an external DFTD3 module moves to end at
+          ``cutoff``. Its width stays the same fraction of the cutoff, so a
+          ``smoothing_fraction`` given to ``set_dftd3_cutoff()`` is kept.
+        - With ``inf``, dispersion (external or embedded in the model) keeps a
+          finite cutoff: its present one, or the default of 15 if that is larger.
+        - Ewald/PME use their own per-call neighbor lists and ignore this cutoff.
+        - With ``"simple"``, a finite cutoff leaves out the Coulomb pairs beyond
+          it only for inputs evaluated with neighbor lists. A dense
+          ``(B, N, 3)`` batch on CUDA with ``N`` up to ``nb_threshold`` keeps
+          all Coulomb pairs, and only its DFTD3 range changes.
+        - With ``"simple"``, a periodic input is still evaluated with DSF at its
+          default cutoff of 15; call ``set_lrcoulomb_method("dsf", cutoff=...)``
+          to choose it.
+
+        Modules embedded in the model cannot be changed. A warning is given if
+        an embedded DSF Coulomb or DFTD3 module has a radius larger than
+        ``cutoff``. Other embedded long-range terms (``"simple"`` Coulomb, D3TS)
+        lose the pairs beyond ``cutoff``, wherever neighbor lists are used,
+        without a warning.
         """
+        if not cutoff > 0:  # also catches NaN
+            raise ValueError(f"cutoff must be positive, got {cutoff}")
+        external_dsf = self.external_coulomb is not None and self._coulomb_method == "dsf"
+        if external_dsf and not math.isfinite(cutoff):
+            raise ValueError(
+                "DSF Coulomb needs a finite cutoff; call set_lrcoulomb_method('simple') to include all pairs."
+            )
+        self._warn_embedded_lr_cutoff(cutoff)
+
         # Update both cutoffs (but not for ewald/pme which manage their own)
         if self._coulomb_method not in ("ewald", "pme"):
             self._coulomb_cutoff = cutoff
-        self._dftd3_cutoff = cutoff
+        if external_dsf:
+            assert self.external_coulomb is not None
+            self.external_coulomb.dsf_rc = cutoff
+        self._dftd3_cutoff = cutoff if math.isfinite(cutoff) else self._finite_dftd3_cutoff()
+        if self.external_dftd3 is not None:
+            d3 = self.external_dftd3
+            has_window = 0 < d3.smoothing_off < math.inf
+            fraction = 1 - d3.smoothing_on / d3.smoothing_off if has_window else self._default_dftd3_smoothing
+            d3.set_smoothing(self._dftd3_cutoff, fraction)
         self.cutoff_lr = cutoff
+        if self._coulomb_method in ("ewald", "pme") and not math.isfinite(cutoff):
+            # No list has an infinite cutoff here; same value as in set_lrcoulomb_method().
+            self.cutoff_lr = self._dftd3_cutoff if self.external_dftd3 is not None else None
         # Cutoffs changed; the memoized auto-switch DSF state is stale.
         self._auto_dsf_state = None
         self._update_lr_nblists()
         self._clear_static_nbmat_cache()
+
+    def _finite_dftd3_cutoff(self) -> float:
+        """Dispersion cutoff for an infinite LR cutoff: the largest finite one in use, at least the default."""
+        cutoffs = [self._default_dftd3_cutoff, self._dftd3_cutoff]
+        if self.external_dftd3 is not None:
+            cutoffs.append(self.external_dftd3.smoothing_off)
+        cutoffs += [radius for name, radius in self._embedded_lr_radii() if name == "DFTD3"]
+        return max(c for c in cutoffs if math.isfinite(c))
+
+    def _embedded_lr_radii(self) -> Iterator[tuple[str, float]]:
+        """Class name and fixed radius of each DSF Coulomb and DFTD3 module inside the model."""
+        for module in self.model.modules():
+            # TorchScript keeps the class name of a scripted module in ``original_name``.
+            name = getattr(module, "original_name", type(module).__name__)
+            if name == "LRCoulomb" and getattr(module, "method", None) == "dsf":
+                radius = getattr(module, "dsf_rc", None)
+            elif name == "DFTD3":
+                radius = getattr(module, "smoothing_off", None)
+            else:
+                continue
+            if radius is not None:
+                yield name, radius
+
+    def _warn_embedded_lr_cutoff(self, cutoff: float) -> None:
+        """Warn about modules inside the model whose own radius reaches beyond a new neighbor-list cutoff."""
+        for name, radius in self._embedded_lr_radii():
+            if radius > cutoff:
+                warnings.warn(
+                    f"The model has an embedded {name} module with a fixed cutoff of {radius:g} Angstrom. "
+                    f"set_lr_cutoff({cutoff:g}) removes neighbors that this module needs, so its energy is cut off "
+                    "without its shift or smoothing.",
+                    stacklevel=3,
+                )
 
     def set_dftd3_cutoff(self, cutoff: float | None = None, smoothing_fraction: float | None = None) -> None:
         """Set DFTD3 cutoff and smoothing.
