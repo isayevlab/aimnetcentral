@@ -220,7 +220,7 @@ hessian_au = hessian_2d * EV_TO_HARTREE / (ANG_TO_BOHR ** 2)
 
 !!! warning "Hessian limitations"
 
-    The Hessian computation is supported for **single molecules only**. If `mol_idx` indicates multiple molecules, the calculator raises `NotImplementedError`. With `compile_model=True`, the Hessian uses the original eager model rather than the compiled inference forward. The Hessian output has shape `(N, 3, N, 3)` and should be flattened to `(3N, 3N)` for eigenvalue analysis.
+    Each structure's Hessian is computed separately. For several structures, `eval(..., hessian=True)` evaluates them in turn and returns a stacked tensor for a `(B, N, 3)` batch or a list with one Hessian per structure for flat `mol_idx` input. `hessian_vector_product` accepts one structure only. With `compile_model=True`, the Hessian uses the original eager model rather than the compiled inference forward. The Hessian output has shape `(N, 3, N, 3)` and should be flattened to `(3N, 3N)` for eigenvalue analysis.
 
 ### Vibrational Frequency Analysis
 

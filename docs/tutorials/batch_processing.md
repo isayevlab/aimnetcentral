@@ -59,11 +59,11 @@ print(f"Forces shape: {result['forces'].shape}")
 
 !!! warning "mol_idx must be sorted in non-decreasing order"
 
-    The `mol_idx` tensor **must** be sorted: all atoms for molecule 0 come first, then all atoms for molecule 1, and so on. Values like `[0, 1, 0, 1]` will produce incorrect results. Always use `[0, 0, 1, 1]`.
+    The `mol_idx` tensor **must** be sorted: all atoms for molecule 0 come first, then all atoms for molecule 1, and so on. Values like `[0, 1, 0, 1]` raise a `ValueError`. Always use `[0, 0, 1, 1]`.
 
 !!! warning "charge shape must match number of molecules"
 
-    When using `mol_idx`, the `charge` tensor must have shape `(num_molecules,)` with one charge value per molecule. A scalar charge only works for single-molecule calculations.
+    When using `mol_idx`, the `charge` tensor must have shape `(num_molecules,)` with one charge value per molecule, or be a single value that is applied to every molecule.
 
 ## Step 2: Processing a Multi-Frame XYZ File
 
