@@ -126,7 +126,9 @@ The calculator reports the family in `calc.metadata["family"]` and applies the d
 
 - **`family` is recorded in `config.json`:** the calculator uses it. Record the exact tag, for example `"family": "rxn"`.
 - **`isayevlab` repositories without a `family` field:** the family is taken from `member_names`, `family_name`, or the repository name, so the result is the same as for the registry model. This also holds for old revisions. Contradictory names raise `ValueError`.
-- **Other repositories, and all local directories, without a `family` field:** the model loads with `family=None` and without family defaults. If the names in `config.json`, or the name of the repository or directory, stand for a registry family, for example `someone/aimnet2-rxn`, a warning says which defaults are missing. AIMNet does not apply them by itself, because a retrained model may not need them. A downloaded copy of an `isayevlab` repository is a local directory, too.
+- **Other repositories, and all local directories, without a `family` field:** the model loads with `family=None` and without family defaults. If the names in `config.json`, or the name of the repository or directory, stand for a registry family, for example `someone/aimnet2-rxn`, a warning says that the family is not recorded and lists the family defaults that the model lacks. AIMNet does not apply them by itself, because a retrained model may not need them. A downloaded copy of an `isayevlab` repository is a local directory, too.
+
+To run offline with the family defaults, load the model once by its repository ID while online. Then set `HF_HUB_OFFLINE=1` before starting Python and pass the same repository ID, `ensemble_member` and `revision`, not the path of the cached directory.
 
 Only names that the registry knows are recognized: a family tag, a model name or alias, or `aimnet2-<tag>`. A name such as `aimnet2-rxn-finetuned` gives no family and no warning.
 
