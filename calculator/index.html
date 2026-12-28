@@ -785,6 +785,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../tutorials/ensembles/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ensembles and Disagreement
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../tutorials/performance/" class="md-nav__link">
         
   
@@ -4408,7 +4436,7 @@
 </ul>
 <h4 id="ensemble_member"><code>ensemble_member</code><a class="headerlink" href="#ensemble_member" title="Permanent link">&para;</a></h4>
 <p>Which ensemble member to load when loading from a Hugging Face repo. Default: <code>0</code>.</p>
-<p>Ensemble members are indexed 0–3. Only applies when <code>model</code> is a HF repo ID or a local HF-style directory (containing <code>config.json</code> + <code>ensemble_N.safetensors</code>).</p>
+<p>Ensemble members are indexed 0–3. Only applies when <code>model</code> is a HF repo ID or a local HF-style directory (containing <code>config.json</code> + <code>ensemble_N.safetensors</code>). To evaluate several members together and get their mean and disagreement, use <a href="../tutorials/ensembles/"><code>AIMNet2EnsembleCalculator</code></a>.</p>
 <h4 id="revision"><code>revision</code><a class="headerlink" href="#revision" title="Permanent link">&para;</a></h4>
 <p>HF repo revision (branch, tag, or commit hash) to load from. Default: <code>None</code> (latest).</p>
 <p>Only applies when <code>model</code> is a HF repo ID.</p>
