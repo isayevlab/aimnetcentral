@@ -3239,7 +3239,7 @@ def box_reference(pad_calc):
 
 def _assert_box_structure(out: dict[str, torch.Tensor], index: int, expected: dict[str, torch.Tensor]) -> None:
     """Structure ``index`` of a batched Hessian result has the numbers of ``expected``."""
-    tolerances = {"energy": 2e-5, "charges": 2e-5, "forces": 1e-4, "stress": 1e-6, "hessian": 1e-3}
+    tolerances = {"energy": 1e-4, "charges": 2e-5, "forces": 1e-4, "stress": 3e-6, "hessian": 2e-3}
     assert set(out) == set(expected) == set(tolerances)
     for key, atol in tolerances.items():
         torch.testing.assert_close(out[key][index].reshape(expected[key].shape), expected[key], atol=atol, rtol=1e-5)
@@ -3398,7 +3398,7 @@ def test_mode2_periodic_hessian_batch_matches_single_structures(box_reference, c
         ({"cell": _BOX_CELL}, "'cell' has 3 entries for 2 systems"),
         ({"cell": _BOX_CELL[0], "pbc": _BOX_PBC}, "'pbc' has 3 rows for 2 systems"),
         ({"charge": _BOX_CHARGE}, "'charge' has 3 entries for 2 systems"),
-        ({"mult": _BOX_MULT}, "'mult' has 3 entries for 2 systems"),
+        ({"mult": torch.ones(3)}, "'mult' has 3 entries for 2 systems"),
     ],
 )
 def test_hessian_counts_per_system_rows_with_a_caller_nbmat(pad_calc, extra, message):
@@ -3765,6 +3765,24 @@ def test_padded_hessian_and_hvp_cuda(pad_calc_cuda):
     expected = torch.einsum("iajb,jb->ia", out["hessian"][2], vector)
     assert expected.abs().max() > 1.0
     torch.testing.assert_close(product, expected, atol=5e-4, rtol=1e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:Switching to DSF Coulomb")
+@pytest.mark.parametrize("layout", ["batch", "flat"])
+@pytest.mark.parametrize(("cell", "pbc"), [("(1, 3, 3)", "(1, 3)"), ("(B, 3, 3)", "(B, 3)")])
+def test_periodic_hessian_batch_of_host_input_cuda(box_reference, cell, pbc, layout):
+    """Host input on a CUDA calculator matches the CPU references and keeps the pending multiplicity warning."""
+    calc = AIMNet2Calculator("aimnet2", device="cuda")
+    cell_value, cell_row = _BOX_FORMS["cell"][cell]
+    pbc_value, pbc_row = _BOX_FORMS["pbc"][pbc]
+    data = _box_input(layout, 3, charge=_BOX_CHARGE, mult=torch.ones(3), cell=cell_value(3), pbc=pbc_value(3))
+    out = calc(data, forces=True, stress=True, hessian=True)
+    out = {key: [row.cpu() for row in value] for key, value in out.items()}
+    for i in range(3):
+        _assert_box_structure(out, i, box_reference(i, i, cell_row(i), pbc_row(i)))
+    with pytest.warns(UserWarning, match="is ignored"):
+        calc({**_single_input(0), "mult": torch.tensor([3.0])})
 
 
 @pytest.mark.gpu

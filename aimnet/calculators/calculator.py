@@ -2073,6 +2073,8 @@ class AIMNet2Calculator:
             "_static_input_cache_key",
             "_static_input_cache_refs",
             "_saved_for_grad",
+            # set without a warning by the subsystems of a CUDA Hessian batch
+            "_mult_ignored_checked",
             "_coulomb_method",
             "_coulomb_cutoff",
             "cutoff_lr",
