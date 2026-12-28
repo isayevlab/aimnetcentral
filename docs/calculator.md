@@ -532,10 +532,11 @@ Set the unified long-range cutoff for all LR modules.
 - Updates both Coulomb and DFTD3 cutoffs, with the same effect as the two specific setters
 - With DSF, the cutoff radius of the DSF potential changes too. DSF needs a finite cutoff, so `inf` raises `ValueError`
 - The DFTD3 smoothing window moves to end at the new cutoff and keeps its width as a fraction of the cutoff, for example one set with `set_dftd3_cutoff(..., smoothing_fraction=0.1)`
-- With `"simple"`, pairs beyond a finite cutoff are left out, and `inf` includes all pairs again. A periodic input is still evaluated with DSF at its default cutoff of 15 Å; call `set_lrcoulomb_method("dsf", cutoff=...)` to choose it
-- With `inf`, DFTD3 keeps its present cutoff, or the default of 15 Å if that is larger
+- With `"simple"`, a finite cutoff leaves out the Coulomb pairs beyond it only for inputs evaluated with neighbor lists, and `inf` includes all pairs again. A dense `(B, N, 3)` batch on CUDA with `N` up to `nb_threshold` keeps all Coulomb pairs, and only its DFTD3 range changes
+- With `"simple"`, a periodic input is still evaluated with DSF at its default cutoff of 15 Å; call `set_lrcoulomb_method("dsf", cutoff=...)` to choose it
+- With `inf`, dispersion (external or embedded in the model) keeps a finite cutoff: its present one, or the default of 15 Å if that is larger
 - Ewald and PME ignore this cutoff (they manage their own real-space cutoff)
-- Modules embedded in the model cannot be changed. A warning is given if an embedded DSF Coulomb or DFTD3 module has a cutoff larger than the new one
+- Modules embedded in the model cannot be changed. A warning is given if an embedded DSF Coulomb or DFTD3 module has a cutoff larger than the new one. Other embedded long-range terms (`"simple"` Coulomb, learned D3TS) lose the pairs beyond the new cutoff, wherever neighbor lists are used, without a warning
 - Automatically rebuilds neighbor lists
 
 **Example:**
@@ -904,7 +905,7 @@ Their synthesized runtime metadata remains format version 1 and records `has_emb
 | Coulomb | Embedded in model | External module |
 | DFTD3/D3BJ | Embedded in model | External module |
 | `set_lrcoulomb_method()` | Warning, no effect | Updates method |
-| `set_lr_cutoff()` | Changes the neighbor lists only; warns if an embedded module needs a longer one | Updates the neighbor lists, the DSF radius, and the DFTD3 smoothing window |
+| `set_lr_cutoff()` | Changes the neighbor lists only; warns if an embedded DSF Coulomb or DFTD3 module has a larger cutoff. Embedded `"simple"` Coulomb and D3TS are cut at the new cutoff without a warning | Updates the neighbor lists, the DSF radius, and the DFTD3 smoothing window |
 | `set_dftd3_cutoff()` | No effect on embedded modules | Updates smoothing for external DFTD3 |
 | `has_external_coulomb` | `False` | `True` (if applicable) |
 

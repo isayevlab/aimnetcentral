@@ -1,5 +1,6 @@
 """``set_lr_cutoff`` must reach the DSF and DFT-D3 kernels, not only their neighbor lists."""
 
+import copy
 import math
 import warnings
 
@@ -7,6 +8,7 @@ import pytest
 import torch
 
 from aimnet.calculators import AIMNet2Calculator
+from aimnet.calculators.ensemble import _adjustable_settings
 from aimnet.modules import DFTD3, LRCoulomb
 
 pytestmark = pytest.mark.filterwarnings("ignore:Switching to DSF Coulomb")
@@ -109,6 +111,54 @@ def test_infinite_cutoff_keeps_a_finite_dispersion_range():
     assert _window(calc) == pytest.approx((12.0, 15.0))
     for periodic in (False, True):
         _assert_same_result(calc(_waters(periodic), forces=True), default(_waters(periodic), forces=True))
+
+
+def _embedded_d3(coulomb: bool, **kwargs) -> AIMNet2Calculator:
+    """``aimnet2`` with its DFT-D3 inside the model instead of outside."""
+    model = copy.deepcopy(_calc().model)
+    model.outputs["dftd3"] = DFTD3(s8=0.3908, a1=0.566, a2=3.128, **kwargs)
+    return AIMNet2Calculator(model, device="cpu", needs_coulomb=coulomb, needs_dispersion=False)
+
+
+@pytest.mark.parametrize("method", [None, "ewald"])
+def test_infinite_cutoff_keeps_the_list_of_embedded_dispersion(method):
+    calc, default = _embedded_d3(method is not None), _embedded_d3(method is not None)
+    if method is not None:
+        for each in (calc, default):
+            each.set_lrcoulomb_method(method)
+    calc.set_lr_cutoff(math.inf)
+    assert calc.external_dftd3 is None
+    assert calc.dftd3_cutoff == 15.0
+    assert _list_cutoffs(calc) == _list_cutoffs(default) == [15.0, None, None]
+    _assert_same_result(calc(_waters(), forces=True), default(_waters(), forces=True))
+
+
+def test_infinite_cutoff_uses_the_largest_finite_dispersion_cutoff():
+    calc = _embedded_d3(False, cutoff=18.0)
+    calc.set_lr_cutoff(math.inf)
+    assert calc.dftd3_cutoff == 18.0  # the fixed range of the embedded module
+    calc.set_lr_cutoff(20.0)
+    calc.set_lr_cutoff(math.inf)
+    assert calc.dftd3_cutoff == 20.0  # the present list
+    external = _calc()
+    external.set_dftd3_cutoff(math.inf)
+    external.set_lr_cutoff(math.inf)
+    assert external.dftd3_cutoff == 15.0
+    assert _window(external) == pytest.approx((12.0, 15.0))
+
+
+@pytest.mark.parametrize("dispersion", ["external", "embedded"])
+@pytest.mark.parametrize("method", ["ewald", "pme"])
+def test_infinite_cutoff_with_ewald_or_pme_matches_the_specific_setters(method, dispersion):
+    make = _calc if dispersion == "external" else (lambda: _embedded_d3(True))
+    unified, specific = make(), make()
+    unified.set_lrcoulomb_method(method)
+    unified.set_lr_cutoff(math.inf)
+    specific.set_dftd3_cutoff(15.0)
+    specific.set_lrcoulomb_method(method)
+    assert unified.cutoff_lr == specific.cutoff_lr == (15.0 if dispersion == "external" else None)
+    assert _adjustable_settings(unified) == _adjustable_settings(specific)
+    assert _list_cutoffs(unified) == _list_cutoffs(specific) == [15.0, None, None]
 
 
 @pytest.mark.parametrize("cutoff", [0.0, -1.0, math.nan, math.inf])
