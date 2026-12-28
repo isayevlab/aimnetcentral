@@ -44,7 +44,9 @@ See:
 
 ## Implemented properties
 
-`energy`, `forces`, `free_energy`, `charges`, `stress`, `dipole_moment`, plus `spin_charges` for NSE models. With an [ensemble](../tutorials/ensembles.md#ase) as the base calculator, also `energy_std`, `forces_std` and `max_force_std`.
+`energy`, `forces`, `free_energy`, `charges`, `stress`, `dipole`, plus `spin_charges` for NSE models. With an [ensemble](../tutorials/ensembles.md#ase) as the base calculator, also `energy_std`, `forces_std` and `max_force_std`.
+
+The dipole moment is in e·Å, computed from the atomic charges. `dipole_moment`, the name used up to 0.2.6, still works in `calc.results` and `calc.get_property`. ASE does not define `dipole_moment`, `spin_charges` and the ensemble names, so `calc.export_properties()` and `atoms.get_properties([...])` leave them out; read them from `calc.results`.
 
 ## Model coverage
 

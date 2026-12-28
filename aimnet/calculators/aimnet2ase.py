@@ -58,6 +58,12 @@ class AIMNet2ASE(Calculator):
     ``forces_std`` (``(N,)`` array, eV/Angstrom) and ``max_force_std`` (float,
     eV/Angstrom). ``get_property`` accepts these names too. See
     ``AIMNet2EnsembleCalculator.eval`` for their definition.
+
+    The dipole moment (e*Angstrom, from the atomic charges) is stored under
+    ASE's name ``dipole``. ``dipole_moment`` is the older name for the same
+    value and still works in ``results`` and ``get_property``. Entries whose
+    names ASE does not define, such as ``dipole_moment``, ``spin_charges`` and
+    ``energy_std``, are left out of ``export_properties``.
     """
 
     implemented_properties: ClassVar[list[str]] = [
@@ -66,7 +72,8 @@ class AIMNet2ASE(Calculator):
         "free_energy",
         "charges",
         "stress",
-        "dipole_moment",
+        "dipole",
+        "dipole_moment",  # older name of "dipole", kept for existing code
     ]
 
     def __init__(
@@ -183,10 +190,20 @@ class AIMNet2ASE(Calculator):
         if self._t_mult is None:
             self._t_mult = torch.tensor(self.mult, dtype=torch.float32, device=self.base_calc.device)
 
-    def get_dipole_moment(self, atoms):
-        charges = self.get_charges()[:, np.newaxis]
-        positions = atoms.get_positions()
-        return np.sum(charges * positions, axis=0)
+    def export_properties(self):
+        """Return the results that ASE defines, as an ``ase.outputs.Properties``.
+
+        ``Properties`` rejects names that ASE does not know and a stress that is
+        not in Voigt form. ``results`` keeps the other entries and the
+        ``(3, 3)`` stress.
+        """
+        from ase.outputs import Properties, all_outputs
+        from ase.stress import full_3x3_to_voigt_6_stress
+
+        results = {name: value for name, value in self.results.items() if name in all_outputs}
+        if np.shape(results.get("stress")) == (3, 3):
+            results["stress"] = full_3x3_to_voigt_6_stress(results["stress"])
+        return Properties(results)
 
     def get_spin_charges(self, atoms=None):
         if "spin_charges" not in self.results:
@@ -262,6 +279,9 @@ class AIMNet2ASE(Calculator):
     def calculate(self, atoms=None, properties=None, system_changes=all_changes):
         if properties is None:
             properties = ["energy"]
+        if system_changes:
+            # ASE clears old results in get_property, but not in calculate_properties (atoms.get_properties).
+            self.results = {}
         super().calculate(atoms, properties, system_changes)
         self._update_charge_spin_from_info()
         self.update_tensors()
@@ -300,7 +320,8 @@ class AIMNet2ASE(Calculator):
 
         self.results["energy"] = results["energy"].item()
         self.results["charges"] = results["charges"]
-        self.results["dipole_moment"] = self.get_dipole_moment(self.atoms)
+        dipole = np.sum(results["charges"][:, np.newaxis] * self.atoms.positions, axis=0)
+        self.results["dipole"] = self.results["dipole_moment"] = dipole
 
         if forces:
             self.results["forces"] = results["forces"]

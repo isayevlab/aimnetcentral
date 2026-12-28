@@ -1340,6 +1340,13 @@ def _ase_atoms(base_calc, index: int = 2, cell: float | None = None, **options):
     return atoms
 
 
+def _ase_atoms_like(atoms):
+    """A copy of ``atoms`` with a new calculator that has no results."""
+    copy = atoms.copy()
+    copy.calc = type(atoms.calc)(atoms.calc.base_calc, charge=atoms.calc.charge)
+    return copy
+
+
 def _ase_input(atoms, charge: float = 0.0, mult: float = 1.0) -> dict:
     """The input that AIMNet2ASE builds for ``atoms``."""
     coord = torch.tensor(atoms.positions, dtype=torch.float32)
@@ -1416,6 +1423,81 @@ def test_ase_periodic_ensemble():
     assert molecule.get_potential_energy() != results["energy"]
 
 
+def _ase_base(kind: str):
+    if kind == "single":
+        return _calc(1)
+    channels = 2 if kind == "spin-polarized ensemble" else 1
+    return AIMNet2EnsembleCalculator([_model(seed, channels=channels) for seed in (1, 2)], device="cpu")
+
+
+@pytest.mark.ase
+@pytest.mark.parametrize("cell", [None, 9.0])
+@pytest.mark.parametrize("kind", ["single", "ensemble", "spin-polarized ensemble"])
+def test_ase_exports_only_the_properties_ase_defines(kind, cell):
+    atoms = _ase_atoms(_ase_base(kind), index=0, cell=cell)
+    calc = atoms.calc
+    atoms.get_forces()
+    names = {"energy", "forces", "charges", "dipole"}
+    if cell:
+        atoms.get_stress()
+        names.add("stress")
+    exported = calc.export_properties()
+    assert set(exported) == {*names, "natoms"}  # ASE adds natoms
+    for name in names - {"stress"}:
+        np.testing.assert_array_equal(exported[name], calc.results[name])
+    if cell:
+        assert calc.results["stress"].shape == (3, 3)
+        np.testing.assert_allclose(exported["stress"], atoms.get_stress(), rtol=1e-6)
+        assert atoms.get_properties(["stress"])["stress"].shape == (6,)
+    assert atoms.get_properties(["energy"])["energy"] == calc.results["energy"]
+    # The values that ASE does not define stay readable.
+    np.testing.assert_array_equal(calc.results["dipole_moment"], calc.results["dipole"])
+    extra = [] if kind == "single" else DISAGREEMENT
+    extra = [*extra, "spin_charges"] if calc.base_calc.is_nse else extra
+    for name in ["dipole_moment", *extra]:
+        np.testing.assert_array_equal(calc.get_property(name, atoms), calc.results[name])
+
+
+@pytest.mark.ase
+def test_ase_dipole_follows_moved_atoms():
+    atoms = _ase_atoms(_calc(1))
+    atoms.get_potential_energy()
+    atoms.positions[1] += [0.0, 0.0, 0.3]
+    dipole = atoms.get_dipole_moment()  # first, so that nothing else recalculates the charges
+    np.testing.assert_array_equal(dipole, _ase_atoms_like(atoms).get_dipole_moment())
+    np.testing.assert_allclose(dipole, atoms.get_charges() @ atoms.positions, atol=1e-6)
+
+
+@pytest.mark.ase
+def test_ase_get_properties_drops_the_results_of_the_old_geometry():
+    atoms = _ase_atoms(_calc(1))
+    old = atoms.get_forces()
+    atoms.calc.calculate(atoms, ["energy"], [])  # nothing changed, so the forces stay valid
+    np.testing.assert_array_equal(atoms.calc.results["forces"], old)
+    atoms.positions[1] += [0.0, 0.0, 0.3]
+    assert "forces" not in atoms.get_properties(["energy"])
+    np.testing.assert_array_equal(atoms.get_forces(), _ase_atoms_like(atoms).get_forces())
+    assert not np.array_equal(atoms.get_forces(), old)
+
+
+@pytest.mark.ase
+@pytest.mark.parametrize("suffix", ["traj", "extxyz"])
+@pytest.mark.parametrize("cell", [None, 9.0])
+@pytest.mark.parametrize("kind", ["single", "ensemble"])
+def test_ase_files_store_the_dipole(kind, cell, suffix, tmp_path):
+    from ase.io import read, write
+
+    atoms = _ase_atoms(_ase_base(kind), index=0, cell=cell)
+    atoms.get_forces()
+    if cell:
+        atoms.get_stress()
+    write(tmp_path / f"frame.{suffix}", atoms)
+    frame = read(tmp_path / f"frame.{suffix}")
+    assert frame.calc.results.keys() == {"energy", "forces", "charges", "dipole"} | ({"stress"} if cell else set())
+    np.testing.assert_allclose(frame.get_dipole_moment(), atoms.get_dipole_moment(), atol=1e-7)
+    np.testing.assert_allclose(frame.get_forces(), atoms.get_forces(), atol=1e-7)
+
+
 @pytest.mark.ase
 def test_ase_hessian_of_an_ensemble(ensemble):
     atoms = _ase_atoms(ensemble)
@@ -1458,11 +1540,11 @@ def test_ase_single_calculator_has_no_disagreement(cell):
     atoms = _ase_atoms(calc, cell=cell)
     expected = calc(_ase_input(atoms))
     assert atoms.get_potential_energy() == expected["energy"].item()
-    assert atoms.calc.results.keys() == {"energy", "charges", "dipole_moment"}
+    assert atoms.calc.results.keys() == {"energy", "charges", "dipole", "dipole_moment"}
     expected = calc(_ase_input(atoms), forces=True)
     np.testing.assert_array_equal(atoms.get_forces(), expected["forces"].detach().reshape(-1, 3))
     np.testing.assert_array_equal(atoms.get_charges(), expected["charges"].detach().reshape(-1))
-    assert atoms.calc.results.keys() == {"energy", "charges", "dipole_moment", "forces"}
+    assert atoms.calc.results.keys() == {"energy", "charges", "dipole", "dipole_moment", "forces"}
     assert atoms.calc.implemented_properties == type(atoms.calc).implemented_properties
     assert not set(DISAGREEMENT) & set(type(atoms.calc).implemented_properties)
     assert atoms.calc.implemented_species.tolist() == SPECIES
