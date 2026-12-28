@@ -28,15 +28,10 @@ import warp as wp
 from torch import Tensor
 from torch.autograd.function import once_differentiable
 
+from .conv_sv_2d_sp_wp import _get_stream
+
 LANES = 64  # threads per atom row (block size); a row is reduced with a block-level tile sum
 CHUNK = 16  # float32 terms per lane before a float64 flush (backward)
-
-
-def _get_stream(device: torch.device):
-    """Get the Warp stream for the given device."""
-    if device.type == "cuda":
-        return wp.stream_from_torch(torch.cuda.current_stream(device))
-    return None
 
 
 # =============================================================================

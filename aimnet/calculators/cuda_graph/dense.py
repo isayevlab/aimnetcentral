@@ -7,7 +7,7 @@ import weakref
 import torch
 from torch import nn
 
-from ._capture import warm_up
+from ._capture import capture, warm_up
 
 
 def check_dense_model(model):
@@ -106,7 +106,7 @@ class GraphedEF:
         self.g = torch.cuda.CUDAGraph()
         # ``pool``: a memory pool shared with other graphs that are never replayed concurrently and whose outputs are
         # copied right after their replay (the cache's contract), so their intermediates can reuse the same memory.
-        with torch.cuda.graph(self.g, pool=pool, stream=stream):
+        with capture(self, pool, stream):
             self.e, self.f, self.q = fn(self.x)
 
     def launch(self, coord, numbers=None, charge=None):

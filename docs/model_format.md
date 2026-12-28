@@ -277,12 +277,13 @@ aimnet convert model.jpt config.yaml model_v2.pt
 1. Load legacy JIT model and YAML config
 2. Extract `cutoff` from model attribute
 3. Extract `implemented_species` from `afv.weight` (non-NaN entries)
-4. Strip LR modules from config, add SRCoulomb if needed (requires determinable `rc`)
-5. Build core model from modified config
-6. Convert `atomic_shift` to float64 before loading weights
-7. Load weights from JIT state dict
-8. Validate keys (filter expected missing/unexpected)
-9. Save with metadata
+4. If the archive stores its outputs without names, match them to the YAML outputs (see [Unnamed Outputs](#unnamed-outputs))
+5. Strip LR modules from config, add SRCoulomb if needed (requires determinable `rc`)
+6. Build core model from modified config
+7. Convert `atomic_shift` to float64 before loading weights
+8. Load weights from JIT state dict
+9. Validate keys: apart from the expected changes below, any missing or leftover weight is an error and no file is written; a species list in the archive that disagrees with step 3 gives a warning
+10. Save with metadata
 
 ### Key Changes During Conversion
 
@@ -292,6 +293,33 @@ aimnet convert model.jpt config.yaml model_v2.pt
 | `outputs.dftd3.*`     | Removed                     |
 | `outputs.d3bj.*`      | Removed                     |
 | (none)                | `outputs.srcoulomb.*` added |
+| `outputs.<index>.*`   | `outputs.<YAML name>.*`     |
+| `impemented_species`  | Removed (sic)               |
+
+A YAML may also add a `dipole` (`Dipole`) or `quadrupole` (`Quadrupole`) output to an archive with named outputs. Their only state is a table of atomic masses that the constructor fills in.
+
+### Unnamed Outputs
+
+Some legacy archives, such as AQuaRef, store their outputs as a list, so the weights are called `outputs.0.*`, `outputs.1.*`, and so on. The converter matches each one to the YAML output at the same position and gives it that output's name. Conversion stops with an error if any of these checks fails:
+
+- The YAML lists as many outputs as the archive, in the same order.
+- The class is the same at every position. `D3BJ`, the former name of `DFTD3`, counts as `DFTD3`.
+- `key_in` and `key_out`, where the YAML states them, are the same.
+- For outputs that stay in the model, the submodules, their classes and their settings are the same, for example the activation of an `Output` or the `cutoff_fn` of an `SRRep`.
+- The archive tells its outputs apart. Two outputs with the same class and weight shapes are refused if the archive does not expose a `key_in` or `key_out` that the YAML states for them and they could be exchanged unnoticed.
+- The archive does not have both tabulated (`DFTD3`) and learned (`D3TS`) dispersion, or more than one tabulated dispersion output.
+- The reserved names below are used for their classes, and only for them.
+
+| Reserved name   | Class             |
+| --------------- | ----------------- |
+| `lrcoulomb`     | `LRCoulomb`       |
+| `srcoulomb`     | `SRCoulomb`       |
+| `dftd3`, `d3bj` | `DFTD3` or `D3TS` |
+| `d3ts`          | `D3TS`            |
+
+Only what the archive exposes can be checked. If it does not expose a setting, the converter gives a warning that names the setting, and the value is used without a check. If the warning names a D3 parameter (`s6`, `s8`, `a1` or `a2`), check `d3_params` in the metadata, because a default may have been recorded. Settings that only the archive has are not reported, and the `envelope` of `LRCoulomb` is not checked: the converter always uses `exp`. Values stored as weights or buffers, such as the `rc` of `SRRep`, come from the archive, and so do the Coulomb cutoff and the D3 parameters in the metadata.
+
+For archives with named outputs, only the names and shapes of the weights are checked. Differences in classes and settings are not detected, so compare energies as described in [Validate Conversion](#3-validate-conversion).
 
 ## Loading Models
 
@@ -550,17 +578,31 @@ print(f"Cutoff LR: {model.cutoff_lr}")
 
 #### Issue: Weight Mismatch
 
-**Problem:** Conversion completes but validation shows large differences.
+**Problem:** Conversion stops with one of these errors, and no file is written:
 
-**Solution:** Check for module name mismatches:
+| Error | Meaning |
+| --- | --- |
+| `The weights in ... do not match the model built from the YAML config` | Weights are missing from the archive or have no place in the model |
+| `size mismatch for ...` | An architecture setting such as `hidden`, `nfeature` or `aim_size` differs |
+| `The archive has ... unnamed outputs [...], but the YAML has ...` | The number of outputs differs |
+| `The YAML outputs do not match the archive` | A class, `key_in`, `key_out` or reserved name differs, or two outputs cannot be told apart |
+| `The YAML output settings do not match the archive` | A submodule or setting inside an output differs |
 
-```bash
-# Use verbose mode to see what's happening
-aimnet convert model.jpt config.yaml model_v2.pt --verbose
+**Solution:** The YAML does not describe this archive. The error lists what differs. Compare it with what the archive contains:
 
-# Check for unexpected missing keys
-# Some modules may have been renamed
+```python
+import torch
+
+model = torch.jit.load("model.jpt", map_location="cpu")
+for name, module in model.outputs.named_children():
+    print(name, module.original_name, getattr(module, "key_out", None))
+print(list(model.state_dict()))
 ```
+
+- For named outputs, use the archive's names in the YAML `outputs` section.
+- For outputs numbered `0`, `1`, ..., list the same classes in the same order under names of your choice, subject to the rules in [Unnamed Outputs](#unnamed-outputs).
+
+Files converted with version 0.2.6 or earlier may contain untrained weights if the converter printed `WARNING: Unexpected missing keys`. Convert those archives again.
 
 #### Issue: Implemented Species Mismatch
 

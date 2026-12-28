@@ -10,6 +10,7 @@ This module provides helper functions for:
 from __future__ import annotations
 
 import contextlib
+import math
 import warnings
 from collections.abc import Iterator, Mapping
 from typing import Literal
@@ -17,7 +18,7 @@ from typing import Literal
 import torch
 from torch import Tensor, nn
 
-from aimnet.modules import AtomicShift
+from aimnet.modules import AtomicShift, Dipole
 
 
 def named_children_rec(module: nn.Module) -> Iterator[tuple[str, nn.Module]]:
@@ -394,6 +395,13 @@ def convert_atomic_shifts_to_float64(model: nn.Module) -> None:
 
 # --- YAML config manipulation ---
 
+_DOUBLE_DISPERSION_MESSAGE = (
+    "Model has both D3TS (learned) and DFTD3/D3BJ (tabulated) dispersion. "
+    "D3TS uses learned parameters and must stay embedded, while DFTD3/D3BJ "
+    "would be externalized. This configuration leads to double dispersion "
+    "correction. Remove either D3TS or DFTD3/D3BJ from the model."
+)
+
 
 def strip_lr_modules_from_yaml(
     config: dict,
@@ -553,12 +561,7 @@ def strip_lr_modules_from_yaml(
     # Validate: D3TS + DFTD3/D3BJ is invalid (would cause double dispersion)
     has_d3ts_model = has_d3ts(source_model) if source_model is not None else False
     if needs_dispersion and (has_d3ts_model or has_d3ts_in_config(config)):
-        raise ValueError(
-            "Model has both D3TS (learned) and DFTD3/D3BJ (tabulated) dispersion. "
-            "D3TS uses learned parameters and must stay embedded, while DFTD3/D3BJ "
-            "would be externalized. This configuration leads to double dispersion "
-            "correction. Remove either D3TS or DFTD3/D3BJ from the model."
-        )
+        raise ValueError(_DOUBLE_DISPERSION_MESSAGE)
 
     # --- Rebuild outputs dict ---
     new_outputs = {}
@@ -610,6 +613,246 @@ def strip_lr_modules_from_yaml(
         coulomb_sr_envelope if coulomb_sr_envelope else "exp",
         disp_ptfile,
     )
+
+
+# --- Unnamed outputs of legacy archives ---
+
+# Output names that metadata detection and state-dict key filtering act on, with
+# the classes they stand for. Checked in both directions for unnamed outputs:
+# another class under one of these names would have its weights discarded as an
+# expected long-range leftover, and one of these classes under another name
+# would be missing from the metadata.
+_RESERVED_OUTPUT_CLASSES = {
+    "lrcoulomb": ("LRCoulomb",),
+    "srcoulomb": ("SRCoulomb",),
+    "dftd3": ("DFTD3", "D3TS"),
+    "d3bj": ("DFTD3", "D3TS"),
+    "d3ts": ("D3TS",),
+}
+
+
+def _output_class_name(path: str) -> str:
+    """Last component of a class path; ``D3BJ`` is the former name of ``DFTD3``."""
+    name = path.rsplit(".", 1)[-1]
+    return "DFTD3" if name == "D3BJ" else name
+
+
+def _mismatched_keys(child: nn.Module, kwargs: Mapping) -> list[str]:
+    """Data keys that the YAML states and the archive module contradicts."""
+    return [
+        key
+        for key in ("key_in", "key_out")
+        if key in kwargs and hasattr(child, key) and getattr(child, key) != kwargs[key]
+    ]
+
+
+def _hidden_keys(child: nn.Module, kwargs: Mapping) -> list[str]:
+    """Data keys that the YAML states and the archive module does not expose."""
+    return [key for key in ("key_in", "key_out") if key in kwargs and not hasattr(child, key)]
+
+
+def _can_be_swapped(first: tuple[nn.Module, Mapping], second: tuple[nn.Module, Mapping]) -> bool:
+    """Whether two outputs of one class would also pass the checks in each other's place.
+
+    Outputs whose keys are all known do not count, even if the keys are equal:
+    the order in the archive then settles what each one does.
+    """
+    (child_a, kwargs_a), (child_b, kwargs_b) = first, second
+    if not (_hidden_keys(child_a, kwargs_a) or _hidden_keys(child_b, kwargs_b)):
+        return False
+    shapes_a, shapes_b = ({k: v.shape for k, v in child.state_dict().items()} for child in (child_a, child_b))
+    return shapes_a == shapes_b and not _mismatched_keys(child_a, kwargs_b) and not _mismatched_keys(child_b, kwargs_a)
+
+
+def _warn_unchecked_settings(settings: list[str]) -> None:
+    if settings:
+        warnings.warn(
+            "The archive does not expose these settings, so they could not be checked against the YAML: "
+            + ", ".join(settings),
+            UserWarning,
+            stacklevel=4,  # the caller of load_v1_model
+        )
+
+
+def _resolve_indexed_outputs(jit_model: nn.Module, config: dict) -> dict[str, tuple[str, nn.Module]] | None:
+    """Match the unnamed outputs of a legacy archive to the named outputs of a YAML config.
+
+    Archives built from a list of outputs store them as ``outputs.0``,
+    ``outputs.1``, and so on. Each one is matched to the YAML output at the same
+    position, and the match is accepted only if the two describe the same module.
+
+    Parameters
+    ----------
+    jit_model : nn.Module
+        The legacy TorchScript model.
+    config : dict
+        Model YAML configuration before long-range modules are stripped from it.
+
+    Returns
+    -------
+    dict or None
+        ``{index: (name, archive module)}`` in archive order, or None if the
+        outputs of the archive are already named.
+
+    Raises
+    ------
+    ValueError
+        If the number of outputs differs, or if the class, ``key_in`` or
+        ``key_out`` at any position differs, or if a name reserved for a
+        long-range module does not go with its class. If the archive has both
+        tabulated and learned dispersion, or outputs that it gives no means to
+        tell apart.
+    TypeError
+        If the YAML outputs are not named either.
+    """
+    archive_outputs = getattr(jit_model, "outputs", None)
+    if getattr(archive_outputs, "original_name", None) != "ModuleList":
+        return None
+    assert isinstance(archive_outputs, nn.Module)
+
+    hint = "The YAML must list the same output modules as the archive, in the same order."
+    yaml_outputs = config.get("kwargs", {}).get("outputs", {})
+    if not isinstance(yaml_outputs, dict):
+        raise TypeError("The YAML `outputs` must be a mapping of names to modules to convert a legacy archive.")
+
+    children = list(archive_outputs.named_children())
+    archive_classes = [_output_class_name(str(child.original_name)) for _, child in children]
+    # By class: D3TS may be named `d3bj` or `dftd3`, where the later check does not see it.
+    if {"DFTD3", "D3TS"} <= set(archive_classes):
+        raise ValueError(_DOUBLE_DISPERSION_MESSAGE)
+    if archive_classes.count("DFTD3") > 1:
+        # Only one set of D3 parameters is recorded, so the others would be dropped without a trace.
+        raise ValueError(
+            f"The archive has {archive_classes.count('DFTD3')} tabulated dispersion (DFTD3/D3BJ) outputs, "
+            "but a converted model records the parameters of one. Remove the others from the model."
+        )
+    if len(children) != len(yaml_outputs):
+        raise ValueError(
+            f"The archive has {len(children)} unnamed outputs {archive_classes}, "
+            f"but the YAML has {len(yaml_outputs)}: {list(yaml_outputs)}. {hint}"
+        )
+
+    resolved: dict[str, tuple[str, nn.Module]] = {}
+    seen: dict[str, tuple[str, tuple[nn.Module, Mapping]]] = {}
+    problems: list[str] = []
+    unchecked: list[str] = []
+    for (index, child), archive_class, (name, spec) in zip(
+        children, archive_classes, yaml_outputs.items(), strict=True
+    ):
+        resolved[index] = (name, child)
+        where = f"output {index} (YAML name {name!r})"
+        spec = spec if isinstance(spec, dict) else {}
+        yaml_class = _output_class_name(str(spec.get("class")))
+        if archive_class != yaml_class:
+            problems.append(f"{where}: class is {archive_class} in the archive but {yaml_class} in the YAML")
+            continue
+        kwargs = spec.get("kwargs") or {}
+        for key in _mismatched_keys(child, kwargs):
+            problems.append(f"{where}: {key} is {getattr(child, key)!r} in the archive but {kwargs[key]!r} in the YAML")
+        for other_index, (other_class, other) in seen.items():
+            if other_class == archive_class and _can_be_swapped(other, (child, kwargs)):
+                problems.append(
+                    f"{where}: the archive does not tell this {archive_class} apart from output {other_index}, "
+                    "so the mapping cannot be verified"
+                )
+        seen[index] = (archive_class, (child, kwargs))
+        if archive_class in ("LRCoulomb", "DFTD3"):  # stripped later, so not covered by _check_output_settings
+            hidden = _hidden_keys(child, kwargs)
+            if archive_class == "DFTD3":
+                hidden += [key for key in ("s6", "s8", "a1", "a2") if not hasattr(child, key)]
+            unchecked.extend(f"outputs.{name}.{key}" for key in hidden)
+        allowed_classes = _RESERVED_OUTPUT_CLASSES.get(name)
+        if allowed_classes is not None and archive_class not in allowed_classes:
+            problems.append(f"{where}: this name is reserved for {' or '.join(allowed_classes)}, not {archive_class}")
+        elif allowed_classes is None:
+            names = [n for n, classes in _RESERVED_OUTPUT_CLASSES.items() if archive_class in classes]
+            if names:
+                problems.append(f"{where}: {archive_class} must be named {' or '.join(names)} in the YAML")
+    if problems:
+        raise ValueError("The YAML outputs do not match the archive: " + "; ".join(problems) + f". {hint}")
+    _warn_unchecked_settings(unchecked)
+    return resolved
+
+
+def _rename_indexed_output_keys(state_dict: Mapping[str, Tensor], names: Mapping[str, str]) -> dict[str, Tensor]:
+    """Rename ``outputs.<index>.*`` keys to ``outputs.<name>.*``."""
+    renamed = {}
+    for key, value in state_dict.items():
+        parts = key.split(".", 2)
+        if len(parts) == 3 and parts[0] == "outputs" and parts[1] in names:
+            key = f"outputs.{names[parts[1]]}.{parts[2]}"
+        renamed[key] = value
+    return renamed
+
+
+def _same_setting(value: float | str, expected: float | str) -> bool:
+    if isinstance(value, float) and isinstance(expected, (int, float)):
+        return math.isclose(value, expected, rel_tol=1e-6)
+    return value == expected
+
+
+def _check_output_settings(model: nn.Module, archive_outputs: Mapping[str, nn.Module]) -> None:
+    """Compare the parts of the outputs that a state dict does not carry.
+
+    The converted model takes settings such as ``cutoff_fn``, and modules
+    without weights such as the activation of an ``Output``, from the YAML or
+    from constructor defaults. A difference from the archive would change its
+    results without any mismatched state-dict key, so every submodule is
+    compared by name, class and scalar attributes. A submodule that only one
+    side has is a mismatch. An attribute that the archive does not expose is
+    reported in a ``UserWarning``.
+    """
+    problems: list[str] = []
+    unchecked: list[str] = []
+    for name, built_output in model.get_submodule("outputs").named_children():
+        if name not in archive_outputs:  # SRCoulomb added by the conversion
+            continue
+        # MLP() repeats one activation instance, which must not be skipped.
+        built_modules = dict(built_output.named_modules(remove_duplicate=False))
+        archived_modules = dict(archive_outputs[name].named_modules(remove_duplicate=False))
+        for path in dict.fromkeys([*archived_modules, *built_modules]):
+            where = f"outputs.{name}.{path}".rstrip(".")
+            built, archived = built_modules.get(path), archived_modules.get(path)
+            if built is None or archived is None:
+                problems.append(f"{where} exists only in the {'archive' if built is None else 'YAML'}")
+                continue
+            archive_class = _output_class_name(str(archived.original_name))
+            if archive_class != type(built).__name__:
+                problems.append(f"{where} is {archive_class} in the archive but {type(built).__name__} in the YAML")
+                continue
+            for key, value in vars(built).items():
+                if key.startswith("_") or key == "training" or not isinstance(value, (bool, int, float, str)):
+                    continue
+                if not hasattr(archived, key):
+                    unchecked.append(f"{where}.{key}")
+                    continue
+                expected = getattr(archived, key)
+                if not _same_setting(value, expected):
+                    problems.append(f"{where}.{key} is {expected!r} in the archive but {value!r} in the YAML")
+    if problems:
+        raise ValueError("The YAML output settings do not match the archive: " + "; ".join(problems) + ".")
+    _warn_unchecked_settings(unchecked)
+
+
+def _load_legacy_state_dict(model: nn.Module, state_dict: Mapping[str, Tensor], *, source: str) -> None:
+    """Load legacy weights, failing if any weight is left over or left uninitialized."""
+    load_result = model.load_state_dict(state_dict, strict=False)
+    missing, unexpected = validate_state_dict_keys(load_result.missing_keys, load_result.unexpected_keys)
+
+    # A dipole or quadrupole head has no weights. Its only state is the table of
+    # atomic masses, which the constructor fills, so the YAML may add one.
+    outputs = getattr(model, "outputs", None)
+    constant_keys = {
+        f"outputs.{name}.mass" for name in ("dipole", "quadrupole") if isinstance(getattr(outputs, name, None), Dipole)
+    }
+    missing = [k for k in missing if k not in constant_keys]
+
+    if missing or unexpected:
+        raise RuntimeError(
+            f"The weights in {source} do not match the model built from the YAML config. "
+            f"Missing from the archive: {missing}. Not in the model: {unexpected}. "
+            "Check that the YAML describes the architecture of this archive, including the names of its outputs."
+        )
 
 
 # --- Model loading ---
@@ -701,6 +944,36 @@ def load_v1_model(
     --------
     UserWarning
         If D3 parameter extraction produces zero values.
+        If the archive's own species list differs from the one derived from
+        `afv.weight` and `implemented_species` is not given.
+        If the archive has unnamed outputs and does not expose a setting that
+        the YAML gives them.
+
+    Raises
+    ------
+    ValueError
+        If the archive stores its outputs without names (``outputs.0``,
+        ``outputs.1``, ...) and they do not match the YAML outputs in number,
+        order, class, submodules or settings, or cannot be told apart.
+        If the archive has unnamed outputs with both tabulated and learned
+        dispersion, or with more than one tabulated dispersion output.
+        If a tabulated dispersion output is found next to a learned one named
+        ``d3ts``.
+    TypeError
+        If the archive stores its outputs without names and the YAML does not
+        name them either.
+    KeyError
+        If the archive has an LRCoulomb module without an ``rc`` attribute.
+    RuntimeError
+        If weights are missing from the archive, have no place in the model, or
+        differ in shape.
+
+    Notes
+    -----
+    Unnamed outputs are matched to the YAML outputs by position and take their
+    names from the YAML.
+
+    Nothing is written to `output_path` if an error is raised.
     """
     import copy
 
@@ -726,10 +999,20 @@ def load_v1_model(
     else:
         implemented_species_list = extract_species(jit_model)
 
+    # Unnamed outputs take their names from the YAML. Everything below works on
+    # this one mapping, so LR detection and the weights cannot disagree.
+    indexed_outputs = _resolve_indexed_outputs(jit_model, model_config)
+    lr_source: nn.Module = jit_model
+    if indexed_outputs is not None:
+        lr_source = nn.ModuleDict(dict(indexed_outputs.values()))
+        if verbose:
+            for index, (name, _module) in indexed_outputs.items():
+                print(f"  Archive output {index} -> outputs.{name}")
+
     # Strip LR modules from YAML and add SRCoulomb
     # Note: disp_ptfile is unused here because JIT model already has disp_param0 in its state dict
     core_config, coulomb_mode, needs_dispersion, d3_params, coulomb_sr_rc, coulomb_sr_envelope, _disp_ptfile = (
-        strip_lr_modules_from_yaml(model_config, jit_model)
+        strip_lr_modules_from_yaml(model_config, lr_source)
     )
 
     # Inform user about dispersion handling
@@ -785,15 +1068,26 @@ def load_v1_model(
 
     # Load weights from JIT model
     jit_sd = jit_model.state_dict()
-    load_result = core_model.load_state_dict(jit_sd, strict=False)
-
-    # Validate keys
-    real_missing, real_unexpected = validate_state_dict_keys(load_result.missing_keys, load_result.unexpected_keys)
-    if real_missing:
-        print(f"WARNING: Unexpected missing keys: {real_missing}")
-    if real_unexpected:
-        print(f"WARNING: Unexpected extra keys: {real_unexpected}")
-    if not real_missing and not real_unexpected and verbose:
+    # Species list written by some legacy exports (misspelled there). Species are
+    # read from afv.weight, so this one only serves as a cross-check.
+    archive_species = jit_sd.pop("impemented_species", None)
+    if archive_species is not None and _species_kwarg is None:
+        listed_species = sorted(set(archive_species.flatten().tolist()))
+        if listed_species != implemented_species_list:
+            warnings.warn(
+                f"The archive lists the species {listed_species}, but its afv.weight has parameters for "
+                f"{implemented_species_list}. The converted model declares the latter; pass `implemented_species` "
+                "to load_v1_model to restrict it.",
+                UserWarning,
+                stacklevel=2,
+            )
+    if indexed_outputs is not None:
+        # The YAML chose the names here, so the shift may not be `atomic_shift`.
+        convert_atomic_shifts_to_float64(core_model)
+        _check_output_settings(core_model, dict(indexed_outputs.values()))
+        jit_sd = _rename_indexed_output_keys(jit_sd, {i: name for i, (name, _module) in indexed_outputs.items()})
+    _load_legacy_state_dict(core_model, jit_sd, source=jpt_path)
+    if verbose:
         print("Loaded weights successfully")
 
     core_model.eval()
