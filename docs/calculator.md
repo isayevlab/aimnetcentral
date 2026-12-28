@@ -326,7 +326,7 @@ Notes:
 
 Which ensemble member to load when loading from a Hugging Face repo. Default: `0`.
 
-Ensemble members are indexed 0–3. Only applies when `model` is a HF repo ID or a local HF-style directory (containing `config.json` + `ensemble_N.safetensors`).
+Ensemble members are indexed 0–3. Only applies when `model` is a HF repo ID or a local HF-style directory (containing `config.json` + `ensemble_N.safetensors`). To evaluate several members together and get their mean and disagreement, use [`AIMNet2EnsembleCalculator`](tutorials/ensembles.md).
 
 #### `revision`
 

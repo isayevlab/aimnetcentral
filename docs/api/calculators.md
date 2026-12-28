@@ -20,6 +20,16 @@ The core calculator for running AIMNet2 inference. It handles model loading, dev
       show_root_heading: true
       show_source: true
 
+## AIMNet2EnsembleCalculator
+
+Mean prediction and disagreement of several models on the same input. The [ensemble guide](../tutorials/ensembles.md) has examples and limits.
+
+::: aimnet.calculators.AIMNet2EnsembleCalculator
+    options:
+      show_root_heading: true
+      show_source: true
+      docstring_style: numpy
+
 ## AIMNet2ASE
 
 [ASE (Atomic Simulation Environment)](https://wiki.fysik.dtu.dk/ase/) calculator interface.
@@ -47,6 +57,7 @@ print(atoms.get_forces())
     options:
       show_root_heading: true
       show_source: true
+      docstring_style: numpy
 
 ## AIMNet2Pysis
 

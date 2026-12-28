@@ -14,6 +14,7 @@ Fast neural-network interatomic potentials for organic, elemental-organic, open-
 AIMNet2 predicts energies, forces, atomic charges, stress tensors, and Hessians for molecules and periodic systems. Pretrained models cover general organic chemistry, open-shell and reactive chemistry, and palladium catalysis.
 
 - One calculator, `AIMNet2Calculator`, for single molecules, batches, and periodic cells
+- `AIMNet2EnsembleCalculator` for the mean and disagreement of the four members of a model family ([guide](https://isayevlab.github.io/aimnetcentral/tutorials/ensembles/))
 - ASE, PySisyphus, Sella, TorchSim, Hugging Face Hub, and command-line workflows
 - Long-range Coulomb (DSF, Ewald, PME) and DFT-D3(BJ) dispersion on GPU
 - Optional CUDA-graph replay and `torch.compile` for repeated evaluations

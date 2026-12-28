@@ -128,6 +128,8 @@ Running all 4 members and computing the variance of predictions gives a built-in
 
 ### Computing Ensemble Uncertainty
 
+`AIMNet2EnsembleCalculator` does this in one call and adds the disagreement of forces and charges; see [Ensembles](../tutorials/ensembles.md). The same calculation of the energy written out by hand:
+
 ```python
 import torch
 from aimnet.calculators import AIMNet2Calculator
