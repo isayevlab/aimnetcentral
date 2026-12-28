@@ -4361,8 +4361,7 @@ external_dftd3 : DFTD3 | None
 
                   <details class="mkdocstrings-source">
                     <summary>Source code in <code>aimnet/calculators/calculator.py</code></summary>
-                    <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">287</span>
-<span class="normal">288</span>
+                    <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">288</span>
 <span class="normal">289</span>
 <span class="normal">290</span>
 <span class="normal">291</span>
@@ -4645,7 +4644,10 @@ external_dftd3 : DFTD3 | None
 <span class="normal">568</span>
 <span class="normal">569</span>
 <span class="normal">570</span>
-<span class="normal">571</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
+<span class="normal">571</span>
+<span class="normal">572</span>
+<span class="normal">573</span>
+<span class="normal">574</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
     <span class="bp">self</span><span class="p">,</span>
     <span class="n">model</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span> <span class="o">=</span> <span class="s2">&quot;aimnet2&quot;</span><span class="p">,</span>
     <span class="n">nb_threshold</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">120</span><span class="p">,</span>
@@ -4747,7 +4749,8 @@ external_dftd3 : DFTD3 | None
             <span class="n">envelope</span><span class="o">=</span><span class="s2">&quot;exp&quot;</span> <span class="k">if</span> <span class="n">coulomb_sr_envelope</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">coulomb_sr_envelope</span><span class="p">,</span>
             <span class="n">subtract_sr</span><span class="o">=</span><span class="ow">not</span> <span class="n">sr_embedded</span><span class="p">,</span>
         <span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+        <span class="k">with</span> <span class="n">cuda_work</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">&quot;device&quot;</span><span class="p">,</span> <span class="kc">None</span><span class="p">)):</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
 
     <span class="c1"># Set up external DFTD3 if needed</span>
     <span class="k">if</span> <span class="n">final_needs_dispersion</span><span class="p">:</span>
@@ -4763,7 +4766,8 @@ external_dftd3 : DFTD3 | None
             <span class="n">a2</span><span class="o">=</span><span class="n">d3_params</span><span class="p">[</span><span class="s2">&quot;a2&quot;</span><span class="p">],</span>
             <span class="n">s6</span><span class="o">=</span><span class="n">d3_params</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;s6&quot;</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">),</span>
         <span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">external_dftd3</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_dftd3</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+        <span class="k">with</span> <span class="n">cuda_work</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">&quot;device&quot;</span><span class="p">,</span> <span class="kc">None</span><span class="p">)):</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">external_dftd3</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_dftd3</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
 
     <span class="c1"># A tabulated DFT-D3 left inside the model tree reaches autograd through a</span>
     <span class="c1"># first-order-only Function, so second derivatives and cell gradients are</span>
@@ -5166,10 +5170,7 @@ deliberate <code>.data</code>/raw-storage mutation of model parameters. A no-op 
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>aimnet/calculators/calculator.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">588</span>
-<span class="normal">589</span>
-<span class="normal">590</span>
-<span class="normal">591</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">591</span>
 <span class="normal">592</span>
 <span class="normal">593</span>
 <span class="normal">594</span>
@@ -5177,7 +5178,10 @@ deliberate <code>.data</code>/raw-storage mutation of model parameters. A no-op 
 <span class="normal">596</span>
 <span class="normal">597</span>
 <span class="normal">598</span>
-<span class="normal">599</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">clear_cuda_graphs</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="normal">599</span>
+<span class="normal">600</span>
+<span class="normal">601</span>
+<span class="normal">602</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">clear_cuda_graphs</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">&quot;&quot;&quot;Release every captured CUDA graph and its memory pool.</span>
 
 <span class="sd">    Waits for running replays, drops the cached engines, and returns the graph memory pool to the device</span>
@@ -5237,13 +5241,7 @@ every path.</p>
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>aimnet/calculators/calculator.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">1336</span>
-<span class="normal">1337</span>
-<span class="normal">1338</span>
-<span class="normal">1339</span>
-<span class="normal">1340</span>
-<span class="normal">1341</span>
-<span class="normal">1342</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">1342</span>
 <span class="normal">1343</span>
 <span class="normal">1344</span>
 <span class="normal">1345</span>
@@ -5288,43 +5286,7 @@ every path.</p>
 <span class="normal">1384</span>
 <span class="normal">1385</span>
 <span class="normal">1386</span>
-<span class="normal">1387</span>
-<span class="normal">1388</span>
-<span class="normal">1389</span>
-<span class="normal">1390</span>
-<span class="normal">1391</span>
-<span class="normal">1392</span>
-<span class="normal">1393</span>
-<span class="normal">1394</span>
-<span class="normal">1395</span>
-<span class="normal">1396</span>
-<span class="normal">1397</span>
-<span class="normal">1398</span>
-<span class="normal">1399</span>
-<span class="normal">1400</span>
-<span class="normal">1401</span>
-<span class="normal">1402</span>
-<span class="normal">1403</span>
-<span class="normal">1404</span>
-<span class="normal">1405</span>
-<span class="normal">1406</span>
-<span class="normal">1407</span>
-<span class="normal">1408</span>
-<span class="normal">1409</span>
-<span class="normal">1410</span>
-<span class="normal">1411</span>
-<span class="normal">1412</span>
-<span class="normal">1413</span>
-<span class="normal">1414</span>
-<span class="normal">1415</span>
-<span class="normal">1416</span>
-<span class="normal">1417</span>
-<span class="normal">1418</span>
-<span class="normal">1419</span>
-<span class="normal">1420</span>
-<span class="normal">1421</span>
-<span class="normal">1422</span>
-<span class="normal">1423</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">eval</span><span class="p">(</span>
+<span class="normal">1387</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">eval</span><span class="p">(</span>
     <span class="bp">self</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">],</span> <span class="n">forces</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">stress</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">hessian</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">validate_species</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]:</span>
 <span class="w">    </span><span class="sd">&quot;&quot;&quot;Run the model on ``data`` and return the output dict.</span>
@@ -5366,52 +5328,10 @@ every path.</p>
             <span class="n">out</span> <span class="o">=</span> <span class="n">graphs</span><span class="o">.</span><span class="n">eval</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="n">forces</span><span class="o">=</span><span class="n">forces</span><span class="p">,</span> <span class="n">validate_species</span><span class="o">=</span><span class="n">validate_species</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">out</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="k">return</span> <span class="n">out</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_validate_finite</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
-    <span class="c1"># Species validation — opt-out via validate_species=False.</span>
-    <span class="k">if</span> <span class="n">validate_species</span><span class="p">:</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_validate_species_and_charge</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
-    <span class="c1"># Warn once if the caller requests an open-shell `mult` this model ignores.</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_maybe_warn_mult_ignored</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
-    <span class="k">if</span> <span class="n">hessian</span><span class="p">:</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_reject_embedded_tabulated_dftd3</span><span class="p">(</span><span class="s2">&quot;A Hessian&quot;</span><span class="p">)</span>
-    <span class="k">if</span> <span class="n">stress</span><span class="p">:</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_reject_embedded_tabulated_dftd3</span><span class="p">(</span><span class="s2">&quot;A stress&quot;</span><span class="p">)</span>
-
-    <span class="k">if</span> <span class="n">hessian</span><span class="p">:</span>
-        <span class="n">subsystems</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_split_hessian_batch</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">subsystems</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">stack</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">as_tensor</span><span class="p">(</span><span class="n">data</span><span class="p">[</span><span class="s2">&quot;coord&quot;</span><span class="p">])</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">3</span>
-            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_eval_hessian_batched</span><span class="p">(</span>
-                <span class="n">subsystems</span><span class="p">,</span> <span class="n">forces</span><span class="o">=</span><span class="n">forces</span><span class="p">,</span> <span class="n">stress</span><span class="o">=</span><span class="n">stress</span><span class="p">,</span> <span class="n">validate_species</span><span class="o">=</span><span class="n">validate_species</span><span class="p">,</span> <span class="n">stack</span><span class="o">=</span><span class="n">stack</span>
-            <span class="p">)</span>
-    <span class="c1"># The simple-&gt;dsf PBC auto-switch in prepare_input is scoped to this</span>
-    <span class="c1"># evaluation: any pending restore is consumed in the finally block, so</span>
-    <span class="c1"># an exception mid-eval cannot leave the calculator on the switched method.</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_pbc_coulomb_restore</span> <span class="o">=</span> <span class="kc">None</span>
-    <span class="k">try</span><span class="p">:</span>
-        <span class="n">data</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">prepare_input</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="n">hessian</span><span class="o">=</span><span class="n">hessian</span><span class="p">)</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_packed_empty</span><span class="p">:</span>
-            <span class="k">assert</span> <span class="bp">self</span><span class="o">.</span><span class="n">_packed_layout</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_empty_output</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_packed_layout</span><span class="p">,</span> <span class="n">forces</span><span class="o">=</span><span class="n">forces</span><span class="p">,</span> <span class="n">stress</span><span class="o">=</span><span class="n">stress</span><span class="p">,</span> <span class="n">hessian</span><span class="o">=</span><span class="n">hessian</span><span class="p">)</span>
-
-        <span class="k">if</span> <span class="n">hessian</span> <span class="ow">and</span> <span class="s2">&quot;mol_idx&quot;</span> <span class="ow">in</span> <span class="n">data</span> <span class="ow">and</span> <span class="n">data</span><span class="p">[</span><span class="s2">&quot;mol_idx&quot;</span><span class="p">][</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
-            <span class="k">raise</span> <span class="ne">NotImplementedError</span><span class="p">(</span>
-                <span class="s2">&quot;In-call Hessian for hand-flattened multi-molecule input is not supported; &quot;</span>
-                <span class="s2">&quot;pass a 3D batch or a mol_idx dict to get per-structure Hessians.&quot;</span>
-            <span class="p">)</span>
-        <span class="n">data</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_evaluate_prepared</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="n">forces</span><span class="o">=</span><span class="n">forces</span><span class="p">,</span> <span class="n">stress</span><span class="o">=</span><span class="n">stress</span><span class="p">,</span> <span class="n">hessian</span><span class="o">=</span><span class="n">hessian</span><span class="p">)</span>
-        <span class="n">data</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">process_output</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
-        <span class="k">return</span> <span class="n">data</span>
-    <span class="k">finally</span><span class="p">:</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_packed_layout</span> <span class="o">=</span> <span class="kc">None</span>
-        <span class="n">restore</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_pbc_coulomb_restore</span>
-        <span class="k">if</span> <span class="n">restore</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_pbc_coulomb_restore</span> <span class="o">=</span> <span class="kc">None</span>
-            <span class="c1"># Keep the DSF-side state (incl. warmed-up adaptive neighbor</span>
-            <span class="c1"># lists) for the next periodic call before flipping back to the</span>
-            <span class="c1"># pre-switch method.</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_auto_dsf_state</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_snapshot_coulomb_state</span><span class="p">()</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_restore_coulomb_state</span><span class="p">(</span><span class="n">restore</span><span class="p">)</span>
+    <span class="k">with</span> <span class="n">cuda_work</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">&quot;device&quot;</span><span class="p">,</span> <span class="kc">None</span><span class="p">)):</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_eval_regular</span><span class="p">(</span>
+            <span class="n">data</span><span class="p">,</span> <span class="n">forces</span><span class="o">=</span><span class="n">forces</span><span class="p">,</span> <span class="n">stress</span><span class="o">=</span><span class="n">stress</span><span class="p">,</span> <span class="n">hessian</span><span class="o">=</span><span class="n">hessian</span><span class="p">,</span> <span class="n">validate_species</span><span class="o">=</span><span class="n">validate_species</span>
+        <span class="p">)</span>
 </code></pre></div></td></tr></table></div>
             </details>
     </div>
@@ -5449,21 +5369,7 @@ calculators fail explicitly. No input is mutated.</p>
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>aimnet/calculators/calculator.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">1425</span>
-<span class="normal">1426</span>
-<span class="normal">1427</span>
-<span class="normal">1428</span>
-<span class="normal">1429</span>
-<span class="normal">1430</span>
-<span class="normal">1431</span>
-<span class="normal">1432</span>
-<span class="normal">1433</span>
-<span class="normal">1434</span>
-<span class="normal">1435</span>
-<span class="normal">1436</span>
-<span class="normal">1437</span>
-<span class="normal">1438</span>
-<span class="normal">1439</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">1439</span>
 <span class="normal">1440</span>
 <span class="normal">1441</span>
 <span class="normal">1442</span>
@@ -5501,7 +5407,22 @@ calculators fail explicitly. No input is mutated.</p>
 <span class="normal">1474</span>
 <span class="normal">1475</span>
 <span class="normal">1476</span>
-<span class="normal">1477</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="nd">@torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">()</span>
+<span class="normal">1477</span>
+<span class="normal">1478</span>
+<span class="normal">1479</span>
+<span class="normal">1480</span>
+<span class="normal">1481</span>
+<span class="normal">1482</span>
+<span class="normal">1483</span>
+<span class="normal">1484</span>
+<span class="normal">1485</span>
+<span class="normal">1486</span>
+<span class="normal">1487</span>
+<span class="normal">1488</span>
+<span class="normal">1489</span>
+<span class="normal">1490</span>
+<span class="normal">1491</span>
+<span class="normal">1492</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="nd">@torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">()</span>
 <span class="k">def</span><span class="w"> </span><span class="nf">extract_features</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">],</span> <span class="o">*</span><span class="p">,</span> <span class="n">validate_species</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
 <span class="w">    </span><span class="sd">&quot;&quot;&quot;Return AIM embeddings and equilibrated partial charges in the caller&#39;s atom layout.</span>
 
@@ -5522,38 +5443,39 @@ calculators fail explicitly. No input is mutated.</p>
 <span class="sd">    models whose output heads overwrite a feature key, and training-mode</span>
 <span class="sd">    calculators fail explicitly. No input is mutated.</span>
 <span class="sd">    &quot;&quot;&quot;</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_check_feature_model</span><span class="p">()</span>
-    <span class="n">raw_numbers</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">as_tensor</span><span class="p">(</span><span class="n">data</span><span class="p">[</span><span class="s2">&quot;numbers&quot;</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
-    <span class="n">integral</span> <span class="o">=</span> <span class="n">raw_numbers</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">torch</span><span class="o">.</span><span class="n">bool</span> <span class="ow">and</span> <span class="nb">bool</span><span class="p">(</span>
-        <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">raw_numbers</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">raw_numbers</span> <span class="o">&gt;=</span> <span class="mi">0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">raw_numbers</span> <span class="o">==</span> <span class="n">raw_numbers</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span><span class="p">)))</span><span class="o">.</span><span class="n">all</span><span class="p">()</span>
-    <span class="p">)</span>
-    <span class="k">if</span> <span class="ow">not</span> <span class="n">integral</span><span class="p">:</span>
-        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">&quot;Atomic numbers must be nonnegative integers; zero is reserved for padding&quot;</span><span class="p">)</span>
-    <span class="k">if</span> <span class="n">validate_species</span><span class="p">:</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_validate_species_and_charge</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_maybe_warn_mult_ignored</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
-    <span class="n">tensors</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">to_input_tensors</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
-    <span class="n">numbers</span> <span class="o">=</span> <span class="n">tensors</span><span class="p">[</span><span class="s2">&quot;numbers&quot;</span><span class="p">]</span>
-    <span class="n">mask</span><span class="p">,</span> <span class="n">all_real</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_validate_feature_input</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="n">tensors</span><span class="p">)</span>
-    <span class="c1"># The flat mode-1 layout reserves only the model&#39;s final dummy row, so</span>
-    <span class="c1"># caller padding must not be flattened as if it were real atoms. Pack</span>
-    <span class="c1"># the real atoms for the sparse neighbor builder and restore the</span>
-    <span class="c1"># caller&#39;s layout below. A dense mode-0 batch masks padding itself, and</span>
-    <span class="c1"># explicit mode-2 lists carry validated per-system padding.</span>
-    <span class="n">real</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
-    <span class="k">if</span> <span class="ow">not</span> <span class="n">all_real</span> <span class="ow">and</span> <span class="s2">&quot;nbmat&quot;</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">tensors</span><span class="p">:</span>
-        <span class="n">coord</span> <span class="o">=</span> <span class="n">tensors</span><span class="p">[</span><span class="s2">&quot;coord&quot;</span><span class="p">]</span>
-        <span class="k">if</span> <span class="n">coord</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">2</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">_flattens_batch</span><span class="p">(</span><span class="n">coord</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">],</span> <span class="n">periodic</span><span class="o">=</span><span class="n">tensors</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;cell&quot;</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">):</span>
-            <span class="n">real</span> <span class="o">=</span> <span class="n">mask</span><span class="o">.</span><span class="n">nonzero</span><span class="p">(</span><span class="n">as_tuple</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-            <span class="k">if</span> <span class="n">coord</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">3</span><span class="p">:</span>
-                <span class="n">tensors</span><span class="p">[</span><span class="s2">&quot;mol_idx&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="n">real</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
-            <span class="k">else</span><span class="p">:</span>
-                <span class="n">tensors</span><span class="p">[</span><span class="s2">&quot;mol_idx&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="n">tensors</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;mol_idx&quot;</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">numbers</span><span class="p">))[</span><span class="n">real</span><span class="p">]</span>
-            <span class="n">tensors</span><span class="p">[</span><span class="s2">&quot;coord&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="n">coord</span><span class="p">[</span><span class="n">real</span><span class="p">]</span>
-            <span class="n">tensors</span><span class="p">[</span><span class="s2">&quot;numbers&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="n">numbers</span><span class="p">[</span><span class="n">real</span><span class="p">]</span>
-    <span class="n">prepared</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_prepare_input</span><span class="p">(</span><span class="n">tensors</span><span class="p">,</span> <span class="n">hessian</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">features_only</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-    <span class="n">feature_forward</span> <span class="o">=</span> <span class="n">cast</span><span class="p">(</span><span class="n">Callable</span><span class="p">[[</span><span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]],</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]],</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">forward_features</span><span class="p">)</span>
-    <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_align_features</span><span class="p">(</span><span class="n">feature_forward</span><span class="p">(</span><span class="n">prepared</span><span class="p">),</span> <span class="n">prepared</span><span class="p">[</span><span class="s2">&quot;numbers&quot;</span><span class="p">]</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">mask</span><span class="p">,</span> <span class="n">real</span><span class="p">)</span>
+    <span class="k">with</span> <span class="n">cuda_work</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">&quot;device&quot;</span><span class="p">,</span> <span class="kc">None</span><span class="p">)):</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_check_feature_model</span><span class="p">()</span>
+        <span class="n">raw_numbers</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">as_tensor</span><span class="p">(</span><span class="n">data</span><span class="p">[</span><span class="s2">&quot;numbers&quot;</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+        <span class="n">integral</span> <span class="o">=</span> <span class="n">raw_numbers</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">torch</span><span class="o">.</span><span class="n">bool</span> <span class="ow">and</span> <span class="nb">bool</span><span class="p">(</span>
+            <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">raw_numbers</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">raw_numbers</span> <span class="o">&gt;=</span> <span class="mi">0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">raw_numbers</span> <span class="o">==</span> <span class="n">raw_numbers</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span><span class="p">)))</span><span class="o">.</span><span class="n">all</span><span class="p">()</span>
+        <span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">integral</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">&quot;Atomic numbers must be nonnegative integers; zero is reserved for padding&quot;</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">validate_species</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_validate_species_and_charge</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_maybe_warn_mult_ignored</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
+        <span class="n">tensors</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">to_input_tensors</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
+        <span class="n">numbers</span> <span class="o">=</span> <span class="n">tensors</span><span class="p">[</span><span class="s2">&quot;numbers&quot;</span><span class="p">]</span>
+        <span class="n">mask</span><span class="p">,</span> <span class="n">all_real</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_validate_feature_input</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="n">tensors</span><span class="p">)</span>
+        <span class="c1"># The flat mode-1 layout reserves only the model&#39;s final dummy row, so</span>
+        <span class="c1"># caller padding must not be flattened as if it were real atoms. Pack</span>
+        <span class="c1"># the real atoms for the sparse neighbor builder and restore the</span>
+        <span class="c1"># caller&#39;s layout below. A dense mode-0 batch masks padding itself, and</span>
+        <span class="c1"># explicit mode-2 lists carry validated per-system padding.</span>
+        <span class="n">real</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">all_real</span> <span class="ow">and</span> <span class="s2">&quot;nbmat&quot;</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">tensors</span><span class="p">:</span>
+            <span class="n">coord</span> <span class="o">=</span> <span class="n">tensors</span><span class="p">[</span><span class="s2">&quot;coord&quot;</span><span class="p">]</span>
+            <span class="k">if</span> <span class="n">coord</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">2</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">_flattens_batch</span><span class="p">(</span><span class="n">coord</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">],</span> <span class="n">periodic</span><span class="o">=</span><span class="n">tensors</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;cell&quot;</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">):</span>
+                <span class="n">real</span> <span class="o">=</span> <span class="n">mask</span><span class="o">.</span><span class="n">nonzero</span><span class="p">(</span><span class="n">as_tuple</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">coord</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">3</span><span class="p">:</span>
+                    <span class="n">tensors</span><span class="p">[</span><span class="s2">&quot;mol_idx&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="n">real</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
+                <span class="k">else</span><span class="p">:</span>
+                    <span class="n">tensors</span><span class="p">[</span><span class="s2">&quot;mol_idx&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="n">tensors</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;mol_idx&quot;</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">numbers</span><span class="p">))[</span><span class="n">real</span><span class="p">]</span>
+                <span class="n">tensors</span><span class="p">[</span><span class="s2">&quot;coord&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="n">coord</span><span class="p">[</span><span class="n">real</span><span class="p">]</span>
+                <span class="n">tensors</span><span class="p">[</span><span class="s2">&quot;numbers&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="n">numbers</span><span class="p">[</span><span class="n">real</span><span class="p">]</span>
+        <span class="n">prepared</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_prepare_input</span><span class="p">(</span><span class="n">tensors</span><span class="p">,</span> <span class="n">hessian</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">features_only</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+        <span class="n">feature_forward</span> <span class="o">=</span> <span class="n">cast</span><span class="p">(</span><span class="n">Callable</span><span class="p">[[</span><span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]],</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]],</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">forward_features</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_align_features</span><span class="p">(</span><span class="n">feature_forward</span><span class="p">(</span><span class="n">prepared</span><span class="p">),</span> <span class="n">prepared</span><span class="p">[</span><span class="s2">&quot;numbers&quot;</span><span class="p">]</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">mask</span><span class="p">,</span> <span class="n">real</span><span class="p">)</span>
 </code></pre></div></td></tr></table></div>
             </details>
     </div>
@@ -5583,10 +5505,7 @@ rejected because the model is supplied by <code>path</code>.</p>
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>aimnet/calculators/calculator.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">601</span>
-<span class="normal">602</span>
-<span class="normal">603</span>
-<span class="normal">604</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">604</span>
 <span class="normal">605</span>
 <span class="normal">606</span>
 <span class="normal">607</span>
@@ -5607,7 +5526,10 @@ rejected because the model is supplied by <code>path</code>.</p>
 <span class="normal">622</span>
 <span class="normal">623</span>
 <span class="normal">624</span>
-<span class="normal">625</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="nd">@classmethod</span>
+<span class="normal">625</span>
+<span class="normal">626</span>
+<span class="normal">627</span>
+<span class="normal">628</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="nd">@classmethod</span>
 <span class="k">def</span><span class="w"> </span><span class="nf">from_legacy_jit</span><span class="p">(</span>
     <span class="bp">cls</span><span class="p">,</span>
     <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
@@ -5709,22 +5631,7 @@ graph.</p>
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>aimnet/calculators/calculator.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">2931</span>
-<span class="normal">2932</span>
-<span class="normal">2933</span>
-<span class="normal">2934</span>
-<span class="normal">2935</span>
-<span class="normal">2936</span>
-<span class="normal">2937</span>
-<span class="normal">2938</span>
-<span class="normal">2939</span>
-<span class="normal">2940</span>
-<span class="normal">2941</span>
-<span class="normal">2942</span>
-<span class="normal">2943</span>
-<span class="normal">2944</span>
-<span class="normal">2945</span>
-<span class="normal">2946</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">2946</span>
 <span class="normal">2947</span>
 <span class="normal">2948</span>
 <span class="normal">2949</span>
@@ -5826,7 +5733,23 @@ graph.</p>
 <span class="normal">3045</span>
 <span class="normal">3046</span>
 <span class="normal">3047</span>
-<span class="normal">3048</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="nd">@torch</span><span class="o">.</span><span class="n">inference_mode</span><span class="p">(</span><span class="kc">False</span><span class="p">)</span>
+<span class="normal">3048</span>
+<span class="normal">3049</span>
+<span class="normal">3050</span>
+<span class="normal">3051</span>
+<span class="normal">3052</span>
+<span class="normal">3053</span>
+<span class="normal">3054</span>
+<span class="normal">3055</span>
+<span class="normal">3056</span>
+<span class="normal">3057</span>
+<span class="normal">3058</span>
+<span class="normal">3059</span>
+<span class="normal">3060</span>
+<span class="normal">3061</span>
+<span class="normal">3062</span>
+<span class="normal">3063</span>
+<span class="normal">3064</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="nd">@torch</span><span class="o">.</span><span class="n">inference_mode</span><span class="p">(</span><span class="kc">False</span><span class="p">)</span>
 <span class="nd">@torch</span><span class="o">.</span><span class="n">enable_grad</span><span class="p">()</span>
 <span class="k">def</span><span class="w"> </span><span class="nf">hessian_vector_product</span><span class="p">(</span>
     <span class="bp">self</span><span class="p">,</span>
@@ -5909,41 +5832,42 @@ graph.</p>
             <span class="ne">DeprecationWarning</span><span class="p">,</span>
             <span class="n">stacklevel</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span>
         <span class="p">)</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_validate_finite</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
-    <span class="c1"># Same species/charge validation contract as `eval` (opt-out via</span>
-    <span class="c1"># validate_species=False); otherwise unsupported elements / charged</span>
-    <span class="c1"># systems would yield undefined output silently.</span>
-    <span class="k">if</span> <span class="n">validate_species</span><span class="p">:</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_validate_species_and_charge</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
-    <span class="c1"># Warn once if the caller requests an open-shell `mult` this model ignores.</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_maybe_warn_mult_ignored</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_reject_embedded_tabulated_dftd3</span><span class="p">(</span><span class="s2">&quot;A Hessian-vector product&quot;</span><span class="p">)</span>
-    <span class="n">coord_in</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">as_tensor</span><span class="p">(</span><span class="n">data</span><span class="p">[</span><span class="s2">&quot;coord&quot;</span><span class="p">])</span>
-    <span class="k">if</span> <span class="n">coord_in</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">3</span> <span class="ow">and</span> <span class="n">coord_in</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">:</span>
-        <span class="k">raise</span> <span class="ne">NotImplementedError</span><span class="p">(</span><span class="s2">&quot;hessian_vector_product supports a single structure only (got 3D batch).&quot;</span><span class="p">)</span>
-    <span class="k">if</span> <span class="n">coord_in</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">2</span> <span class="ow">and</span> <span class="n">data</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;mol_idx&quot;</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="n">mol_idx_t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">as_tensor</span><span class="p">(</span><span class="n">data</span><span class="p">[</span><span class="s2">&quot;mol_idx&quot;</span><span class="p">])</span>
-        <span class="k">if</span> <span class="n">mol_idx_t</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="ow">and</span> <span class="nb">int</span><span class="p">(</span><span class="n">mol_idx_t</span><span class="o">.</span><span class="n">max</span><span class="p">())</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
-            <span class="k">raise</span> <span class="ne">NotImplementedError</span><span class="p">(</span>
-                <span class="s2">&quot;hessian_vector_product supports a single structure only (got mol_idx batch).&quot;</span>
-            <span class="p">)</span>
+    <span class="k">with</span> <span class="n">cuda_work</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">&quot;device&quot;</span><span class="p">,</span> <span class="kc">None</span><span class="p">)):</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_validate_finite</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
+        <span class="c1"># Same species/charge validation contract as `eval` (opt-out via</span>
+        <span class="c1"># validate_species=False); otherwise unsupported elements / charged</span>
+        <span class="c1"># systems would yield undefined output silently.</span>
+        <span class="k">if</span> <span class="n">validate_species</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_validate_species_and_charge</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
+        <span class="c1"># Warn once if the caller requests an open-shell `mult` this model ignores.</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_maybe_warn_mult_ignored</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_reject_embedded_tabulated_dftd3</span><span class="p">(</span><span class="s2">&quot;A Hessian-vector product&quot;</span><span class="p">)</span>
+        <span class="n">coord_in</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">as_tensor</span><span class="p">(</span><span class="n">data</span><span class="p">[</span><span class="s2">&quot;coord&quot;</span><span class="p">])</span>
+        <span class="k">if</span> <span class="n">coord_in</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">3</span> <span class="ow">and</span> <span class="n">coord_in</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">NotImplementedError</span><span class="p">(</span><span class="s2">&quot;hessian_vector_product supports a single structure only (got 3D batch).&quot;</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">coord_in</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">2</span> <span class="ow">and</span> <span class="n">data</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;mol_idx&quot;</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">mol_idx_t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">as_tensor</span><span class="p">(</span><span class="n">data</span><span class="p">[</span><span class="s2">&quot;mol_idx&quot;</span><span class="p">])</span>
+            <span class="k">if</span> <span class="n">mol_idx_t</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="ow">and</span> <span class="nb">int</span><span class="p">(</span><span class="n">mol_idx_t</span><span class="o">.</span><span class="n">max</span><span class="p">())</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">NotImplementedError</span><span class="p">(</span>
+                    <span class="s2">&quot;hessian_vector_product supports a single structure only (got mol_idx batch).&quot;</span>
+                <span class="p">)</span>
 
-    <span class="c1"># prepare_input / set_grad_tensors mutate instance scratch state and can</span>
-    <span class="c1"># persistently flip Coulomb method/cutoff/list-builder state via</span>
-    <span class="c1"># prepare_input&#39;s simple-&gt;dsf PBC auto-switch. Snapshot now and restore</span>
-    <span class="c1"># in the finally so a single HVP call leaves the calculator unmodified.</span>
-    <span class="c1"># The per-vector loop reads self._saved_for_grad and self.external_coulomb,</span>
-    <span class="c1"># so the result must be fully computed inside the try before state is</span>
-    <span class="c1"># restored.</span>
-    <span class="n">eval_state</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_snapshot_eval_state</span><span class="p">()</span>
-    <span class="k">try</span><span class="p">:</span>
-        <span class="n">result</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_hessian_vector_product_impl</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="n">vectors</span><span class="p">,</span> <span class="n">create_graph</span><span class="o">=</span><span class="n">create_graph</span><span class="p">)</span>
-    <span class="k">finally</span><span class="p">:</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_restore_eval_state</span><span class="p">(</span><span class="n">eval_state</span><span class="p">)</span>
-        <span class="c1"># _restore_eval_state already undid any PBC auto-switch from</span>
-        <span class="c1"># prepare_input; drop the (now-redundant) pending restore marker.</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_pbc_coulomb_restore</span> <span class="o">=</span> <span class="kc">None</span>
-    <span class="k">return</span> <span class="n">result</span>
+        <span class="c1"># prepare_input / set_grad_tensors mutate instance scratch state and can</span>
+        <span class="c1"># persistently flip Coulomb method/cutoff/list-builder state via</span>
+        <span class="c1"># prepare_input&#39;s simple-&gt;dsf PBC auto-switch. Snapshot now and restore</span>
+        <span class="c1"># in the finally so a single HVP call leaves the calculator unmodified.</span>
+        <span class="c1"># The per-vector loop reads self._saved_for_grad and self.external_coulomb,</span>
+        <span class="c1"># so the result must be fully computed inside the try before state is</span>
+        <span class="c1"># restored.</span>
+        <span class="n">eval_state</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_snapshot_eval_state</span><span class="p">()</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">result</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_hessian_vector_product_impl</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="n">vectors</span><span class="p">,</span> <span class="n">create_graph</span><span class="o">=</span><span class="n">create_graph</span><span class="p">)</span>
+        <span class="k">finally</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_restore_eval_state</span><span class="p">(</span><span class="n">eval_state</span><span class="p">)</span>
+            <span class="c1"># _restore_eval_state already undid any PBC auto-switch from</span>
+            <span class="c1"># prepare_input; drop the (now-redundant) pending restore marker.</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_pbc_coulomb_restore</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="k">return</span> <span class="n">result</span>
 </code></pre></div></td></tr></table></div>
             </details>
     </div>
@@ -5969,22 +5893,7 @@ supplies <code>nbmat</code>; <code>mol_unflatten</code> restores the caller's la
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>aimnet/calculators/calculator.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">2618</span>
-<span class="normal">2619</span>
-<span class="normal">2620</span>
-<span class="normal">2621</span>
-<span class="normal">2622</span>
-<span class="normal">2623</span>
-<span class="normal">2624</span>
-<span class="normal">2625</span>
-<span class="normal">2626</span>
-<span class="normal">2627</span>
-<span class="normal">2628</span>
-<span class="normal">2629</span>
-<span class="normal">2630</span>
-<span class="normal">2631</span>
-<span class="normal">2632</span>
-<span class="normal">2633</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">2633</span>
 <span class="normal">2634</span>
 <span class="normal">2635</span>
 <span class="normal">2636</span>
@@ -6033,7 +5942,22 @@ supplies <code>nbmat</code>; <code>mol_unflatten</code> restores the caller's la
 <span class="normal">2679</span>
 <span class="normal">2680</span>
 <span class="normal">2681</span>
-<span class="normal">2682</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">mol_flatten</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">],</span> <span class="o">*</span><span class="p">,</span> <span class="n">hessian</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+<span class="normal">2682</span>
+<span class="normal">2683</span>
+<span class="normal">2684</span>
+<span class="normal">2685</span>
+<span class="normal">2686</span>
+<span class="normal">2687</span>
+<span class="normal">2688</span>
+<span class="normal">2689</span>
+<span class="normal">2690</span>
+<span class="normal">2691</span>
+<span class="normal">2692</span>
+<span class="normal">2693</span>
+<span class="normal">2694</span>
+<span class="normal">2695</span>
+<span class="normal">2696</span>
+<span class="normal">2697</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">mol_flatten</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">],</span> <span class="o">*</span><span class="p">,</span> <span class="n">hessian</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
 <span class="w">    </span><span class="sd">&quot;&quot;&quot;Flatten the input data for multiple molecules.</span>
 <span class="sd">    Will not flatten for batched input and molecule size below threshold.</span>
 <span class="sd">    Zero-number padding is dropped from flattened input, unless the caller</span>
@@ -6132,12 +6056,7 @@ the smoothing is fixed.</p>
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>aimnet/calculators/calculator.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">1123</span>
-<span class="normal">1124</span>
-<span class="normal">1125</span>
-<span class="normal">1126</span>
-<span class="normal">1127</span>
-<span class="normal">1128</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">1128</span>
 <span class="normal">1129</span>
 <span class="normal">1130</span>
 <span class="normal">1131</span>
@@ -6163,7 +6082,13 @@ the smoothing is fixed.</p>
 <span class="normal">1151</span>
 <span class="normal">1152</span>
 <span class="normal">1153</span>
-<span class="normal">1154</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">set_dftd3_cutoff</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">cutoff</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span> <span class="n">smoothing_fraction</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="normal">1154</span>
+<span class="normal">1155</span>
+<span class="normal">1156</span>
+<span class="normal">1157</span>
+<span class="normal">1158</span>
+<span class="normal">1159</span>
+<span class="normal">1160</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">set_dftd3_cutoff</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">cutoff</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span> <span class="n">smoothing_fraction</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">&quot;&quot;&quot;Set DFTD3 cutoff and smoothing.</span>
 
 <span class="sd">    Parameters</span>
@@ -6183,18 +6108,19 @@ the smoothing is fixed.</p>
 
 <span class="sd">    Updates _dftd3_cutoff and rebuilds neighbor lists.</span>
 <span class="sd">    &quot;&quot;&quot;</span>
-    <span class="k">if</span> <span class="n">cutoff</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="n">cutoff</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_default_dftd3_cutoff</span>
-    <span class="k">if</span> <span class="n">smoothing_fraction</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="n">smoothing_fraction</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_default_dftd3_smoothing</span>
+    <span class="k">with</span> <span class="n">cuda_work</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">&quot;device&quot;</span><span class="p">,</span> <span class="kc">None</span><span class="p">)):</span>
+        <span class="k">if</span> <span class="n">cutoff</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">cutoff</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_default_dftd3_cutoff</span>
+        <span class="k">if</span> <span class="n">smoothing_fraction</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">smoothing_fraction</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_default_dftd3_smoothing</span>
 
-    <span class="bp">self</span><span class="o">.</span><span class="n">_dftd3_cutoff</span> <span class="o">=</span> <span class="n">cutoff</span>
-    <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_dftd3</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">external_dftd3</span><span class="o">.</span><span class="n">set_smoothing</span><span class="p">(</span><span class="n">cutoff</span><span class="p">,</span> <span class="n">smoothing_fraction</span><span class="p">)</span>
-    <span class="c1"># Cutoffs changed; the memoized auto-switch DSF state is stale.</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_auto_dsf_state</span> <span class="o">=</span> <span class="kc">None</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_update_lr_nblists</span><span class="p">()</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_clear_static_nbmat_cache</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_dftd3_cutoff</span> <span class="o">=</span> <span class="n">cutoff</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_dftd3</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">external_dftd3</span><span class="o">.</span><span class="n">set_smoothing</span><span class="p">(</span><span class="n">cutoff</span><span class="p">,</span> <span class="n">smoothing_fraction</span><span class="p">)</span>
+        <span class="c1"># Cutoffs changed; the memoized auto-switch DSF state is stale.</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_auto_dsf_state</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_update_lr_nblists</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_clear_static_nbmat_cache</span><span class="p">()</span>
 </code></pre></div></td></tr></table></div>
             </details>
     </div>
@@ -6245,11 +6171,7 @@ without a warning.</p>
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>aimnet/calculators/calculator.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">1025</span>
-<span class="normal">1026</span>
-<span class="normal">1027</span>
-<span class="normal">1028</span>
-<span class="normal">1029</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">1029</span>
 <span class="normal">1030</span>
 <span class="normal">1031</span>
 <span class="normal">1032</span>
@@ -6308,7 +6230,12 @@ without a warning.</p>
 <span class="normal">1085</span>
 <span class="normal">1086</span>
 <span class="normal">1087</span>
-<span class="normal">1088</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">set_lr_cutoff</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">cutoff</span><span class="p">:</span> <span class="nb">float</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="normal">1088</span>
+<span class="normal">1089</span>
+<span class="normal">1090</span>
+<span class="normal">1091</span>
+<span class="normal">1092</span>
+<span class="normal">1093</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">set_lr_cutoff</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">cutoff</span><span class="p">:</span> <span class="nb">float</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">&quot;&quot;&quot;Set the unified long-range cutoff for all LR modules.</span>
 
 <span class="sd">    Parameters</span>
@@ -6343,35 +6270,36 @@ without a warning.</p>
 <span class="sd">    lose the pairs beyond ``cutoff``, wherever neighbor lists are used,</span>
 <span class="sd">    without a warning.</span>
 <span class="sd">    &quot;&quot;&quot;</span>
-    <span class="k">if</span> <span class="ow">not</span> <span class="n">cutoff</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>  <span class="c1"># also catches NaN</span>
-        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;cutoff must be positive, got </span><span class="si">{</span><span class="n">cutoff</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
-    <span class="n">external_dsf</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_method</span> <span class="o">==</span> <span class="s2">&quot;dsf&quot;</span>
-    <span class="k">if</span> <span class="n">external_dsf</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">cutoff</span><span class="p">):</span>
-        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-            <span class="s2">&quot;DSF Coulomb needs a finite cutoff; call set_lrcoulomb_method(&#39;simple&#39;) to include all pairs.&quot;</span>
-        <span class="p">)</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_warn_embedded_lr_cutoff</span><span class="p">(</span><span class="n">cutoff</span><span class="p">)</span>
+    <span class="k">with</span> <span class="n">cuda_work</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">&quot;device&quot;</span><span class="p">,</span> <span class="kc">None</span><span class="p">)):</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">cutoff</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>  <span class="c1"># also catches NaN</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;cutoff must be positive, got </span><span class="si">{</span><span class="n">cutoff</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+        <span class="n">external_dsf</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_method</span> <span class="o">==</span> <span class="s2">&quot;dsf&quot;</span>
+        <span class="k">if</span> <span class="n">external_dsf</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">cutoff</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">&quot;DSF Coulomb needs a finite cutoff; call set_lrcoulomb_method(&#39;simple&#39;) to include all pairs.&quot;</span>
+            <span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_warn_embedded_lr_cutoff</span><span class="p">(</span><span class="n">cutoff</span><span class="p">)</span>
 
-    <span class="c1"># Update both cutoffs (but not for ewald/pme which manage their own)</span>
-    <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_method</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">&quot;ewald&quot;</span><span class="p">,</span> <span class="s2">&quot;pme&quot;</span><span class="p">):</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_cutoff</span> <span class="o">=</span> <span class="n">cutoff</span>
-    <span class="k">if</span> <span class="n">external_dsf</span><span class="p">:</span>
-        <span class="k">assert</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span><span class="o">.</span><span class="n">dsf_rc</span> <span class="o">=</span> <span class="n">cutoff</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_dftd3_cutoff</span> <span class="o">=</span> <span class="n">cutoff</span> <span class="k">if</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">cutoff</span><span class="p">)</span> <span class="k">else</span> <span class="bp">self</span><span class="o">.</span><span class="n">_finite_dftd3_cutoff</span><span class="p">()</span>
-    <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_dftd3</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="n">d3</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_dftd3</span>
-        <span class="n">has_window</span> <span class="o">=</span> <span class="mi">0</span> <span class="o">&lt;</span> <span class="n">d3</span><span class="o">.</span><span class="n">smoothing_off</span> <span class="o">&lt;</span> <span class="n">math</span><span class="o">.</span><span class="n">inf</span>
-        <span class="n">fraction</span> <span class="o">=</span> <span class="mi">1</span> <span class="o">-</span> <span class="n">d3</span><span class="o">.</span><span class="n">smoothing_on</span> <span class="o">/</span> <span class="n">d3</span><span class="o">.</span><span class="n">smoothing_off</span> <span class="k">if</span> <span class="n">has_window</span> <span class="k">else</span> <span class="bp">self</span><span class="o">.</span><span class="n">_default_dftd3_smoothing</span>
-        <span class="n">d3</span><span class="o">.</span><span class="n">set_smoothing</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_dftd3_cutoff</span><span class="p">,</span> <span class="n">fraction</span><span class="p">)</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">cutoff_lr</span> <span class="o">=</span> <span class="n">cutoff</span>
-    <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_method</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">&quot;ewald&quot;</span><span class="p">,</span> <span class="s2">&quot;pme&quot;</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">cutoff</span><span class="p">):</span>
-        <span class="c1"># No list has an infinite cutoff here; same value as in set_lrcoulomb_method().</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">cutoff_lr</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dftd3_cutoff</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_dftd3</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
-    <span class="c1"># Cutoffs changed; the memoized auto-switch DSF state is stale.</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_auto_dsf_state</span> <span class="o">=</span> <span class="kc">None</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_update_lr_nblists</span><span class="p">()</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_clear_static_nbmat_cache</span><span class="p">()</span>
+        <span class="c1"># Update both cutoffs (but not for ewald/pme which manage their own)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_method</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">&quot;ewald&quot;</span><span class="p">,</span> <span class="s2">&quot;pme&quot;</span><span class="p">):</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_cutoff</span> <span class="o">=</span> <span class="n">cutoff</span>
+        <span class="k">if</span> <span class="n">external_dsf</span><span class="p">:</span>
+            <span class="k">assert</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span><span class="o">.</span><span class="n">dsf_rc</span> <span class="o">=</span> <span class="n">cutoff</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_dftd3_cutoff</span> <span class="o">=</span> <span class="n">cutoff</span> <span class="k">if</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">cutoff</span><span class="p">)</span> <span class="k">else</span> <span class="bp">self</span><span class="o">.</span><span class="n">_finite_dftd3_cutoff</span><span class="p">()</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_dftd3</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">d3</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_dftd3</span>
+            <span class="n">has_window</span> <span class="o">=</span> <span class="mi">0</span> <span class="o">&lt;</span> <span class="n">d3</span><span class="o">.</span><span class="n">smoothing_off</span> <span class="o">&lt;</span> <span class="n">math</span><span class="o">.</span><span class="n">inf</span>
+            <span class="n">fraction</span> <span class="o">=</span> <span class="mi">1</span> <span class="o">-</span> <span class="n">d3</span><span class="o">.</span><span class="n">smoothing_on</span> <span class="o">/</span> <span class="n">d3</span><span class="o">.</span><span class="n">smoothing_off</span> <span class="k">if</span> <span class="n">has_window</span> <span class="k">else</span> <span class="bp">self</span><span class="o">.</span><span class="n">_default_dftd3_smoothing</span>
+            <span class="n">d3</span><span class="o">.</span><span class="n">set_smoothing</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_dftd3_cutoff</span><span class="p">,</span> <span class="n">fraction</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">cutoff_lr</span> <span class="o">=</span> <span class="n">cutoff</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_method</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">&quot;ewald&quot;</span><span class="p">,</span> <span class="s2">&quot;pme&quot;</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">cutoff</span><span class="p">):</span>
+            <span class="c1"># No list has an infinite cutoff here; same value as in set_lrcoulomb_method().</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">cutoff_lr</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dftd3_cutoff</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_dftd3</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+        <span class="c1"># Cutoffs changed; the memoized auto-switch DSF state is stale.</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_auto_dsf_state</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_update_lr_nblists</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_clear_static_nbmat_cache</span><span class="p">()</span>
 </code></pre></div></td></tr></table></div>
             </details>
     </div>
@@ -6430,10 +6358,7 @@ PME forces).</p>
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>aimnet/calculators/calculator.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal"> 927</span>
-<span class="normal"> 928</span>
-<span class="normal"> 929</span>
-<span class="normal"> 930</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal"> 930</span>
 <span class="normal"> 931</span>
 <span class="normal"> 932</span>
 <span class="normal"> 933</span>
@@ -6526,7 +6451,11 @@ PME forces).</p>
 <span class="normal">1020</span>
 <span class="normal">1021</span>
 <span class="normal">1022</span>
-<span class="normal">1023</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">set_lrcoulomb_method</span><span class="p">(</span>
+<span class="normal">1023</span>
+<span class="normal">1024</span>
+<span class="normal">1025</span>
+<span class="normal">1026</span>
+<span class="normal">1027</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">set_lrcoulomb_method</span><span class="p">(</span>
     <span class="bp">self</span><span class="p">,</span>
     <span class="n">method</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">&quot;simple&quot;</span><span class="p">,</span> <span class="s2">&quot;dsf&quot;</span><span class="p">,</span> <span class="s2">&quot;ewald&quot;</span><span class="p">,</span> <span class="s2">&quot;pme&quot;</span><span class="p">],</span>
     <span class="n">cutoff</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">15.0</span><span class="p">,</span>
@@ -6578,51 +6507,52 @@ PME forces).</p>
 <span class="sd">    ``RuntimeError`` on older versions (0.4.0 silently corrupts train-mode</span>
 <span class="sd">    PME forces).</span>
 <span class="sd">    &quot;&quot;&quot;</span>
-    <span class="k">if</span> <span class="n">method</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">&quot;simple&quot;</span><span class="p">,</span> <span class="s2">&quot;dsf&quot;</span><span class="p">,</span> <span class="s2">&quot;ewald&quot;</span><span class="p">,</span> <span class="s2">&quot;pme&quot;</span><span class="p">):</span>
-        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Invalid method: </span><span class="si">{</span><span class="n">method</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
-    <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">&quot;pme&quot;</span><span class="p">:</span>
-        <span class="n">_require_pme_capable_nvalchemiops</span><span class="p">()</span>
+    <span class="k">with</span> <span class="n">cuda_work</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">&quot;device&quot;</span><span class="p">,</span> <span class="kc">None</span><span class="p">)):</span>
+        <span class="k">if</span> <span class="n">method</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">&quot;simple&quot;</span><span class="p">,</span> <span class="s2">&quot;dsf&quot;</span><span class="p">,</span> <span class="s2">&quot;ewald&quot;</span><span class="p">,</span> <span class="s2">&quot;pme&quot;</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Invalid method: </span><span class="si">{</span><span class="n">method</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">&quot;pme&quot;</span><span class="p">:</span>
+            <span class="n">_require_pme_capable_nvalchemiops</span><span class="p">()</span>
 
-    <span class="c1"># Warn if model has embedded Coulomb (legacy models)</span>
-    <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_has_embedded_coulomb</span><span class="p">()</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="n">warnings</span><span class="o">.</span><span class="n">warn</span><span class="p">(</span>
-            <span class="s2">&quot;Model has embedded Coulomb module (legacy format). &quot;</span>
-            <span class="s2">&quot;set_lrcoulomb_method() only affects external Coulomb modules. &quot;</span>
-            <span class="s2">&quot;For legacy models, the Coulomb method cannot be changed at runtime.&quot;</span><span class="p">,</span>
-            <span class="n">stacklevel</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span>
-        <span class="p">)</span>
-        <span class="k">return</span>
+        <span class="c1"># Warn if model has embedded Coulomb (legacy models)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_has_embedded_coulomb</span><span class="p">()</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">warnings</span><span class="o">.</span><span class="n">warn</span><span class="p">(</span>
+                <span class="s2">&quot;Model has embedded Coulomb module (legacy format). &quot;</span>
+                <span class="s2">&quot;set_lrcoulomb_method() only affects external Coulomb modules. &quot;</span>
+                <span class="s2">&quot;For legacy models, the Coulomb method cannot be changed at runtime.&quot;</span><span class="p">,</span>
+                <span class="n">stacklevel</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span>
+            <span class="p">)</span>
+            <span class="k">return</span>
 
-    <span class="c1"># Update external LRCoulomb module if present</span>
-    <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span><span class="o">.</span><span class="n">method</span> <span class="o">=</span> <span class="n">method</span>
-        <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">&quot;dsf&quot;</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span><span class="o">.</span><span class="n">dsf_alpha</span> <span class="o">=</span> <span class="n">dsf_alpha</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span><span class="o">.</span><span class="n">dsf_rc</span> <span class="o">=</span> <span class="n">cutoff</span>
+        <span class="c1"># Update external LRCoulomb module if present</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span><span class="o">.</span><span class="n">method</span> <span class="o">=</span> <span class="n">method</span>
+            <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">&quot;dsf&quot;</span><span class="p">:</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span><span class="o">.</span><span class="n">dsf_alpha</span> <span class="o">=</span> <span class="n">dsf_alpha</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span><span class="o">.</span><span class="n">dsf_rc</span> <span class="o">=</span> <span class="n">cutoff</span>
+            <span class="k">elif</span> <span class="n">method</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">&quot;ewald&quot;</span><span class="p">,</span> <span class="s2">&quot;pme&quot;</span><span class="p">):</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span><span class="o">.</span><span class="n">ewald_accuracy</span> <span class="o">=</span> <span class="n">ewald_accuracy</span>
+
+        <span class="c1"># Update _coulomb_cutoff based on method</span>
+        <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">&quot;simple&quot;</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_cutoff</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="s2">&quot;inf&quot;</span><span class="p">)</span>
+        <span class="k">elif</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">&quot;dsf&quot;</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_cutoff</span> <span class="o">=</span> <span class="n">cutoff</span>
         <span class="k">elif</span> <span class="n">method</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">&quot;ewald&quot;</span><span class="p">,</span> <span class="s2">&quot;pme&quot;</span><span class="p">):</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">external_coulomb</span><span class="o">.</span><span class="n">ewald_accuracy</span> <span class="o">=</span> <span class="n">ewald_accuracy</span>
+            <span class="c1"># Ewald/PME estimate their own real-space cutoff per call.</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_cutoff</span> <span class="o">=</span> <span class="kc">None</span>
 
-    <span class="c1"># Update _coulomb_cutoff based on method</span>
-    <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">&quot;simple&quot;</span><span class="p">:</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_cutoff</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="s2">&quot;inf&quot;</span><span class="p">)</span>
-    <span class="k">elif</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">&quot;dsf&quot;</span><span class="p">:</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_cutoff</span> <span class="o">=</span> <span class="n">cutoff</span>
-    <span class="k">elif</span> <span class="n">method</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">&quot;ewald&quot;</span><span class="p">,</span> <span class="s2">&quot;pme&quot;</span><span class="p">):</span>
-        <span class="c1"># Ewald/PME estimate their own real-space cutoff per call.</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_cutoff</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="c1"># Update cutoff_lr for backward compatibility</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_cutoff</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">cutoff_lr</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_cutoff</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="c1"># Ewald/PME - use DFTD3 cutoff if available, else None</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">cutoff_lr</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dftd3_cutoff</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_dftd3</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
 
-    <span class="c1"># Update cutoff_lr for backward compatibility</span>
-    <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_cutoff</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">cutoff_lr</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_cutoff</span>
-    <span class="k">else</span><span class="p">:</span>
-        <span class="c1"># Ewald/PME - use DFTD3 cutoff if available, else None</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">cutoff_lr</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dftd3_cutoff</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">external_dftd3</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
-
-    <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_method</span> <span class="o">=</span> <span class="n">method</span>
-    <span class="c1"># Method/cutoff changed; the memoized auto-switch DSF state is stale.</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_auto_dsf_state</span> <span class="o">=</span> <span class="kc">None</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_update_lr_nblists</span><span class="p">()</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_clear_static_nbmat_cache</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_coulomb_method</span> <span class="o">=</span> <span class="n">method</span>
+        <span class="c1"># Method/cutoff changed; the memoized auto-switch DSF state is stale.</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_auto_dsf_state</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_update_lr_nblists</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_clear_static_nbmat_cache</span><span class="p">()</span>
 </code></pre></div></td></tr></table></div>
             </details>
     </div>
@@ -6827,8 +6757,7 @@ training. Forces, stress, and Hessian are computed inside each member.</p>
 
                   <details class="mkdocstrings-source">
                     <summary>Source code in <code>aimnet/calculators/ensemble.py</code></summary>
-                    <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">143</span>
-<span class="normal">144</span>
+                    <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">144</span>
 <span class="normal">145</span>
 <span class="normal">146</span>
 <span class="normal">147</span>
@@ -6880,7 +6809,8 @@ training. Forces, stress, and Hessian are computed inside each member.</p>
 <span class="normal">193</span>
 <span class="normal">194</span>
 <span class="normal">195</span>
-<span class="normal">196</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
+<span class="normal">196</span>
+<span class="normal">197</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
     <span class="bp">self</span><span class="p">,</span>
     <span class="n">models</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="n">Sequence</span><span class="p">[</span><span class="nb">str</span> <span class="o">|</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span> <span class="o">|</span> <span class="n">AIMNet2Calculator</span><span class="p">],</span>
     <span class="o">*</span><span class="p">,</span>
@@ -7361,8 +7291,7 @@ input requires gradients or the members were built with <code>train=True</code>.
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>aimnet/calculators/ensemble.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">307</span>
-<span class="normal">308</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">308</span>
 <span class="normal">309</span>
 <span class="normal">310</span>
 <span class="normal">311</span>
@@ -7421,7 +7350,11 @@ input requires gradients or the members were built with <code>train=True</code>.
 <span class="normal">364</span>
 <span class="normal">365</span>
 <span class="normal">366</span>
-<span class="normal">367</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">eval</span><span class="p">(</span>
+<span class="normal">367</span>
+<span class="normal">368</span>
+<span class="normal">369</span>
+<span class="normal">370</span>
+<span class="normal">371</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">eval</span><span class="p">(</span>
     <span class="bp">self</span><span class="p">,</span>
     <span class="n">data</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">],</span>
     <span class="n">forces</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
@@ -7458,30 +7391,33 @@ input requires gradients or the members were built with <code>train=True</code>.
 <span class="sd">    &quot;&quot;&quot;</span>
     <span class="bp">self</span><span class="o">.</span><span class="n">_check_no_cuda_graphs</span><span class="p">()</span>
     <span class="bp">self</span><span class="o">.</span><span class="n">_check_same</span><span class="p">(</span><span class="n">_adjustable_settings</span><span class="p">)</span>
-    <span class="n">results</span> <span class="o">=</span> <span class="p">[</span>
-        <span class="n">_run_member</span><span class="p">(</span><span class="n">calc</span><span class="p">,</span> <span class="n">data</span><span class="p">,</span> <span class="n">forces</span><span class="o">=</span><span class="n">forces</span><span class="p">,</span> <span class="n">stress</span><span class="o">=</span><span class="n">stress</span><span class="p">,</span> <span class="n">hessian</span><span class="o">=</span><span class="n">hessian</span><span class="p">,</span> <span class="n">validate_species</span><span class="o">=</span><span class="n">validate_species</span><span class="p">)</span>
-        <span class="k">for</span> <span class="n">calc</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_calculators</span>
-    <span class="p">]</span>
-    <span class="n">requested</span> <span class="o">=</span> <span class="p">[</span><span class="n">key</span> <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">on</span> <span class="ow">in</span> <span class="p">((</span><span class="s2">&quot;forces&quot;</span><span class="p">,</span> <span class="n">forces</span><span class="p">),</span> <span class="p">(</span><span class="s2">&quot;stress&quot;</span><span class="p">,</span> <span class="n">stress</span><span class="p">),</span> <span class="p">(</span><span class="s2">&quot;hessian&quot;</span><span class="p">,</span> <span class="n">hessian</span><span class="p">))</span> <span class="k">if</span> <span class="n">on</span><span class="p">]</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">_check_outputs</span><span class="p">(</span><span class="n">results</span><span class="p">,</span> <span class="n">requested</span><span class="p">)</span>
+    <span class="k">with</span> <span class="n">cuda_work</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">device</span><span class="p">):</span>
+        <span class="n">results</span> <span class="o">=</span> <span class="p">[</span>
+            <span class="n">_run_member</span><span class="p">(</span>
+                <span class="n">calc</span><span class="p">,</span> <span class="n">data</span><span class="p">,</span> <span class="n">forces</span><span class="o">=</span><span class="n">forces</span><span class="p">,</span> <span class="n">stress</span><span class="o">=</span><span class="n">stress</span><span class="p">,</span> <span class="n">hessian</span><span class="o">=</span><span class="n">hessian</span><span class="p">,</span> <span class="n">validate_species</span><span class="o">=</span><span class="n">validate_species</span>
+            <span class="p">)</span>
+            <span class="k">for</span> <span class="n">calc</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_calculators</span>
+        <span class="p">]</span>
+        <span class="n">requested</span> <span class="o">=</span> <span class="p">[</span><span class="n">key</span> <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">on</span> <span class="ow">in</span> <span class="p">((</span><span class="s2">&quot;forces&quot;</span><span class="p">,</span> <span class="n">forces</span><span class="p">),</span> <span class="p">(</span><span class="s2">&quot;stress&quot;</span><span class="p">,</span> <span class="n">stress</span><span class="p">),</span> <span class="p">(</span><span class="s2">&quot;hessian&quot;</span><span class="p">,</span> <span class="n">hessian</span><span class="p">))</span> <span class="k">if</span> <span class="n">on</span><span class="p">]</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_check_outputs</span><span class="p">(</span><span class="n">results</span><span class="p">,</span> <span class="n">requested</span><span class="p">)</span>
 
-    <span class="n">out</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
-    <span class="n">spread</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
-    <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">results</span><span class="p">[</span><span class="mi">0</span><span class="p">]:</span>
-        <span class="n">values</span> <span class="o">=</span> <span class="p">[</span><span class="n">result</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="k">for</span> <span class="n">result</span> <span class="ow">in</span> <span class="n">results</span><span class="p">]</span>
-        <span class="n">out</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_combine</span><span class="p">(</span><span class="n">key</span><span class="p">,</span> <span class="n">values</span><span class="p">,</span> <span class="n">_mean</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">_ELEMENTWISE_STD</span><span class="p">:</span>
-            <span class="n">spread</span><span class="p">[</span><span class="sa">f</span><span class="s2">&quot;</span><span class="si">{</span><span class="n">key</span><span class="si">}</span><span class="s2">_std&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_combine</span><span class="p">(</span><span class="n">key</span><span class="p">,</span> <span class="n">values</span><span class="p">,</span> <span class="n">_std</span><span class="p">)</span>
-        <span class="k">elif</span> <span class="n">key</span> <span class="o">==</span> <span class="s2">&quot;forces&quot;</span><span class="p">:</span>
-            <span class="n">spread</span><span class="p">[</span><span class="s2">&quot;forces_std&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_combine</span><span class="p">(</span><span class="n">key</span><span class="p">,</span> <span class="n">values</span><span class="p">,</span> <span class="n">_vector_std</span><span class="p">)</span>
-    <span class="k">if</span> <span class="s2">&quot;forces_std&quot;</span> <span class="ow">in</span> <span class="n">spread</span><span class="p">:</span>
-        <span class="n">mol_idx</span> <span class="o">=</span> <span class="n">data</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;mol_idx&quot;</span><span class="p">)</span>
-        <span class="k">if</span> <span class="s2">&quot;energy&quot;</span> <span class="ow">in</span> <span class="n">out</span><span class="p">:</span>
-            <span class="n">shape</span><span class="p">:</span> <span class="n">Any</span> <span class="o">=</span> <span class="n">_shape</span><span class="p">(</span><span class="n">out</span><span class="p">[</span><span class="s2">&quot;energy&quot;</span><span class="p">])</span>
-        <span class="k">else</span><span class="p">:</span>  <span class="c1"># not in keys_out of the members</span>
-            <span class="n">shape</span> <span class="o">=</span> <span class="n">_energy_shape</span><span class="p">(</span><span class="n">spread</span><span class="p">[</span><span class="s2">&quot;forces_std&quot;</span><span class="p">],</span> <span class="n">mol_idx</span><span class="p">,</span> <span class="n">hessian</span><span class="o">=</span><span class="n">hessian</span><span class="p">)</span>
-        <span class="n">spread</span><span class="p">[</span><span class="s2">&quot;max_force_std&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="n">_max_per_structure</span><span class="p">(</span><span class="n">spread</span><span class="p">[</span><span class="s2">&quot;forces_std&quot;</span><span class="p">],</span> <span class="n">shape</span><span class="p">,</span> <span class="n">mol_idx</span><span class="p">)</span>
-    <span class="k">return</span> <span class="p">{</span><span class="o">**</span><span class="n">out</span><span class="p">,</span> <span class="o">**</span><span class="n">spread</span><span class="p">}</span>
+        <span class="n">out</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+        <span class="n">spread</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+        <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">results</span><span class="p">[</span><span class="mi">0</span><span class="p">]:</span>
+            <span class="n">values</span> <span class="o">=</span> <span class="p">[</span><span class="n">result</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="k">for</span> <span class="n">result</span> <span class="ow">in</span> <span class="n">results</span><span class="p">]</span>
+            <span class="n">out</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_combine</span><span class="p">(</span><span class="n">key</span><span class="p">,</span> <span class="n">values</span><span class="p">,</span> <span class="n">_mean</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">_ELEMENTWISE_STD</span><span class="p">:</span>
+                <span class="n">spread</span><span class="p">[</span><span class="sa">f</span><span class="s2">&quot;</span><span class="si">{</span><span class="n">key</span><span class="si">}</span><span class="s2">_std&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_combine</span><span class="p">(</span><span class="n">key</span><span class="p">,</span> <span class="n">values</span><span class="p">,</span> <span class="n">_std</span><span class="p">)</span>
+            <span class="k">elif</span> <span class="n">key</span> <span class="o">==</span> <span class="s2">&quot;forces&quot;</span><span class="p">:</span>
+                <span class="n">spread</span><span class="p">[</span><span class="s2">&quot;forces_std&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_combine</span><span class="p">(</span><span class="n">key</span><span class="p">,</span> <span class="n">values</span><span class="p">,</span> <span class="n">_vector_std</span><span class="p">)</span>
+        <span class="k">if</span> <span class="s2">&quot;forces_std&quot;</span> <span class="ow">in</span> <span class="n">spread</span><span class="p">:</span>
+            <span class="n">mol_idx</span> <span class="o">=</span> <span class="n">data</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;mol_idx&quot;</span><span class="p">)</span>
+            <span class="k">if</span> <span class="s2">&quot;energy&quot;</span> <span class="ow">in</span> <span class="n">out</span><span class="p">:</span>
+                <span class="n">shape</span><span class="p">:</span> <span class="n">Any</span> <span class="o">=</span> <span class="n">_shape</span><span class="p">(</span><span class="n">out</span><span class="p">[</span><span class="s2">&quot;energy&quot;</span><span class="p">])</span>
+            <span class="k">else</span><span class="p">:</span>  <span class="c1"># not in keys_out of the members</span>
+                <span class="n">shape</span> <span class="o">=</span> <span class="n">_energy_shape</span><span class="p">(</span><span class="n">spread</span><span class="p">[</span><span class="s2">&quot;forces_std&quot;</span><span class="p">],</span> <span class="n">mol_idx</span><span class="p">,</span> <span class="n">hessian</span><span class="o">=</span><span class="n">hessian</span><span class="p">)</span>
+            <span class="n">spread</span><span class="p">[</span><span class="s2">&quot;max_force_std&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="n">_max_per_structure</span><span class="p">(</span><span class="n">spread</span><span class="p">[</span><span class="s2">&quot;forces_std&quot;</span><span class="p">],</span> <span class="n">shape</span><span class="p">,</span> <span class="n">mol_idx</span><span class="p">)</span>
+        <span class="k">return</span> <span class="p">{</span><span class="o">**</span><span class="n">out</span><span class="p">,</span> <span class="o">**</span><span class="n">spread</span><span class="p">}</span>
 </code></pre></div></td></tr></table></div>
             </details>
     </div>
@@ -7505,8 +7441,7 @@ input requires gradients or the members were built with <code>train=True</code>.
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>aimnet/calculators/ensemble.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">290</span>
-<span class="normal">291</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">291</span>
 <span class="normal">292</span>
 <span class="normal">293</span>
 <span class="normal">294</span>
@@ -7517,7 +7452,8 @@ input requires gradients or the members were built with <code>train=True</code>.
 <span class="normal">299</span>
 <span class="normal">300</span>
 <span class="normal">301</span>
-<span class="normal">302</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">set_lrcoulomb_method</span><span class="p">(</span>
+<span class="normal">302</span>
+<span class="normal">303</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">set_lrcoulomb_method</span><span class="p">(</span>
     <span class="bp">self</span><span class="p">,</span>
     <span class="n">method</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">&quot;simple&quot;</span><span class="p">,</span> <span class="s2">&quot;dsf&quot;</span><span class="p">,</span> <span class="s2">&quot;ewald&quot;</span><span class="p">,</span> <span class="s2">&quot;pme&quot;</span><span class="p">],</span>
     <span class="n">cutoff</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">15.0</span><span class="p">,</span>
@@ -7685,8 +7621,7 @@ names ASE does not define, such as <code>dipole_moment</code>, <code>spin_charge
 
                   <details class="mkdocstrings-source">
                     <summary>Source code in <code>aimnet/calculators/aimnet2ase.py</code></summary>
-                    <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal"> 79</span>
-<span class="normal"> 80</span>
+                    <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal"> 80</span>
 <span class="normal"> 81</span>
 <span class="normal"> 82</span>
 <span class="normal"> 83</span>
@@ -7717,7 +7652,8 @@ names ASE does not define, such as <code>dipole_moment</code>, <code>spin_charge
 <span class="normal">108</span>
 <span class="normal">109</span>
 <span class="normal">110</span>
-<span class="normal">111</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
+<span class="normal">111</span>
+<span class="normal">112</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
     <span class="bp">self</span><span class="p">,</span>
     <span class="n">base_calc</span><span class="p">:</span> <span class="n">AIMNet2Calculator</span> <span class="o">|</span> <span class="n">AIMNet2EnsembleCalculator</span> <span class="o">|</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">&quot;aimnet2&quot;</span><span class="p">,</span>
     <span class="n">charge</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
@@ -7785,9 +7721,7 @@ not in Voigt form. <code>results</code> keeps the other entries and the
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>aimnet/calculators/aimnet2ase.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">193</span>
-<span class="normal">194</span>
-<span class="normal">195</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">195</span>
 <span class="normal">196</span>
 <span class="normal">197</span>
 <span class="normal">198</span>
@@ -7798,7 +7732,9 @@ not in Voigt form. <code>results</code> keeps the other entries and the
 <span class="normal">203</span>
 <span class="normal">204</span>
 <span class="normal">205</span>
-<span class="normal">206</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">export_properties</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+<span class="normal">206</span>
+<span class="normal">207</span>
+<span class="normal">208</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">export_properties</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">&quot;&quot;&quot;Return the results that ASE defines, as an ``ase.outputs.Properties``.</span>
 
 <span class="sd">    ``Properties`` rejects names that ASE does not know and a stress that is</span>
@@ -7849,9 +7785,7 @@ be updated as a side effect, mirroring the <code>calculate()</code> behavior).</
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>aimnet/calculators/aimnet2ase.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">213</span>
-<span class="normal">214</span>
-<span class="normal">215</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">215</span>
 <span class="normal">216</span>
 <span class="normal">217</span>
 <span class="normal">218</span>
@@ -7913,7 +7847,11 @@ be updated as a side effect, mirroring the <code>calculate()</code> behavior).</
 <span class="normal">274</span>
 <span class="normal">275</span>
 <span class="normal">276</span>
-<span class="normal">277</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">get_hessian</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">atoms</span><span class="o">=</span><span class="kc">None</span><span class="p">):</span>
+<span class="normal">277</span>
+<span class="normal">278</span>
+<span class="normal">279</span>
+<span class="normal">280</span>
+<span class="normal">281</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">get_hessian</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">atoms</span><span class="o">=</span><span class="kc">None</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">&quot;&quot;&quot;Return Cartesian Hessian as a (3N, 3N) ndarray in eV/Å^2.</span>
 
 <span class="sd">    Designed for use as ``Sella(atoms, hessian_function=atoms.calc.get_hessian)``.</span>
@@ -7954,20 +7892,21 @@ be updated as a side effect, mirroring the <code>calculate()</code> behavior).</
         <span class="p">)</span>
 
     <span class="bp">self</span><span class="o">.</span><span class="n">_update_charge_spin_from_info</span><span class="p">(</span><span class="n">atoms</span><span class="p">)</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">update_tensors</span><span class="p">(</span><span class="n">atoms</span><span class="p">)</span>
+    <span class="k">with</span> <span class="n">cuda_work</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">base_calc</span><span class="o">.</span><span class="n">device</span><span class="p">):</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">update_tensors</span><span class="p">(</span><span class="n">atoms</span><span class="p">)</span>
 
-    <span class="c1"># Pass coord as 2D (N, 3) — not batched — so mol_flatten takes the</span>
-    <span class="c1"># ndim==2 path and calculate_hessian sees the expected (N+1, 3) coord</span>
-    <span class="c1"># after padding. Batching (unsqueeze(0)) triggers the ndim==3 path</span>
-    <span class="c1"># which may skip flattening when N &lt; nb_threshold on GPU, causing</span>
-    <span class="c1"># calculate_hessian to produce an incorrect (N, 3, 1, 3) shape.</span>
-    <span class="n">coord</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="n">atoms</span><span class="o">.</span><span class="n">positions</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">base_calc</span><span class="o">.</span><span class="n">keys_in</span><span class="p">[</span><span class="s2">&quot;coord&quot;</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">base_calc</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
-    <span class="n">_in</span> <span class="o">=</span> <span class="p">{</span>
-        <span class="s2">&quot;coord&quot;</span><span class="p">:</span> <span class="n">coord</span><span class="p">,</span>
-        <span class="s2">&quot;numbers&quot;</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">_t_numbers</span><span class="p">,</span>
-        <span class="s2">&quot;charge&quot;</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">_t_charge</span><span class="p">,</span>
-        <span class="s2">&quot;mult&quot;</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">_t_mult</span><span class="p">,</span>
-    <span class="p">}</span>
+        <span class="c1"># Pass coord as 2D (N, 3) — not batched — so mol_flatten takes the</span>
+        <span class="c1"># ndim==2 path and calculate_hessian sees the expected (N+1, 3) coord</span>
+        <span class="c1"># after padding. Batching (unsqueeze(0)) triggers the ndim==3 path</span>
+        <span class="c1"># which may skip flattening when N &lt; nb_threshold on GPU, causing</span>
+        <span class="c1"># calculate_hessian to produce an incorrect (N, 3, 1, 3) shape.</span>
+        <span class="n">coord</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="n">atoms</span><span class="o">.</span><span class="n">positions</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">base_calc</span><span class="o">.</span><span class="n">keys_in</span><span class="p">[</span><span class="s2">&quot;coord&quot;</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">base_calc</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+        <span class="n">_in</span> <span class="o">=</span> <span class="p">{</span>
+            <span class="s2">&quot;coord&quot;</span><span class="p">:</span> <span class="n">coord</span><span class="p">,</span>
+            <span class="s2">&quot;numbers&quot;</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">_t_numbers</span><span class="p">,</span>
+            <span class="s2">&quot;charge&quot;</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">_t_charge</span><span class="p">,</span>
+            <span class="s2">&quot;mult&quot;</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">_t_mult</span><span class="p">,</span>
+        <span class="p">}</span>
 
     <span class="n">results</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">base_calc</span><span class="p">(</span>
         <span class="n">_in</span><span class="p">,</span>
@@ -7975,9 +7914,10 @@ be updated as a side effect, mirroring the <code>calculate()</code> behavior).</
         <span class="n">hessian</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
         <span class="n">validate_species</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">validate_species</span><span class="p">,</span>
     <span class="p">)</span>
-    <span class="n">H</span> <span class="o">=</span> <span class="n">results</span><span class="p">[</span><span class="s2">&quot;hessian&quot;</span><span class="p">]</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>  <span class="c1"># (N, 3, N, 3)</span>
-    <span class="n">N</span> <span class="o">=</span> <span class="n">H</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
-    <span class="k">return</span> <span class="n">H</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="n">N</span> <span class="o">*</span> <span class="mi">3</span><span class="p">,</span> <span class="n">N</span> <span class="o">*</span> <span class="mi">3</span><span class="p">)</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span><span class="o">.</span><span class="n">numpy</span><span class="p">()</span>
+    <span class="k">with</span> <span class="n">cuda_work</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">base_calc</span><span class="o">.</span><span class="n">device</span><span class="p">):</span>
+        <span class="n">H</span> <span class="o">=</span> <span class="n">results</span><span class="p">[</span><span class="s2">&quot;hessian&quot;</span><span class="p">]</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>  <span class="c1"># (N, 3, N, 3)</span>
+        <span class="n">N</span> <span class="o">=</span> <span class="n">H</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
+        <span class="k">return</span> <span class="n">H</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="n">N</span> <span class="o">*</span> <span class="mi">3</span><span class="p">,</span> <span class="n">N</span> <span class="o">*</span> <span class="mi">3</span><span class="p">)</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span><span class="o">.</span><span class="n">numpy</span><span class="p">()</span>
 </code></pre></div></td></tr></table></div>
             </details>
     </div>
@@ -8029,8 +7969,7 @@ be updated as a side effect, mirroring the <code>calculate()</code> behavior).</
 
                   <details class="mkdocstrings-source">
                     <summary>Source code in <code>aimnet/calculators/aimnet2pysis.py</code></summary>
-                    <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">30</span>
-<span class="normal">31</span>
+                    <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">31</span>
 <span class="normal">32</span>
 <span class="normal">33</span>
 <span class="normal">34</span>
@@ -8045,7 +7984,8 @@ be updated as a side effect, mirroring the <code>calculate()</code> behavior).</
 <span class="normal">43</span>
 <span class="normal">44</span>
 <span class="normal">45</span>
-<span class="normal">46</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
+<span class="normal">46</span>
+<span class="normal">47</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
     <span class="bp">self</span><span class="p">,</span> <span class="n">model</span><span class="p">:</span> <span class="n">AIMNet2Calculator</span> <span class="o">|</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">&quot;aimnet2&quot;</span><span class="p">,</span> <span class="n">charge</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span> <span class="n">mult</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span> <span class="n">validate_species</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span>
 <span class="p">):</span>
     <span class="k">if</span> <span class="n">_PYSIS_IMPORT_ERROR</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
@@ -8158,8 +8098,7 @@ validate_species
 
                   <details class="mkdocstrings-source">
                     <summary>Source code in <code>aimnet/calculators/aimnet2torchsim.py</code></summary>
-                    <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">63</span>
-<span class="normal">64</span>
+                    <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">64</span>
 <span class="normal">65</span>
 <span class="normal">66</span>
 <span class="normal">67</span>
@@ -8179,7 +8118,8 @@ validate_species
 <span class="normal">81</span>
 <span class="normal">82</span>
 <span class="normal">83</span>
-<span class="normal">84</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
+<span class="normal">84</span>
+<span class="normal">85</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
     <span class="bp">self</span><span class="p">,</span>
     <span class="n">base_calc</span><span class="p">:</span> <span class="n">AIMNet2Calculator</span><span class="p">,</span>
     <span class="o">*</span><span class="p">,</span>
@@ -8277,8 +8217,7 @@ validate_species
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>aimnet/calculators/aimnet2torchsim.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">106</span>
-<span class="normal">107</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">107</span>
 <span class="normal">108</span>
 <span class="normal">109</span>
 <span class="normal">110</span>
@@ -8291,12 +8230,15 @@ validate_species
 <span class="normal">117</span>
 <span class="normal">118</span>
 <span class="normal">119</span>
-<span class="normal">120</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">state</span><span class="p">:</span> <span class="n">SimState</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+<span class="normal">120</span>
+<span class="normal">121</span>
+<span class="normal">122</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">state</span><span class="p">:</span> <span class="n">SimState</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
 <span class="w">    </span><span class="sd">&quot;&quot;&quot;Compute AIMNet2 outputs for a TorchSim state.&quot;&quot;&quot;</span>
-    <span class="k">if</span> <span class="n">state</span><span class="o">.</span><span class="n">device</span> <span class="o">!=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_device</span> <span class="ow">or</span> <span class="n">state</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dtype</span><span class="p">:</span>
-        <span class="n">state</span> <span class="o">=</span> <span class="n">state</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_device</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dtype</span><span class="p">)</span>
+    <span class="k">with</span> <span class="n">cuda_work</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_device</span><span class="p">):</span>
+        <span class="k">if</span> <span class="n">state</span><span class="o">.</span><span class="n">device</span> <span class="o">!=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_device</span> <span class="ow">or</span> <span class="n">state</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dtype</span><span class="p">:</span>
+            <span class="n">state</span> <span class="o">=</span> <span class="n">state</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_device</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dtype</span><span class="p">)</span>
 
-    <span class="n">data</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_state_to_aimnet2_data</span><span class="p">(</span><span class="n">state</span><span class="p">)</span>
+        <span class="n">data</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_state_to_aimnet2_data</span><span class="p">(</span><span class="n">state</span><span class="p">)</span>
     <span class="n">results</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_base_calc</span><span class="p">(</span>
         <span class="n">data</span><span class="p">,</span>
         <span class="n">forces</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_compute_forces</span><span class="p">,</span>
