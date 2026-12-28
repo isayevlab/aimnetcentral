@@ -1879,6 +1879,8 @@ class AIMNet2Calculator:
                 "in the input data. Provide a (3,3) or (B,3,3) cell tensor, or switch "
                 "to a non-periodic method via set_lrcoulomb_method('simple' | 'dsf')."
             )
+        if not features_only and "nbmat" not in data:
+            self._reject_periodic_infinite_lr_cutoff(data.get("cell"), data.get("pbc"))
         # Nothing to build when the whole input is padding; the caller returns zeros.
         if data["coord"].ndim == 2 and not self._packed_empty:
             self._warn_deterministic_packed()
@@ -2722,6 +2724,18 @@ class AIMNet2Calculator:
                     data[k] = v.view(batch, -1, *v.shape[1:])
         return data
 
+    def _reject_periodic_infinite_lr_cutoff(self, cell: Tensor | None, pbc: Tensor | None) -> None:
+        if cell is None or not self.lr or self.cutoff_lr is None or math.isfinite(self.cutoff_lr):
+            return
+        resolved_pbc = normalize_pbc(pbc, cell, self.device)
+        if bool(resolved_pbc.any().item()):
+            raise ValueError(
+                "Periodic boundary conditions are not supported for models with an infinite "
+                "embedded long-range cutoff (such as legacy TorchScript .jpt models). "
+                "Use a v2 .pt model with externalized periodic Coulomb ('dsf', 'ewald', or 'pme'), "
+                "or set a finite cutoff_lr / disable pbc."
+            )
+
     def make_nbmat(self, data: dict[str, Tensor], *, streaming_coulomb: bool = False) -> dict[str, Tensor]:
         cell_batched, pbc, batch_idx = _build_short_range_nbmat(self, data)
         cell = data.get("cell")
@@ -2819,6 +2833,7 @@ class AIMNet2Calculator:
             return data
 
         # Unified neighbor list when LR module cutoffs are similar
+        self._reject_periodic_infinite_lr_cutoff(cell, pbc)
         if self._nblist_lr is not None:
             if self._coulomb_cutoff == float("inf"):
                 # Every atom pairs with its own molecule only, so the largest one bounds the row.
