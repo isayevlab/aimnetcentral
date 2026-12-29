@@ -3883,3 +3883,198 @@ def test_scalar_output_passes_through_with_an_all_pad_structure(monkeypatch):
     assert out["scale"].item() == 2.5
     assert out["energy"].shape == (2,)
     assert out["energy"][1] == 0
+
+
+class _SyntheticEmbeddedCoulombAndD3TS(torch.nn.Module):
+    """Unexported model embedding LRCoulomb and D3TS under non-standard attribute names."""
+
+    cutoff = 5.0
+
+    def __init__(self, coulomb_method: str = "simple", dsf_rc: float = 12.0):
+        super().__init__()
+        from aimnet.modules import D3TS, LRCoulomb
+
+        self.custom_coul = LRCoulomb(method=coulomb_method, dsf_rc=dsf_rc, key_out="energy")
+        self.custom_disp = D3TS(a1=0.4, a2=4.0, s8=0.5)
+
+    def forward(self, data: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        from aimnet import nbops, ops
+
+        data = nbops.set_nb_mode(data)
+        data = nbops.calc_masks(data)
+        coord = data["coord"]
+        for key in list(data):
+            if key.startswith("shifts"):
+                data[key] = data[key].to(coord.dtype)
+        data["d_ij"] = ops.calc_distances(data)[0]
+        n = coord.shape[-2]
+        charges = torch.zeros(n, dtype=coord.dtype, device=coord.device)
+        charges[:2] = torch.tensor([1.0, -1.0], dtype=coord.dtype, device=coord.device)
+        if coord.ndim == 3:
+            charges = charges.unsqueeze(0).expand(coord.shape[0], -1)
+        data["charges"] = charges
+        batch = coord.shape[0] if coord.ndim == 3 else 1
+        data["energy"] = torch.zeros(batch, dtype=coord.dtype, device=coord.device)
+        data["c6"] = torch.zeros_like(charges)
+        data["alpha"] = torch.ones_like(charges)
+        return self.custom_coul(data)
+
+
+def test_embedded_lrcoulomb_simple_with_d3ts_under_nonstandard_keys_is_not_truncated():
+    """Issue #188: embedded LRCoulomb(method='simple') + D3TS under non-standard keys
+    must use an all-pairs LR neighbor list rather than silently truncating Coulomb at 15 A,
+    and must raise ValueError under active periodic boundary conditions."""
+    model = _SyntheticEmbeddedCoulombAndD3TS(coulomb_method="simple")
+    calc = AIMNet2Calculator(model, device="cpu", nb_threshold=0, needs_coulomb=False, needs_dispersion=False)
+
+    assert calc.cutoff_lr == float("inf")
+    assert calc._coulomb_cutoff == float("inf")
+    assert calc._coulomb_method == "simple"
+
+    # Two oppositely charged atoms 25 A apart (beyond the 15 A dispersion cutoff).
+    coord = torch.tensor([[0.0, 0.0, 0.0], [25.0, 0.0, 0.0]], dtype=torch.float32)
+    numbers = torch.tensor([1, 1], dtype=torch.long)
+    out = calc({"coord": coord, "numbers": numbers, "charge": 0.0})
+    expected = -14.39964547842567 / 25.0  # -e^2 / (4 pi eps0 * 25 A) in eV
+    assert out["energy"].item() == pytest.approx(expected, abs=1e-4)
+
+    # All-False PBC remains allowed; active PBC raises ValueError even after set_lr_cutoff(15.0).
+    cell = 40.0 * torch.eye(3, dtype=torch.float32)
+    out_no_pbc = calc({
+        "coord": coord,
+        "numbers": numbers,
+        "charge": 0.0,
+        "cell": cell,
+        "pbc": torch.tensor([False, False, False]),
+    })
+    assert out_no_pbc["energy"].item() == pytest.approx(expected, abs=1e-4)
+
+    with pytest.raises(ValueError, match="all-pairs LRCoulomb"):
+        calc({"coord": coord, "numbers": numbers, "charge": 0.0, "cell": cell})
+
+    calc.set_lr_cutoff(15.0)
+    with pytest.raises(ValueError, match="all-pairs LRCoulomb"):
+        calc({"coord": coord, "numbers": numbers, "charge": 0.0, "cell": cell})
+
+
+def test_embedded_lrcoulomb_dsf_with_d3ts_under_nonstandard_keys_allows_pbc():
+    """Issue #188: embedded LRCoulomb(method='dsf') + D3TS under non-standard keys
+    uses finite dsf_rc and remains valid under periodic boundary conditions."""
+    model = _SyntheticEmbeddedCoulombAndD3TS(coulomb_method="dsf", dsf_rc=12.0)
+    calc = AIMNet2Calculator(model, device="cpu", nb_threshold=0, needs_coulomb=False, needs_dispersion=False)
+
+    assert calc._coulomb_method == "dsf"
+    assert calc._coulomb_cutoff == 12.0
+    assert calc.cutoff_lr == 15.0
+
+    coord = torch.tensor([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]], dtype=torch.float32)
+    numbers = torch.tensor([1, 1], dtype=torch.long)
+    cell = 30.0 * torch.eye(3, dtype=torch.float32)
+    out = calc({"coord": coord, "numbers": numbers, "charge": 0.0, "cell": cell})
+    assert torch.isfinite(out["energy"]).all()
+
+    # Setting an infinite cutoff under active PBC must raise ValueError rather than segfaulting.
+    calc.set_lr_cutoff(float("inf"))
+    with pytest.raises(ValueError, match="infinite embedded Coulomb cutoff"):
+        calc({"coord": coord, "numbers": numbers, "charge": 0.0, "cell": cell})
+
+
+def test_embedded_lrcoulomb_ewald_under_nonstandard_key_builds_periodic_nblist():
+    """Issue #188: embedded LRCoulomb(method='ewald') under a non-standard key
+    uses per-call Ewald real-space neighbor lists rather than inf or 15 A,
+    including without dispersion and under full 3D PBC."""
+    pytest.importorskip("nvalchemiops")
+
+    model = _SyntheticEmbeddedCoulombAndD3TS(coulomb_method="ewald")
+    calc = AIMNet2Calculator(model, device="cpu", nb_threshold=0, needs_coulomb=False, needs_dispersion=False)
+
+    assert calc._coulomb_method == "ewald"
+    assert calc._coulomb_cutoff is None
+    assert calc.cutoff_lr == 15.0
+
+    coord = torch.tensor([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]], dtype=torch.float32)
+    numbers = torch.tensor([1, 1], dtype=torch.long)
+    cell = 30.0 * torch.eye(3, dtype=torch.float32)
+    prepared = calc.prepare_input({"coord": coord, "numbers": numbers, "charge": 0.0, "cell": cell})
+    assert "nbmat_coulomb" in prepared
+    out = calc({"coord": coord, "numbers": numbers, "charge": 0.0, "cell": cell})
+    assert torch.isfinite(out["energy"]).all()
+
+    # Partial or disabled PBC must raise ValueError for embedded Ewald.
+    with pytest.raises(ValueError, match="full 3D periodic"):
+        calc({
+            "coord": coord,
+            "numbers": numbers,
+            "charge": 0.0,
+            "cell": cell,
+            "pbc": torch.tensor([True, False, False]),
+        })
+
+    # Embedded Ewald without dispersion still sets a finite cutoff_lr and builds nbmat_coulomb.
+    model_no_disp = _SyntheticEmbeddedCoulombAndD3TS(coulomb_method="ewald")
+    del model_no_disp.custom_disp
+    calc_no_disp = AIMNet2Calculator(
+        model_no_disp, device="cpu", nb_threshold=0, needs_coulomb=False, needs_dispersion=False
+    )
+    assert calc_no_disp._coulomb_method == "ewald"
+    assert calc_no_disp.cutoff_lr == 15.0
+    prepared_no_disp = calc_no_disp.prepare_input({"coord": coord, "numbers": numbers, "charge": 0.0, "cell": cell})
+    assert "nbmat_coulomb" in prepared_no_disp
+
+
+def test_embedded_torchscript_d3ts_under_custom_key_detected():
+    """Issue #188: TorchScript D3TS under a non-standard key is detected by has_d3ts()."""
+    from aimnet.models.utils import has_d3ts
+
+    class D3TS(torch.nn.Module):
+        def forward(self, data: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+            return data
+
+    wrapper = torch.nn.Module()
+    wrapper.custom_disp = torch.jit.script(D3TS())
+    assert has_d3ts(wrapper)
+
+
+def test_mixed_embedded_lrcoulomb_methods_raise():
+    """Issue #188: mixing incompatible embedded LRCoulomb methods raises ValueError."""
+    from aimnet.modules import LRCoulomb
+
+    model = _SyntheticEmbeddedCoulombAndD3TS(coulomb_method="dsf", dsf_rc=12.0)
+    model.second_coul = LRCoulomb(method="ewald", key_out="energy")
+    with pytest.raises(ValueError, match="Mixed embedded LRCoulomb methods"):
+        AIMNet2Calculator(model, device="cpu", nb_threshold=0, needs_coulomb=False, needs_dispersion=False)
+
+
+def test_embedded_dsf_with_larger_embedded_dftd3_preserves_dftd3_cutoff():
+    """Issue #188: embedded DSF + custom-key embedded DFTD3 with smoothing_off > 15 A
+    retains dispersion pairs up to smoothing_off in both nbmat_dftd3 and nbmat_lr."""
+    from aimnet.modules import DFTD3
+
+    model = _SyntheticEmbeddedCoulombAndD3TS(coulomb_method="dsf", dsf_rc=12.0)
+    del model.custom_disp
+    custom_dftd3 = DFTD3(s8=0.5, a1=0.4, a2=4.0)
+    custom_dftd3.smoothing_off = 20.0
+    model.custom_dftd3 = custom_dftd3
+    calc = AIMNet2Calculator(model, device="cpu", nb_threshold=0, needs_coulomb=False, needs_dispersion=False)
+    assert calc.cutoff_lr == 20.0
+    assert calc._dftd3_cutoff == 20.0
+
+    coord = torch.tensor([[0.0, 0.0, 0.0], [17.0, 0.0, 0.0]], dtype=torch.float32)
+    numbers = torch.tensor([1, 1], dtype=torch.long)
+    prepared = calc.prepare_input({"coord": coord, "numbers": numbers, "charge": 0.0})
+    assert 1 in prepared["nbmat_dftd3"][0].tolist()
+    assert 1 in prepared["nbmat_lr"][0].tolist()
+
+
+def test_model_without_coulomb_still_allows_set_lr_cutoff_inf_and_set_lrcoulomb_method():
+    """Issue #188: models without Coulomb must remain unaffected by set_lr_cutoff(inf)
+    and set_lrcoulomb_method()."""
+    calc = AIMNet2Calculator("aimnet2", device="cpu", needs_coulomb=False, needs_dispersion=False)
+    calc.set_lr_cutoff(float("inf"))
+    assert calc.cutoff_lr == float("inf")
+    calc.set_lrcoulomb_method("simple")
+    assert calc._coulomb_method == "simple"
+    coord = torch.tensor([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]], dtype=torch.float32)
+    numbers = torch.tensor([8, 1, 1], dtype=torch.long)
+    out = calc({"coord": coord, "numbers": numbers, "charge": 0.0})
+    assert torch.isfinite(out["energy"]).all()

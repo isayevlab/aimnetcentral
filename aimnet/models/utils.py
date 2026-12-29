@@ -18,7 +18,7 @@ from typing import Literal, NamedTuple
 import torch
 from torch import Tensor, nn
 
-from aimnet.modules import D3TS, AtomicShift, Dipole
+from aimnet.modules import D3TS, AtomicShift, Dipole, LRCoulomb
 
 
 def named_children_rec(module: nn.Module) -> Iterator[tuple[str, nn.Module]]:
@@ -265,7 +265,19 @@ def has_d3ts(model: nn.Module) -> bool:
     bool
         True if D3TS module is found.
     """
-    return any(name == "d3ts" or isinstance(module, D3TS) for name, module in named_children_rec(model))
+    return any(
+        name == "d3ts" or isinstance(module, D3TS) or getattr(module, "original_name", None) == "D3TS"
+        for name, module in named_children_rec(model)
+    )
+
+
+def embedded_lrcoulomb_modules(model: nn.Module) -> list[nn.Module]:
+    """Return all embedded ``LRCoulomb`` submodules (by class, TorchScript original_name, or key ``lrcoulomb``)."""
+    return [
+        module
+        for name, module in named_children_rec(model)
+        if name == "lrcoulomb" or isinstance(module, LRCoulomb) or getattr(module, "original_name", None) == "LRCoulomb"
+    ]
 
 
 def has_lrcoulomb(model: nn.Module) -> bool:
