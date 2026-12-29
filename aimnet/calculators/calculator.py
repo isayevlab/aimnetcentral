@@ -2825,12 +2825,12 @@ class AIMNet2Calculator:
         """Reject active PBC when the calculator relies on an embedded all-pairs or unbounded LR list."""
         if cell is None:
             return
-        unsupported_embedded_coulomb = self._has_embedded_simple_coulomb or (
-            self._has_embedded_dsf_coulomb
+        unsupported_embedded_coulomb = getattr(self, "_has_embedded_simple_coulomb", False) or (
+            getattr(self, "_has_embedded_dsf_coulomb", False)
             and self._coulomb_cutoff is not None
             and not math.isfinite(self._coulomb_cutoff)
         )
-        unbounded_lr = self._lr_nblist_is_all_pairs and self.external_coulomb is None
+        unbounded_lr = getattr(self, "_lr_nblist_is_all_pairs", False) and self.external_coulomb is None
         if not (unsupported_embedded_coulomb or unbounded_lr):
             return
         if not bool(normalize_pbc(pbc, cell, self.device).any().item()):
@@ -2843,7 +2843,8 @@ class AIMNet2Calculator:
         )
 
     def make_nbmat(self, data: dict[str, Tensor], *, streaming_coulomb: bool = False) -> dict[str, Tensor]:
-        self._reject_unsupported_periodic_lr(data.get("cell"), data.get("pbc"))
+        if data.get("cell") is not None:
+            AIMNet2Calculator._reject_unsupported_periodic_lr(self, data["cell"], data.get("pbc"))
         cell_batched, pbc, batch_idx = _build_short_range_nbmat(self, data)
         cell = data.get("cell")
         N = data["coord"].shape[0]
@@ -2871,7 +2872,9 @@ class AIMNet2Calculator:
         # one-shot AdaptiveNeighborList for that cutoff, and alias it into
         # both `nbmat_coulomb` and `nbmat_lr` so embedded modules that fall
         # back to the shared LR list continue to work.
-        has_ewald_pme = self.external_coulomb is not None or self._embedded_ewald_pme_accuracy is not None
+        has_ewald_pme = (
+            self.external_coulomb is not None or getattr(self, "_embedded_ewald_pme_accuracy", None) is not None
+        )
         if has_ewald_pme and self._coulomb_method in ("ewald", "pme") and cell is not None:
             from nvalchemiops.torch.interactions.electrostatics import (
                 estimate_ewald_parameters,
