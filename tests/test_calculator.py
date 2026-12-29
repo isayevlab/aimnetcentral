@@ -4157,3 +4157,96 @@ def test_metadata_only_embedded_coulomb_and_direct_make_nbmat_reject_pbc():
     calc_simple = AIMNet2Calculator(model, device="cpu", nb_threshold=0, needs_coulomb=False, needs_dispersion=False)
     with pytest.raises(ValueError, match="all-pairs LRCoulomb"):
         calc_simple.make_nbmat({"coord": coord, "numbers": numbers, "cell": cell})
+
+
+class _LegacyInfiniteLRModel(torch.nn.Module):
+    """Minimal TorchScriptable model mimicking a legacy .jpt with cutoff_lr = inf."""
+
+    cutoff: float
+    cutoff_lr: float
+
+    def __init__(self):
+        super().__init__()
+        self.cutoff = 5.0
+        self.cutoff_lr = float("inf")
+
+    def forward(self, data: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        coord = data["coord"]
+        energy = coord.sum() * 0.0
+        if coord.ndim == 3:
+            batch = coord.shape[0]
+            data["energy"] = torch.zeros(batch, dtype=coord.dtype, device=coord.device) + energy
+            data["charges"] = torch.zeros(coord.shape[:2], dtype=coord.dtype, device=coord.device)
+        else:
+            data["energy"] = torch.zeros(1, dtype=coord.dtype, device=coord.device) + energy
+            data["charges"] = torch.zeros(coord.shape[0], dtype=coord.dtype, device=coord.device)
+        return data
+
+
+def test_legacy_jpt_periodic_with_infinite_lr_cutoff_raises_value_error(tmp_path):
+    """Issue #190: legacy .jpt models with infinite embedded cutoff_lr must raise
+    ValueError under active periodic boundary conditions instead of hanging or segfaulting."""
+    jpt_path = tmp_path / "legacy_inf_lr.jpt"
+    torch.jit.script(_LegacyInfiniteLRModel()).save(str(jpt_path))
+
+    calc = AIMNet2Calculator.from_legacy_jit(str(jpt_path), device="cpu")
+    assert calc.lr is True
+    assert calc.cutoff_lr == float("inf")
+
+    coord = torch.tensor([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]], dtype=torch.float32)
+    numbers = torch.tensor([8, 1, 1], dtype=torch.long)
+    cell = 40.0 * torch.eye(3, dtype=torch.float32)
+
+    # Non-periodic evaluation works.
+    out_open = calc({"coord": coord, "numbers": numbers, "charge": 0.0})
+    assert torch.isfinite(out_open["energy"]).all()
+
+    # Cell with all-False PBC is non-periodic and remains allowed.
+    out_no_pbc = calc({
+        "coord": coord,
+        "numbers": numbers,
+        "charge": 0.0,
+        "cell": cell,
+        "pbc": torch.tensor([False, False, False]),
+    })
+    assert torch.isfinite(out_no_pbc["energy"]).all()
+
+    # All-padding structure short-circuits cleanly even with a periodic cell.
+    out_pad = calc({"coord": coord, "numbers": torch.zeros_like(numbers), "charge": 0.0, "cell": cell})
+    assert out_pad["energy"].item() == 0.0
+
+    # Active PBC (default pbc=None, partial slab pbc, or mixed batched pbc) must raise ValueError cleanly.
+    with pytest.raises(ValueError, match="infinite embedded long-range cutoff"):
+        calc({"coord": coord, "numbers": numbers, "charge": 0.0, "cell": cell})
+
+    with pytest.raises(ValueError, match="infinite embedded long-range cutoff"):
+        calc({
+            "coord": coord,
+            "numbers": numbers,
+            "charge": 0.0,
+            "cell": cell,
+            "pbc": torch.tensor([True, False, False]),
+        })
+
+    with pytest.raises(ValueError, match="infinite embedded long-range cutoff"):
+        calc({
+            "coord": coord.unsqueeze(0).expand(2, -1, -1).contiguous(),
+            "numbers": numbers.unsqueeze(0).expand(2, -1).contiguous(),
+            "charge": torch.zeros(2),
+            "cell": cell.unsqueeze(0).expand(2, -1, -1).contiguous(),
+            "pbc": torch.tensor([[False, False, False], [True, False, False]]),
+        })
+
+    # Calculator remains usable for open-boundary evaluation after raising.
+    out_after = calc({"coord": coord, "numbers": numbers, "charge": 0.0})
+    assert torch.isfinite(out_after["energy"]).all()
+
+    # Direct make_nbmat with active PBC must also fail closed.
+    calc._max_mol_size = int(numbers.shape[0])
+    with pytest.raises(ValueError, match="infinite embedded long-range cutoff"):
+        calc.make_nbmat({
+            "coord": coord,
+            "numbers": numbers,
+            "mol_idx": torch.zeros(numbers.shape[0], dtype=torch.long),
+            "cell": cell,
+        })
