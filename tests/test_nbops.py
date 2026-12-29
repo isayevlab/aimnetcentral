@@ -1304,6 +1304,7 @@ class TestFixedOrderReductions:
         assert torch.equal(out, torch.zeros(3, 2, device=device))
         assert nbops.fixed_order_gather(torch.ones(3, 2, device=device), data, "idx").shape == (0, 2)
 
+    @pytest.mark.skipif(_dynamo_disabled(), reason="torch.compile is disabled in this environment")
     def test_compiles_fullgraph_without_cache(self):
         """Under torch.compile the version counter is not traceable; the plan is rebuilt, not cached."""
         data = {"idx": torch.tensor([2, 0, 1, 0, 2])}
