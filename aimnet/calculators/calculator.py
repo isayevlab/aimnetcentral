@@ -13,10 +13,10 @@ from aimnet import nbops
 from aimnet.models.artifact_validation import uses_default_model_import_settings, validate_runtime_model_metadata
 from aimnet.models.base import load_legacy_jit
 from aimnet.models.utils import (
+    embedded_lrcoulomb_modules,
     has_d3ts,
     has_embedded_tabulated_dftd3,
     has_externalizable_dftd3,
-    has_lrcoulomb,
 )
 from aimnet.modules import DFTD3, LRCoulomb
 from aimnet.modules.lr import ExternalDerivativeTerms, _require_pme_capable_nvalchemiops
@@ -435,6 +435,14 @@ class AIMNet2Calculator:
             or self.external_dftd3 is not None
             or has_embedded_lr
         )
+        embedded_coulomb_method, embedded_coulomb_cutoff, embedded_ewald_pme_accuracy = self._embedded_coulomb_config()
+        has_confirmed_embedded_coulomb = bool(embedded_lrcoulomb_modules(self.model))
+        self._has_embedded_simple_coulomb = self.external_coulomb is None and embedded_coulomb_method == "simple"
+        self._has_embedded_dsf_coulomb = (
+            self.external_coulomb is None and has_confirmed_embedded_coulomb and embedded_coulomb_method == "dsf"
+        )
+        self._embedded_ewald_pme_accuracy = embedded_ewald_pme_accuracy if self.external_coulomb is None else None
+        embedded_disp_cutoff = self._embedded_dispersion_cutoff()
         # Set cutoff_lr based on model attribute or external modules
         if hasattr(self.model, "cutoff_lr"):
             self.cutoff_lr = getattr(self.model, "cutoff_lr", float("inf"))
@@ -444,8 +452,17 @@ class AIMNet2Calculator:
                 self.cutoff_lr = float("inf")
             else:
                 self.cutoff_lr = self._default_dsf_cutoff
+        elif embedded_coulomb_method in ("ewald", "pme"):
+            self.cutoff_lr = max(self._default_dsf_cutoff, embedded_disp_cutoff)
+        elif embedded_coulomb_cutoff is not None:
+            if math.isfinite(embedded_coulomb_cutoff) and (
+                self.external_dftd3 is not None or self._has_embedded_dispersion()
+            ):
+                self.cutoff_lr = max(embedded_coulomb_cutoff, embedded_disp_cutoff)
+            else:
+                self.cutoff_lr = embedded_coulomb_cutoff
         elif self.external_dftd3 is not None or self._has_embedded_dispersion():
-            self.cutoff_lr = self._default_dftd3_cutoff
+            self.cutoff_lr = embedded_disp_cutoff
         elif has_embedded_lr:
             # Embedded Coulomb and unknown legacy LR modules need all pairs;
             # do not silently apply the finite D3 cutoff.
@@ -468,7 +485,7 @@ class AIMNet2Calculator:
 
         # Track separate cutoffs for LR modules
         self._coulomb_cutoff: float | None = None
-        self._dftd3_cutoff: float = self._default_dftd3_cutoff
+        self._dftd3_cutoff: float = embedded_disp_cutoff
         if self.external_coulomb is not None:
             if self.external_coulomb.method == "simple":
                 self._coulomb_cutoff = float("inf")
@@ -476,8 +493,8 @@ class AIMNet2Calculator:
                 self._coulomb_cutoff = None  # Ewald/PME manage their own cutoff
             else:
                 self._coulomb_cutoff = self.external_coulomb.dsf_rc
-        elif self._has_embedded_coulomb():
-            self._coulomb_cutoff = float("inf")
+        elif embedded_coulomb_cutoff is not None:
+            self._coulomb_cutoff = embedded_coulomb_cutoff
         if self.external_dftd3 is not None:
             self._dftd3_cutoff = self.external_dftd3.smoothing_off
 
@@ -485,6 +502,7 @@ class AIMNet2Calculator:
         self._nblist_lr: AdaptiveNeighborList | None = None
         self._nblist_dftd3: AdaptiveNeighborList | None = None
         self._nblist_coulomb: AdaptiveNeighborList | None = None
+        self._lr_nblist_is_all_pairs: bool = False
         self._update_lr_nblists()
 
         # indicator if input was flattened
@@ -500,9 +518,8 @@ class AIMNet2Calculator:
         self._coulomb_method: str | None = None
         if self.external_coulomb is not None:
             self._coulomb_method = self.external_coulomb.method
-        elif self._has_embedded_coulomb():
-            # Legacy models have embedded Coulomb with "simple" method
-            self._coulomb_method = "simple"
+        elif embedded_coulomb_method is not None:
+            self._coulomb_method = embedded_coulomb_method
         # Bookkeeping for the per-evaluation simple->dsf PBC auto-switch:
         # prepare_input stores the pre-switch Coulomb state here and eval()
         # restores it in its finally block.
@@ -781,7 +798,13 @@ class AIMNet2Calculator:
         though no metadata flag says so.
         """
         model = self.model
-        return has_lrcoulomb(model) or has_d3ts(model) or has_externalizable_dftd3(model)
+        return (
+            bool(embedded_lrcoulomb_modules(model))
+            or has_d3ts(model)
+            or has_externalizable_dftd3(model)
+            or has_embedded_tabulated_dftd3(model)
+            or any(getattr(m, "original_name", None) == "DFTD3" for m in model.modules())
+        )
 
     def _has_embedded_dispersion(self) -> bool:
         """Check if model has embedded dispersion (not externalized).
@@ -802,7 +825,12 @@ class AIMNet2Calculator:
         # holding `outputs.d3bj`; believing the flag left cutoff_lr at inf, and
         # the naive neighbor list then tried to allocate a [125, 8.4e17] matrix
         # ("Storage size calculation overflowed") on the flattened path.
-        if has_d3ts(self.model) or has_externalizable_dftd3(self.model):
+        if (
+            has_d3ts(self.model)
+            or has_externalizable_dftd3(self.model)
+            or has_embedded_tabulated_dftd3(self.model)
+            or any(getattr(m, "original_name", None) == "DFTD3" for m in self.model.modules())
+        ):
             return True
 
         meta = self.metadata
@@ -820,20 +848,56 @@ class AIMNet2Calculator:
     def _has_embedded_coulomb(self) -> bool:
         """Check if model has embedded Coulomb (not externalized).
 
-        Uses model metadata when available, otherwise returns False (unknown).
+        Checks the module tree first so an ``LRCoulomb`` submodule under any
+        key is always recognized, then falls back to metadata flags.
 
         Returns
         -------
         bool
             True if model has embedded Coulomb module.
         """
+        if embedded_lrcoulomb_modules(self.model):
+            return True
         meta = self.metadata
         if meta is None:
-            # Pre-metadata artifact: fall back to module-tree inspection.
-            return has_lrcoulomb(self.model)
+            return False
         # If needs_coulomb=False and coulomb_mode is not "none", Coulomb is embedded
         # (legacy JIT models have full Coulomb embedded)
         return not meta.get("needs_coulomb", False) and meta.get("coulomb_mode", "none") != "none"
+
+    def _embedded_dispersion_cutoff(self) -> float:
+        """Return the required finite cutoff for embedded dispersion modules (at least ``_default_dftd3_cutoff``)."""
+        embedded_dftd3_cutoffs = [
+            float(getattr(m, "smoothing_off", 0.0))
+            for m in self.model.modules()
+            if isinstance(m, DFTD3) or getattr(m, "original_name", None) == "DFTD3"
+        ]
+        return max([self._default_dftd3_cutoff, *embedded_dftd3_cutoffs])
+
+    def _embedded_coulomb_config(self) -> tuple[str | None, float | None, float | None]:
+        """Return ``(method, cutoff, ewald_pme_accuracy)`` for embedded Coulomb modules, if present.
+
+        Distinguishes embedded ``LRCoulomb(method="simple")`` (all-pairs,
+        ``inf`` cutoff) from ``LRCoulomb(method="dsf")`` (finite ``dsf_rc``)
+        and ``LRCoulomb(method="ewald" | "pme")`` (``None`` cutoff, per-call
+        real-space neighbor list sized for the strictest ``ewald_accuracy``).
+        """
+        mods = embedded_lrcoulomb_modules(self.model)
+        if mods:
+            methods = [str(getattr(m, "method", "simple")) for m in mods]
+            unique_methods = set(methods)
+            if len(unique_methods) > 1:
+                raise ValueError(f"Mixed embedded LRCoulomb methods are not supported: {sorted(unique_methods)}")
+            method = methods[0]
+            if method not in ("dsf", "ewald", "pme"):
+                return "simple", float("inf"), None
+            if method == "dsf":
+                return "dsf", max(float(getattr(m, "dsf_rc", self._default_dsf_cutoff)) for m in mods), None
+            strictest_accuracy = min(float(getattr(mod, "ewald_accuracy", 1e-8)) for mod in mods)
+            return method, None, strictest_accuracy
+        if self._has_embedded_coulomb():
+            return "simple", float("inf"), None
+        return None, None, None
 
     def _should_use_separate_nblist(self, cutoff1: float, cutoff2: float) -> bool:
         """Check if two cutoffs differ enough to warrant separate neighbor lists.
@@ -865,6 +929,7 @@ class AIMNet2Calculator:
         differ by more than 20%. Otherwise, uses a single shared neighbor list.
         Ewald uses its own internal neighbor list and ignores cutoffs.
         """
+        self._lr_nblist_is_all_pairs = False
         if not self.lr:
             self._nblist_lr = None
             self._nblist_dftd3 = None
@@ -881,7 +946,9 @@ class AIMNet2Calculator:
             # ("unknown legacy LR modules need all pairs"); mirror it here.
             # Leaving every LR list None makes any flattened (mode-1)
             # evaluation KeyError on nbmat_lr inside the embedded module.
-            cutoff = self.cutoff_lr if self.cutoff_lr is not None and math.isfinite(self.cutoff_lr) else 1e6
+            finite = self.cutoff_lr is not None and math.isfinite(self.cutoff_lr)
+            cutoff = self.cutoff_lr if finite else 1e6
+            self._lr_nblist_is_all_pairs = not finite
             self._nblist_lr = AdaptiveNeighborList(cutoff=cutoff)
             self._nblist_dftd3 = None
             self._nblist_coulomb = None
@@ -891,7 +958,10 @@ class AIMNet2Calculator:
         dftd3_cutoff = self._dftd3_cutoff if has_dftd3 else 0.0
         coulomb_cutoff = self._coulomb_cutoff if has_coulomb and self._coulomb_cutoff is not None else 0.0
 
-        # Check if we need separate neighbor lists (both finite and differ by >20%)
+        # Check if we need separate neighbor lists (both finite and differ by >20%).
+        # When both DSF Coulomb and dispersion are embedded and dispersion has the larger
+        # cutoff, keep a single shared list so legacy embedded D3TS reading `nbmat_lr`
+        # does not lose pairs beyond `coulomb_cutoff`.
         if (
             has_dftd3
             and has_coulomb
@@ -899,6 +969,9 @@ class AIMNet2Calculator:
             and math.isfinite(coulomb_cutoff)
             and coulomb_cutoff > 0
             and self._should_use_separate_nblist(dftd3_cutoff, coulomb_cutoff)
+            and not (
+                self._has_embedded_dsf_coulomb and self._has_embedded_dispersion() and dftd3_cutoff > coulomb_cutoff
+            )
         ):
             # Use separate neighbor lists
             self._nblist_dftd3 = AdaptiveNeighborList(cutoff=dftd3_cutoff)
@@ -913,6 +986,7 @@ class AIMNet2Calculator:
         if has_coulomb:
             if coulomb_cutoff == float("inf"):
                 # Simple Coulomb needs all pairs
+                self._lr_nblist_is_all_pairs = True
                 self._nblist_lr = AdaptiveNeighborList(cutoff=1e6)
                 self._nblist_dftd3 = None
                 self._nblist_coulomb = None
@@ -1854,7 +1928,12 @@ class AIMNet2Calculator:
         data = self.mol_flatten(data, hessian=hessian)
         if not features_only and caller_had_nbmat and data["nbmat"].ndim == 2 and data["coord"].ndim == 2:
             self._validate_mode1_rows(raw_data["numbers"], data)
-        if not features_only and data.get("cell") is not None and self._coulomb_method == "simple":
+        if (
+            not features_only
+            and data.get("cell") is not None
+            and self._coulomb_method == "simple"
+            and not self._has_embedded_simple_coulomb
+        ):
             warnings.warn(
                 "Switching to DSF Coulomb for PBC for this evaluation; "
                 "call set_lrcoulomb_method() to select a periodic method persistently.",
@@ -1873,19 +1952,36 @@ class AIMNet2Calculator:
             else:
                 self.set_lrcoulomb_method("dsf")
             self._pbc_coulomb_restore = prev_coulomb_state
-        if not features_only and self._coulomb_method in ("ewald", "pme") and data.get("cell") is None:
+        if (
+            not features_only
+            and not self._packed_empty
+            and self._coulomb_method in ("ewald", "pme")
+            and data.get("cell") is None
+        ):
             raise ValueError(
                 f"Coulomb method '{self._coulomb_method}' requires a periodic 'cell' "
                 "in the input data. Provide a (3,3) or (B,3,3) cell tensor, or switch "
                 "to a non-periodic method via set_lrcoulomb_method('simple' | 'dsf')."
             )
+        if (
+            not features_only
+            and not self._packed_empty
+            and self._embedded_ewald_pme_accuracy is not None
+            and self._coulomb_method in ("ewald", "pme")
+            and data.get("cell") is not None
+            and not bool(normalize_pbc(data.get("pbc"), data["cell"], self.device).all().item())
+        ):
+            raise ValueError(
+                f"Embedded Coulomb method '{self._coulomb_method}' requires full 3D periodic "
+                "boundary conditions (all pbc flags True)."
+            )
+        if not features_only and not self._packed_empty:
+            self._reject_unsupported_periodic_lr(data.get("cell"), data.get("pbc"))
         # Nothing to build when the whole input is padding; the caller returns zeros.
         if data["coord"].ndim == 2 and not self._packed_empty:
             self._warn_deterministic_packed()
             # Skip neighbor list calculation if already provided
             if "nbmat" not in data:
-                if not features_only:
-                    self._reject_periodic_infinite_lr_cutoff(data.get("cell"), data.get("pbc"))
                 streaming = "_inference_atoms_per_system" in data and self._can_use_inference_kernels(
                     data, hessian=hessian
                 )
@@ -2233,6 +2329,7 @@ class AIMNet2Calculator:
             "_coulomb_method",
             "_coulomb_cutoff",
             "cutoff_lr",
+            "_lr_nblist_is_all_pairs",
             "_nblist_lr",
             "_nblist_dftd3",
             "_nblist_coulomb",
@@ -2724,19 +2821,30 @@ class AIMNet2Calculator:
                     data[k] = v.view(batch, -1, *v.shape[1:])
         return data
 
-    def _reject_periodic_infinite_lr_cutoff(self, cell: Tensor | None, pbc: Tensor | None) -> None:
-        if cell is None or not self.lr or self.cutoff_lr is None or math.isfinite(self.cutoff_lr):
+    def _reject_unsupported_periodic_lr(self, cell: Tensor | None, pbc: Any) -> None:
+        """Reject active PBC when the calculator relies on an embedded all-pairs or unbounded LR list."""
+        if cell is None:
             return
-        resolved_pbc = normalize_pbc(pbc, cell, self.device)
-        if bool(resolved_pbc.any().item()):
-            raise ValueError(
-                "Periodic boundary conditions are not supported for models with an infinite "
-                "embedded long-range cutoff (such as legacy TorchScript .jpt models). "
-                "Use a v2 .pt model with externalized periodic Coulomb ('dsf', 'ewald', or 'pme'), "
-                "or disable pbc."
-            )
+        unsupported_embedded_coulomb = getattr(self, "_has_embedded_simple_coulomb", False) or (
+            getattr(self, "_has_embedded_dsf_coulomb", False)
+            and self._coulomb_cutoff is not None
+            and not math.isfinite(self._coulomb_cutoff)
+        )
+        unbounded_lr = getattr(self, "_lr_nblist_is_all_pairs", False) and self.external_coulomb is None
+        if not (unsupported_embedded_coulomb or unbounded_lr):
+            return
+        if not bool(normalize_pbc(pbc, cell, self.device).any().item()):
+            return
+        raise ValueError(
+            "Periodic boundary conditions are not supported for models with an embedded "
+            "all-pairs LRCoulomb(method='simple') module or an infinite embedded long-range cutoff. "
+            "Use an externalized periodic Coulomb method ('dsf', 'ewald', or 'pme'), "
+            "embed LRCoulomb(method='ewald' | 'pme') for full 3D PBC, or disable pbc."
+        )
 
     def make_nbmat(self, data: dict[str, Tensor], *, streaming_coulomb: bool = False) -> dict[str, Tensor]:
+        if data.get("cell") is not None:
+            AIMNet2Calculator._reject_unsupported_periodic_lr(self, data["cell"], data.get("pbc"))
         cell_batched, pbc, batch_idx = _build_short_range_nbmat(self, data)
         cell = data.get("cell")
         N = data["coord"].shape[0]
@@ -2764,13 +2872,19 @@ class AIMNet2Calculator:
         # one-shot AdaptiveNeighborList for that cutoff, and alias it into
         # both `nbmat_coulomb` and `nbmat_lr` so embedded modules that fall
         # back to the shared LR list continue to work.
-        if self.external_coulomb is not None and self._coulomb_method in ("ewald", "pme") and cell is not None:
+        has_ewald_pme = (
+            self.external_coulomb is not None or getattr(self, "_embedded_ewald_pme_accuracy", None) is not None
+        )
+        if has_ewald_pme and self._coulomb_method in ("ewald", "pme") and cell is not None:
             from nvalchemiops.torch.interactions.electrostatics import (
                 estimate_ewald_parameters,
                 estimate_pme_parameters,
             )
 
-            accuracy = float(self.external_coulomb.ewald_accuracy)
+            if self.external_coulomb is not None:
+                accuracy = float(getattr(self.external_coulomb, "ewald_accuracy", 1e-8))
+            else:
+                accuracy = float(self._embedded_ewald_pme_accuracy)  # type: ignore[arg-type]
             with torch.no_grad():
                 if self._coulomb_method == "ewald":
                     params = estimate_ewald_parameters(
@@ -2817,6 +2931,10 @@ class AIMNet2Calculator:
                 data["nbmat_dftd3"] = nbmat_dftd3
                 if shifts_dftd3 is not None:
                     data["shifts_dftd3"] = shifts_dftd3
+                if self._embedded_ewald_pme_accuracy is not None and self._dftd3_cutoff > rs_cut:
+                    data["nbmat_lr"] = nbmat_dftd3
+                    if shifts_dftd3 is not None:
+                        data["shifts_lr"] = shifts_dftd3
             elif self._nblist_lr is not None:
                 # Shared LR path active for DFTD3 only (since coulomb_cutoff is None).
                 nbmat_dftd3, _, shifts_dftd3 = self._nblist_lr(
@@ -2830,10 +2948,13 @@ class AIMNet2Calculator:
                 data["nbmat_dftd3"] = nbmat_dftd3
                 if shifts_dftd3 is not None:
                     data["shifts_dftd3"] = shifts_dftd3
+                if self._embedded_ewald_pme_accuracy is not None and self._dftd3_cutoff > rs_cut:
+                    data["nbmat_lr"] = nbmat_dftd3
+                    if shifts_dftd3 is not None:
+                        data["shifts_lr"] = shifts_dftd3
             return data
 
         # Unified neighbor list when LR module cutoffs are similar
-        self._reject_periodic_infinite_lr_cutoff(cell, pbc)
         if self._nblist_lr is not None:
             if self._coulomb_cutoff == float("inf"):
                 # Every atom pairs with its own molecule only, so the largest one bounds the row.

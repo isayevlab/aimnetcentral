@@ -1336,7 +1336,7 @@ def _method_then_cutoff(calc, method=None):
 @pytest.mark.parametrize(
     ("make", "method", "change"),
     [
-        *((_calc_with_embedded_coulomb, method, _method_then_cutoff) for method in ("simple", "dsf")),
+        *((lambda seed: _calc(seed, needs_coulomb=False), method, _method_then_cutoff) for method in ("simple", "dsf")),
         *(
             (lambda seed: _calc(seed, needs_coulomb=False), method, AIMNet2Calculator.set_lrcoulomb_method)
             for method in ("ewald", "pme")
@@ -1358,6 +1358,14 @@ def test_coulomb_method_without_external_coulomb_must_match(make, method, change
         AIMNet2EnsembleCalculator(calcs)
     ensemble.set_lrcoulomb_method("simple")
     assert ensemble(_single(0))["energy_std"].item() == 0
+
+
+def test_embedded_coulomb_setter_warns_and_keeps_embedded_method():
+    calc = _calc_with_embedded_coulomb(1)
+    assert calc._coulomb_method == "simple"
+    with pytest.warns(UserWarning, match="embedded Coulomb module"):
+        calc.set_lrcoulomb_method("dsf")
+    assert calc._coulomb_method == "simple"
 
 
 def test_embedded_settings_of_torchscript_modules_must_match():
