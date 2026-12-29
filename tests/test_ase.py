@@ -685,3 +685,159 @@ def test_aimnet2ase_propagates_validate_species(monkeypatch):
     calc2 = AIMNet2ASE("aimnet2", validate_species=False)
     atoms.calc = calc2
     _ = atoms.get_potential_energy()
+
+
+@pytest.mark.ase
+def test_aimnet2ase_set_charge_invalidates_cached_results():
+    """Calling AIMNet2ASE.set_charge() must clear cached results so subsequent
+    property queries recalculate with the new charge (issue #191)."""
+    ase = pytest.importorskip("ase", reason="ASE not installed")
+
+    from aimnet.calculators import AIMNet2ASE, AIMNet2Calculator
+
+    atoms = ase.Atoms("OH2", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]])
+    atoms.calc = AIMNet2ASE(AIMNet2Calculator("aimnet2", device="cpu"))
+
+    e0 = atoms.get_potential_energy()
+    f0 = atoms.get_forces().copy()
+
+    atoms.calc.set_charge(1)
+    assert atoms.calc.results == {}
+    e1 = atoms.get_potential_energy()
+    f1 = atoms.get_forces().copy()
+
+    atoms.calc.reset()
+    e1_fresh = atoms.get_potential_energy()
+    f1_fresh = atoms.get_forces().copy()
+
+    assert not np.isclose(e1, e0, atol=1e-2)
+    assert np.isclose(e1, e1_fresh, atol=1e-6)
+    np.testing.assert_allclose(f1, f1_fresh, atol=1e-6)
+    assert not np.allclose(f1, f0, atol=1e-3)
+
+
+@pytest.mark.ase
+def test_aimnet2ase_set_mult_and_charge_invalidate_cached_results():
+    """Calling AIMNet2ASE.set_mult() or set_charge() must clear cached results so
+    subsequent property queries (including get_spin_charges()) recalculate (issue #191)."""
+    ase = pytest.importorskip("ase", reason="ASE not installed")
+    import torch
+
+    from aimnet.calculators.aimnet2ase import AIMNet2ASE
+
+    class _DummyNSECalc:
+        def __init__(self):
+            self.device = torch.device("cpu")
+            self.is_nse = True
+            self.keys_in = {"coord": torch.float32}
+            self.implemented_species = [1, 8]
+            self.calls = []
+
+        def __call__(self, data, forces=False, stress=False, hessian=False, validate_species=True):
+            charge = float(data["charge"].item())
+            mult = float(data["mult"].item())
+            self.calls.append((charge, mult))
+            numbers = data["numbers"]
+            batched = numbers.ndim == 2
+            n = int(numbers.shape[-1])
+            energy = torch.tensor(-10.0 * mult - charge, dtype=torch.float32)
+            charges = torch.full((1, n) if batched else (n,), charge / n, dtype=torch.float32)
+            spin_charges = torch.full((1, n) if batched else (n,), (mult - 1.0) / n, dtype=torch.float32)
+            out = {
+                "energy": energy.unsqueeze(0) if batched else energy,
+                "charges": charges,
+                "spin_charges": spin_charges,
+            }
+            if forces:
+                out["forces"] = torch.full((1, n, 3) if batched else (n, 3), mult, dtype=torch.float32)
+            return out
+
+    dummy = _DummyNSECalc()
+    atoms = ase.Atoms("OH2", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]])
+    atoms.calc = AIMNet2ASE(dummy, charge=0, mult=1)
+
+    e_singlet = atoms.get_potential_energy()
+    assert np.isclose(e_singlet, -10.0)
+    assert len(dummy.calls) == 1
+
+    # Querying get_spin_charges() right after set_mult() must recalculate
+    # instead of raising or returning stale values.
+    atoms.calc.set_mult(3)
+    assert atoms.calc.results == {}
+    spin_triplet = atoms.calc.get_spin_charges()
+    np.testing.assert_allclose(spin_triplet, np.full(3, 2.0 / 3.0), atol=1e-6)
+    e_triplet = atoms.get_potential_energy()
+    assert np.isclose(e_triplet, -30.0)
+    assert len(dummy.calls) == 2
+    assert dummy.calls[-1] == (0.0, 3.0)
+
+    atoms.calc.set_charge(1)
+    assert atoms.calc.results == {}
+    e_cation_triplet = atoms.get_potential_energy()
+    assert np.isclose(e_cation_triplet, -31.0)
+    np.testing.assert_allclose(atoms.get_charges(), np.full(3, 1.0 / 3.0), atol=1e-6)
+    assert len(dummy.calls) == 3
+    assert dummy.calls[-1] == (1.0, 3.0)
+
+
+@pytest.mark.ase
+def test_aimnet2ase_get_spin_charges_unattached_and_recalculates_on_move():
+    """get_spin_charges() guards unattached calculators, computes on first call,
+    recalculates when atoms move, and returns a copy (issue #191)."""
+    ase = pytest.importorskip("ase", reason="ASE not installed")
+    import torch
+    from ase.calculators.calculator import PropertyNotImplementedError
+
+    from aimnet.calculators.aimnet2ase import AIMNet2ASE
+
+    class _PositionDependentNSECalc:
+        def __init__(self):
+            self.device = torch.device("cpu")
+            self.is_nse = True
+            self.keys_in = {"coord": torch.float32}
+            self.implemented_species = [1, 8]
+            self.calls = 0
+
+        def __call__(self, data, forces=False, stress=False, hessian=False, validate_species=True):
+            self.calls += 1
+            coord = data["coord"]
+            batched = coord.ndim == 3
+            n = int(coord.shape[-2])
+            x_shift = coord[..., :, 0]
+            energy = torch.tensor(-1.0, dtype=torch.float32)
+            charges = torch.zeros((1, n) if batched else (n,), dtype=torch.float32)
+            spin_charges = x_shift.clone().to(torch.float32)
+            out = {
+                "energy": energy.unsqueeze(0) if batched else energy,
+                "charges": charges,
+                "spin_charges": spin_charges,
+            }
+            if forces:
+                out["forces"] = torch.zeros_like(coord, dtype=torch.float32)
+            return out
+
+    atoms = ase.Atoms("OH2", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]])
+
+    # Unattached calculator with no explicit atoms raises PropertyNotImplementedError.
+    unattached = AIMNet2ASE(_PositionDependentNSECalc(), mult=3)
+    with pytest.raises(PropertyNotImplementedError, match="attached Atoms"):
+        unattached.get_spin_charges()
+
+    # Passing atoms explicitly calculates and returns a defensive copy.
+    sc_explicit = unattached.get_spin_charges(atoms)
+    np.testing.assert_allclose(sc_explicit, [0.0, 0.96, -0.24], atol=1e-6)
+    sc_explicit[0] = 99.0
+    assert unattached.results["spin_charges"][0] == pytest.approx(0.0)
+
+    # Attached calculator computes immediately without a prior get_potential_energy() call
+    # and recalculates when atoms move.
+    dummy = _PositionDependentNSECalc()
+    atoms.calc = AIMNet2ASE(dummy, mult=3)
+    sc0 = atoms.calc.get_spin_charges()
+    np.testing.assert_allclose(sc0, [0.0, 0.96, -0.24], atol=1e-6)
+    assert dummy.calls == 1
+
+    atoms.positions[0, 0] = 0.5
+    sc1 = atoms.calc.get_spin_charges(atoms)
+    np.testing.assert_allclose(sc1, [0.5, 0.96, -0.24], atol=1e-6)
+    assert dummy.calls == 2

@@ -145,11 +145,13 @@ class AIMNet2ASE(Calculator):
     def set_charge(self, charge):
         self.charge = charge
         self._t_charge = None
+        self.results = {}
         self.update_tensors()
 
     def set_mult(self, mult):
         self.mult = mult
         self._t_mult = None
+        self.results = {}
         self.update_tensors()
 
     def _update_charge_spin_from_info(self, atoms=None):
@@ -208,9 +210,13 @@ class AIMNet2ASE(Calculator):
         return Properties(results)
 
     def get_spin_charges(self, atoms=None):
-        if "spin_charges" not in self.results:
+        if not self.base_calc.is_nse:
             raise PropertyNotImplementedError("spin_charges is not available. Use an NSE model (e.g. 'aimnet2nse').")
-        return self.results["spin_charges"]
+        if atoms is None and getattr(self, "atoms", None) is None:
+            raise PropertyNotImplementedError(
+                "get_spin_charges() requires an attached Atoms object or an explicit argument."
+            )
+        return self.get_property("spin_charges", atoms)
 
     def get_hessian(self, atoms=None):
         """Return Cartesian Hessian as a (3N, 3N) ndarray in eV/Å^2.
