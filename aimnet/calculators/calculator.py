@@ -1392,27 +1392,6 @@ class AIMNet2Calculator:
         if hit:
             raise ValueError("The cell must be finite; got NaN or infinity")
 
-    def _reject_embedded_tabulated_dftd3(self, quantity: str) -> None:
-        """Refuse a derivative an embedded tabulated DFT-D3 module cannot contribute to.
-
-        Its energy reaches autograd through a first-order-only ``autograd.Function``:
-        the backward multiplies a saved, graph-free force tensor, so the second
-        derivative is structurally zero, and it returns no gradient for ``cell``,
-        so the periodic image term never contributes. Measured on a test crystal,
-        that costs the whole dispersion curvature and about 95% of the dispersion
-        virial, with nothing raised. Energy and forces are correct, so only the
-        affected quantities are refused.
-        """
-        if not self._embedded_tabulated_dftd3:
-            return
-        raise NotImplementedError(
-            f"{quantity} is not available for a model carrying a tabulated DFT-D3 module inside its own "
-            "module tree: that module contributes no second derivative and no cell gradient, so the result "
-            "would silently omit dispersion. Load the model so the calculator owns dispersion externally "
-            "(needs_dispersion=True), or use D3TS, which differentiates correctly. Energy and forces are "
-            "unaffected."
-        )
-
     def eval(
         self, data: dict[str, Any], forces=False, stress=False, hessian=False, *, validate_species: bool = True
     ) -> dict[str, Any]:
@@ -1469,11 +1448,6 @@ class AIMNet2Calculator:
             self._validate_species_and_charge(data)
         # Warn once if the caller requests an open-shell `mult` this model ignores.
         self._maybe_warn_mult_ignored(data)
-        if hessian:
-            self._reject_embedded_tabulated_dftd3("A Hessian")
-        if stress:
-            self._reject_embedded_tabulated_dftd3("A stress")
-
         if hessian:
             subsystems = self._split_hessian_batch(data)
             if subsystems is not None:
@@ -3047,7 +3021,8 @@ class AIMNet2Calculator:
 
     def set_grad_tensors(self, data: dict[str, Tensor], forces=False, stress=False, hessian=False) -> dict[str, Tensor]:
         data, self._saved_for_grad, _ = derivatives.set_grad_tensors(
-            data, forces=forces, stress=stress, hessian=hessian
+            data, forces=forces, stress=stress, hessian=hessian,
+            dftd3_differentiable=getattr(self, "_embedded_tabulated_dftd3", False),
         )
         return data
 
@@ -3171,7 +3146,6 @@ class AIMNet2Calculator:
                 self._validate_species_and_charge(data)
             # Warn once if the caller requests an open-shell `mult` this model ignores.
             self._maybe_warn_mult_ignored(data)
-            self._reject_embedded_tabulated_dftd3("A Hessian-vector product")
             coord_in = torch.as_tensor(data["coord"])
             if coord_in.ndim == 3 and coord_in.shape[0] > 1:
                 raise NotImplementedError("hessian_vector_product supports a single structure only (got 3D batch).")

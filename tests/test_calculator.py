@@ -2817,6 +2817,7 @@ def _embedded_dftd3_calculator(dispersion):
     class EmbeddedDispersionModel(nn.Module):
         def __init__(self):
             super().__init__()
+            self.cutoff = 5.0
             self.outputs = nn.ModuleDict({"d3bj": dispersion})
             self._metadata = {
                 "cutoff": 5.0,
@@ -2827,26 +2828,109 @@ def _embedded_dftd3_calculator(dispersion):
                 "implemented_species": [1, 6, 7, 8],
             }
 
+        def forward(self, data: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+            from aimnet import nbops
+
+            data = nbops.set_nb_mode(data)
+            data = nbops.calc_masks(data)
+            return self.outputs["d3bj"](data)
+
     AIMNet2Calculator._constructed_families.clear()
     return AIMNet2Calculator(EmbeddedDispersionModel(), device="cpu")
 
 
-def test_embedded_tabulated_dftd3_refuses_second_derivatives_and_stress():
-    """An embedded tabulated DFT-D3 contributes no curvature and no cell gradient.
+def test_embedded_tabulated_dftd3_detected_but_allowed():
+    """Embedded tabulated DFT-D3 works end-to-end for hessian, stress, and HVP.
 
-    Its energy reaches autograd through a first-order-only ``autograd.Function``,
-    so a Hessian silently loses the dispersion block entirely and a periodic
-    stress loses most of the dispersion virial. Refuse rather than return a
-    number that is wrong with nothing raised.
+    The differentiable torch path is used automatically via the
+    ``_dftd3_differentiable`` data-dict signal when hessian or stress is
+    requested, so the second derivative and cell gradient are exact.
     """
-    calc = _embedded_dftd3_calculator(DFTD3(s8=0.3908, a1=0.5660, a2=3.1280))
+    dispersion = DFTD3(s8=0.3908, a1=0.5660, a2=3.1280, cutoff=8.0)
+    calc = _embedded_dftd3_calculator(dispersion)
     assert calc._embedded_tabulated_dftd3 is True
-    data = {"coord": torch.zeros(1, 3, 3), "numbers": torch.tensor([[8, 1, 1]]), "charge": torch.zeros(1)}
-    for kwargs in ({"hessian": True}, {"stress": True}):
-        with pytest.raises(NotImplementedError, match="tabulated DFT-D3"):
-            calc.eval(dict(data), validate_species=False, **kwargs)
-    with pytest.raises(NotImplementedError, match="tabulated DFT-D3"):
-        calc.hessian_vector_product(dict(data), torch.ones(1, 3, 3), validate_species=False)
+
+    # The marker must be a Tensor (dict[str, Tensor] contract), not a Python bool.
+    data = {
+        "coord": torch.tensor([[0.0, 0.0, 0.0], [1.65, 0.10, 0.0], [-0.24, 1.45, 0.20]]),
+        "numbers": torch.tensor([6, 8, 1]),
+        "charge": 0.0,
+    }
+    out = calc.set_grad_tensors(dict(data), hessian=True)
+    assert "_dftd3_differentiable" in out
+    assert isinstance(out["_dftd3_differentiable"], torch.Tensor)
+
+    # End-to-end eval(hessian=True): finite, non-zero dispersion Hessian.
+    res_hess = calc.eval(dict(data), hessian=True)
+    hess = res_hess["hessian"]
+    assert torch.isfinite(hess).all()
+    assert hess.abs().sum() > 0
+
+    # End-to-end hessian_vector_product matches dense H @ v.
+    vec = torch.tensor([[1.0, -0.5, 0.25], [-0.3, 0.7, -0.1], [0.2, 0.4, -0.6]])
+    hvp = calc.hessian_vector_product(dict(data), vec)
+    expected_hvp = (hess.reshape(9, 9) @ vec.reshape(9)).reshape(3, 3)
+    torch.testing.assert_close(hvp, expected_hvp, rtol=1e-4, atol=1e-4)
+
+    # End-to-end eval(stress=True, forces=False) on a periodic box: finite, non-zero stress.
+    pbc_data = {
+        "coord": torch.tensor([[0.0, 0.0, 0.0], [1.65, 0.10, 0.0], [2.50, 2.50, 2.50]]),
+        "numbers": torch.tensor([6, 8, 6]),
+        "charge": 0.0,
+        "cell": torch.eye(3) * 5.0,
+    }
+    res_stress = calc.eval(pbc_data, forces=False, stress=True)
+    assert "stress" in res_stress
+    assert torch.isfinite(res_stress["stress"]).all()
+    assert res_stress["stress"].abs().sum() > 0
+
+
+def test_torchscript_model_no_dftd3_marker():
+    """TorchScript (.jpt) models must never get the _dftd3_differentiable marker.
+
+    Regression test: the marker was previously a Python bool injected
+    unconditionally, crashing TorchScript models whose forward expects
+    Dict[str, Tensor].
+    """
+
+    class _ScriptedDictModel(torch.nn.Module):
+        cutoff: float
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.cutoff = 5.0
+
+        def forward(self, data: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+            coord = data["coord"]
+            cell_term = data["cell"].pow(2).sum() * 1e-3 if "cell" in data else coord.new_zeros(())
+            energy = coord.pow(2).sum() * 1e-2 + cell_term
+            batch = coord.shape[0] if coord.ndim == 3 else 1
+            data["energy"] = energy.expand(batch)
+            data["charges"] = torch.zeros(coord.shape[:-1], dtype=coord.dtype, device=coord.device)
+            return data
+
+    scripted = torch.jit.script(_ScriptedDictModel())
+    calc = AIMNet2Calculator(scripted, device="cpu")
+    assert isinstance(calc.model, torch.jit.ScriptModule)
+    assert calc._embedded_tabulated_dftd3 is False
+
+    data = {
+        "coord": torch.tensor([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]]),
+        "numbers": torch.tensor([8, 1, 1]),
+        "charge": 0.0,
+    }
+    out = calc.set_grad_tensors(dict(data), hessian=True)
+    assert "_dftd3_differentiable" not in out
+
+    # End-to-end eval(hessian=True) and eval(stress=True) succeed on the ScriptModule.
+    res_hess = calc.eval(dict(data), hessian=True)
+    assert torch.isfinite(res_hess["hessian"]).all()
+
+    data_cell = {**data, "cell": torch.eye(3) * 8.0}
+    out_stress = calc.set_grad_tensors(dict(data_cell), stress=True)
+    assert "_dftd3_differentiable" not in out_stress
+    res_stress = calc.eval(dict(data_cell), forces=False, stress=True)
+    assert torch.isfinite(res_stress["stress"]).all()
 
 
 def test_embedded_d3ts_does_not_trip_the_dftd3_guard():

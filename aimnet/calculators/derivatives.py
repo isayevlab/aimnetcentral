@@ -49,6 +49,7 @@ def set_grad_tensors(
     forces: bool = False,
     stress: bool = False,
     hessian: bool = False,
+    dftd3_differentiable: bool = False,
 ) -> tuple[dict[str, Tensor], dict[str, Tensor], dict[str, Tensor] | None]:
     """Mark gradient inputs and (for stress) apply the strain scaling.
 
@@ -65,6 +66,8 @@ def set_grad_tensors(
     if forces or hessian:
         data["coord"].requires_grad_(True)
         saved_for_grad["coord"] = data["coord"]
+    if dftd3_differentiable and (hessian or stress):
+        data["_dftd3_differentiable"] = torch.empty(0, dtype=torch.bool, device=data["coord"].device)
     if stress:
         assert "cell" in data and data["cell"] is not None, "Stress calculation requires cell"
         coord_unstrained = data["coord"]

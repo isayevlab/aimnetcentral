@@ -1455,7 +1455,13 @@ class DFTD3(nn.Module):
         switch = 1.0 - (10.0 * t3 - 15.0 * t4 + 6.0 * t5)
         return torch.where(d_ij_bohr <= r_on, torch.ones_like(switch), switch)
 
-    def _calc_torch_coord_num(self, data: dict[str, Tensor], suffix: str, d_ij_bohr: Tensor) -> Tensor:
+    def _calc_torch_coord_num(
+        self,
+        data: dict[str, Tensor],
+        suffix: str,
+        d_ij_bohr: Tensor,
+        pair_mask: Tensor | None = None,
+    ) -> Tensor:
         """Coordination numbers matching nvalchemiops DFT-D3."""
         numbers = data["numbers"].to(torch.long)
         numbers_i, numbers_j = nbops.get_ij(numbers, data, suffix=suffix)
@@ -1463,6 +1469,8 @@ class DFTD3(nn.Module):
         rcov_j = self.rcov[numbers_j]
         cn_ij = torch.sigmoid(16.0 * ((rcov_i + rcov_j) / d_ij_bohr.clamp_min(1.0e-12) - 1.0))
         cn_ij = nbops.mask_ij_(cn_ij, data, 0.0, inplace=False, suffix=suffix)
+        if pair_mask is not None:
+            cn_ij = cn_ij.masked_fill(~pair_mask, 0.0)
         return cn_ij.sum(-1)
 
     def _calc_torch_c6ij(self, data: dict[str, Tensor], suffix: str, cn: Tensor) -> Tensor:
@@ -1487,14 +1495,19 @@ class DFTD3(nn.Module):
         return torch.where(weight_sum > 1.0e-12, c6_sum / weight_sum.clamp_min(1.0e-12), torch.zeros_like(weight_sum))
 
     def _compute_energy_torch(self, data: dict[str, Tensor]) -> Tensor:
-        """Differentiable DFT-D3 energy used only when true Hessians are requested."""
+        """Differentiable DFT-D3 energy used for Hessians and embedded strain."""
         suffix = nbops.resolve_suffix(data, ["_dftd3", "_lr"])
         distance_data = data
         shifts_key = f"shifts{suffix}"
         if shifts_key in data and not data[shifts_key].is_floating_point():
             distance_data = {**data, shifts_key: data[shifts_key].to(dtype=data["coord"].dtype)}
-        d_ij_bohr = ops.calc_distances(distance_data, suffix=suffix)[0].clamp_min(1.0e-12) * constants.Bohr_inv
-        cn = self._calc_torch_coord_num(distance_data, suffix, d_ij_bohr)
+        d_ij_ang = ops.calc_distances(distance_data, suffix=suffix)[0]
+        d_ij_bohr = d_ij_ang.clamp_min(1.0e-12) * constants.Bohr_inv
+        pair_mask: Tensor | None = None
+        if nbops.get_nb_mode(distance_data) == 0:
+            cutoff = float(self.smoothing_off)
+            pair_mask = d_ij_ang.pow(2) < cutoff * cutoff
+        cn = self._calc_torch_coord_num(distance_data, suffix, d_ij_bohr, pair_mask=pair_mask)
         c6ij = self._calc_torch_c6ij(distance_data, suffix, cn)
 
         numbers = distance_data["numbers"].to(torch.long)
@@ -1517,6 +1530,8 @@ class DFTD3(nn.Module):
         switch = self._s5_switch_torch(d_ij_bohr)
         e_ij = -c6ij * damping * switch
         e_ij = nbops.mask_ij_(e_ij, distance_data, 0.0, inplace=False, suffix=suffix)
+        if pair_mask is not None:
+            e_ij = e_ij.masked_fill(~pair_mask, 0.0)
         return constants.half_Hartree * nbops.mol_sum(e_ij.sum(-1), distance_data)
 
     def forward(
@@ -1545,8 +1560,9 @@ class DFTD3(nn.Module):
         ``dE/dscaling`` in :class:`tests.test_dftd3.TestDFTD3ForwardTerms`.
         """
         derivative_terms = compute_forces or compute_virial
-        if hessian:
-            if derivative_terms:
+        differentiable = "_dftd3_differentiable" in data
+        if hessian or (not derivative_terms and differentiable):
+            if hessian and derivative_terms:
                 raise ValueError("hessian=True uses differentiable DFTD3 energy; do not request explicit terms")
             energy_ev = self._compute_energy_torch(data).double()
             if self.key_out in data:
