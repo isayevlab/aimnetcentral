@@ -638,6 +638,146 @@ def resolve_suffix(data: dict[str, Tensor], suffixes: list[str]) -> str:
     raise KeyError(f"No neighbor matrix found for any suffix in {suffixes}")
 
 
+def is_deterministic(data: dict[str, Tensor]) -> bool:
+    """Whether the caller asked for fixed-order reductions (``AIMNet2Calculator(deterministic=True)``).
+
+    The flag is the presence of the ``_deterministic`` key, so reading it is
+    static under ``torch.compile`` and costs no device sync.
+    """
+    return "_deterministic" in data
+
+
+def _fixed_order_plan(data: dict[str, Tensor], key: str, num_rows: int) -> tuple[Tensor, Tensor, Tensor]:
+    """Flat ``data[key]``, the stable order that sorts it, and its per-row counts.
+
+    Together they are the CSR transpose of ``data[key]`` viewed as a map from
+    slots to rows of a ``num_rows`` tensor. The plan is cached in ``data`` under
+    ``(data[key], its version counter, num_rows)``, so it is rebuilt when
+    ``data[key]`` is replaced or modified in place (``copy_``, item
+    assignment). A stable sort and ``searchsorted`` build it, so it is
+    deterministic and needs no host sync. Under ``torch.compile`` the version
+    counter is not traceable, so the plan is rebuilt on every call instead of
+    cached; the traced graph sees in-place changes anyway, and the CSE of the
+    inductor partitioner merges the repeated sorts of one index.
+
+    Every index must lie in ``[0, num_rows)``, as for ``index_select`` and
+    ``index_add``. An index outside it would otherwise drop out of the per-row
+    counts and shift later slots into the wrong rows, so building the plan
+    asserts the range with ``torch._assert_async``: on CPU this raises a
+    ``RuntimeError`` at once; on CUDA it is a device-side assert, like an
+    out-of-range ``index_select``, and costs no host sync.
+    """
+    src = data[key]
+    cache = f"_fixed_order_{key}"
+    skip_cache = _is_compiling() or src.is_inference()
+    if not skip_cache:
+        cache_key = (src._version, num_rows)
+        if data.get(f"{cache}_src") is src and data.get(f"{cache}_key") == cache_key:
+            return data[f"{cache}_idx"], data[f"{cache}_order"], data[f"{cache}_lengths"]
+    idx = src.flatten().to(torch.long)
+    sorted_idx, order = torch.sort(idx, stable=True)
+    bounds = torch.searchsorted(sorted_idx, torch.arange(num_rows + 1, device=idx.device, dtype=idx.dtype))
+    # Counts cover every slot only if no index is negative (bounds[0] == 0) or >= num_rows.
+    torch._assert_async(
+        (bounds[0] == 0) & (bounds[-1] == idx.numel()),
+        f"fixed-order reduction: an index in data[{key!r}] is outside [0, {num_rows})",
+    )
+    lengths = bounds.diff()
+    if skip_cache:
+        return idx, order, lengths
+    data[f"{cache}_src"] = src
+    data[f"{cache}_key"] = cache_key  # type: ignore[assignment]  # (version, num_rows): plain ints, no device sync
+    data[f"{cache}_idx"] = idx
+    data[f"{cache}_order"] = order
+    data[f"{cache}_lengths"] = lengths
+    return idx, order, lengths
+
+
+class _FixedOrderGather(torch.autograd.Function):
+    """``x.index_select(0, idx)`` whose backward sums each row's gradient in ascending slot order.
+
+    The stock backward is an ``index_add`` (CUDA atomics), so the gradient
+    rounding depends on thread scheduling. Here it is a sorted-segment sum.
+    """
+
+    @staticmethod
+    def forward(x: Tensor, idx: Tensor, order: Tensor, lengths: Tensor) -> Tensor:
+        return x.index_select(0, idx)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        _, idx, order, lengths = inputs
+        ctx.save_for_backward(idx, order, lengths)
+
+    @staticmethod
+    def backward(ctx, grad: Tensor):
+        idx, order, lengths = ctx.saved_tensors
+        return _FixedOrderSegmentSum.apply(grad, idx, order, lengths), None, None, None
+
+    @staticmethod
+    def vmap(info, in_dims, x, idx, order, lengths):
+        # Both ops act on dim 0 and carry trailing dims, so the batch dim
+        # rides behind dim 0 (segment_reduce has no batching rule of its own).
+        if any(d is not None for d in in_dims[1:]):
+            raise NotImplementedError("the index plan cannot be batched")
+        if in_dims[0] is None:
+            return _FixedOrderGather.apply(x, idx, order, lengths), None
+        return _FixedOrderGather.apply(x.movedim(in_dims[0], 1), idx, order, lengths), 1
+
+
+class _FixedOrderSegmentSum(torch.autograd.Function):
+    """Sum the rows of ``y`` into ``lengths.numel()`` rows by ``idx``, each in ascending slot order.
+
+    The adjoint of :class:`_FixedOrderGather`; each one's backward is the
+    other, so derivatives of any order stay fixed-order.
+    """
+
+    @staticmethod
+    def forward(y: Tensor, idx: Tensor, order: Tensor, lengths: Tensor) -> Tensor:
+        # segment_reduce has no atomics: on CPU, and on CUDA for rank > 1, it
+        # sums each segment serially in slot order; on CUDA for 1D input it uses
+        # CUB's DeviceSegmentedReduce, a fixed reduction tree per segment. Both
+        # orders depend only on the index, so the result is run-to-run
+        # reproducible. The serial kernels accumulate in the input dtype, which
+        # saturates in half precision (a segment of ones stops at 2048 in fp16,
+        # 256 in bf16), so FP16 and BF16 accumulate in FP32 and round once.
+        acc = y.float() if y.dtype in (torch.float16, torch.bfloat16) else y
+        out = torch.segment_reduce(acc.index_select(0, order), "sum", lengths=lengths, axis=0, unsafe=True)
+        return out.to(y.dtype)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        _, idx, order, lengths = inputs
+        ctx.save_for_backward(idx, order, lengths)
+
+    @staticmethod
+    def backward(ctx, grad: Tensor):
+        idx, order, lengths = ctx.saved_tensors
+        return _FixedOrderGather.apply(grad, idx, order, lengths), None, None, None
+
+    @staticmethod
+    def vmap(info, in_dims, x, idx, order, lengths):
+        # Both ops act on dim 0 and carry trailing dims, so the batch dim
+        # rides behind dim 0 (segment_reduce has no batching rule of its own).
+        if any(d is not None for d in in_dims[1:]):
+            raise NotImplementedError("the index plan cannot be batched")
+        if in_dims[0] is None:
+            return _FixedOrderSegmentSum.apply(x, idx, order, lengths), None
+        return _FixedOrderSegmentSum.apply(x.movedim(in_dims[0], 1), idx, order, lengths), 1
+
+
+def fixed_order_gather(x: Tensor, data: dict[str, Tensor], key: str) -> Tensor:
+    """``x.index_select(0, data[key].flatten())`` with a run-to-run reproducible backward."""
+    idx, order, lengths = _fixed_order_plan(data, key, x.shape[0])
+    return _FixedOrderGather.apply(x, idx, order, lengths)
+
+
+def fixed_order_sum(x: Tensor, data: dict[str, Tensor], key: str, num_rows: int) -> Tensor:
+    """Sum the rows of ``x`` into ``num_rows`` rows by ``data[key]`` in a fixed order (a reproducible ``index_add``)."""
+    idx, order, lengths = _fixed_order_plan(data, key, num_rows)
+    return _FixedOrderSegmentSum.apply(x, idx, order, lengths)
+
+
 def get_ij(x: Tensor, data: dict[str, Tensor], suffix: str = "") -> tuple[Tensor, Tensor]:
     nb_mode = get_nb_mode(data)
     if nb_mode == 0:
@@ -646,11 +786,17 @@ def get_ij(x: Tensor, data: dict[str, Tensor], suffix: str = "") -> tuple[Tensor
     elif nb_mode == 1:
         x_i = x.unsqueeze(1)
         idx = data[f"nbmat{suffix}"]
-        x_j = torch.index_select(x, 0, idx.flatten()).unflatten(0, idx.shape)
+        if is_deterministic(data):
+            x_j = fixed_order_gather(x, data, f"nbmat{suffix}").unflatten(0, idx.shape)
+        else:
+            x_j = torch.index_select(x, 0, idx.flatten()).unflatten(0, idx.shape)
     elif nb_mode == 2:
         x_i = x.unsqueeze(2)
         idx = data[f"_nbmat_gather{suffix}"]
-        x_j = torch.index_select(x.flatten(0, 1), 0, idx.flatten()).unflatten(0, idx.shape)
+        if is_deterministic(data):
+            x_j = fixed_order_gather(x.flatten(0, 1), data, f"_nbmat_gather{suffix}").unflatten(0, idx.shape)
+        else:
+            x_j = torch.index_select(x.flatten(0, 1), 0, idx.flatten()).unflatten(0, idx.shape)
     else:
         raise ValueError(f"Invalid neighbor mode: {nb_mode}")
     return x_i, x_j
@@ -722,6 +868,9 @@ def mol_sum(x: Tensor, data: dict[str, Tensor]) -> Tensor:
                 data["_num_mol"] = torch.tensor(int(idx[-1].item()) + 1)
             out_size = int(data["_num_mol"].item())
 
+        if is_deterministic(data):
+            # Sorted-segment sum instead of scatter_add_'s CUDA atomics.
+            return fixed_order_sum(x, data, "mol_idx", out_size)
         if x.ndim == 1:
             shape = (out_size,)
         else:

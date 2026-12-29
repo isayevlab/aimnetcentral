@@ -290,35 +290,35 @@ For ordinary energy/force/charge inference (including external autograd through 
 
 #### `deterministic`
 
-Route external DFT-D3 (and DSF Coulomb) through their differentiable pure-torch paths instead of the atomics-based nvalchemiops CUDA kernels. Default: `False`.
+Make repeated identical evaluations give bitwise-identical energies and forces on CUDA, without PyTorch's process-wide deterministic mode. Default: `False`.
 
-The kernel defaults accumulate pairwise terms with atomic adds, so repeated identical evaluations differ at the float32 rounding level (~1e-7 eV in energies). That noise is physically negligible but is amplified chaotically by iterative optimizers: batched geometry optimizations from byte-identical inputs can follow different trajectories. With `deterministic=True`, identical inputs give bitwise-identical energies and forces on the same machine and build. On the dense layout this needs nothing else and costs little for typical batched workloads; the packed layout also needs PyTorch's deterministic mode (below).
+The default CUDA kernels accumulate pairwise terms and per-atom gradients with atomic adds, so repeated identical evaluations differ at the float32 rounding level (~1e-7 eV in energies). That noise is physically negligible but is amplified chaotically by iterative optimizers: batched geometry optimizations from byte-identical inputs can follow different trajectories. With `deterministic=True`, external DFT-D3 (and DSF Coulomb) take their differentiable pure-torch paths instead of the atomics-based nvalchemiops CUDA kernels, and the reductions described below take fixed-order forms, so identical inputs give bitwise-identical energies and forces on the same machine and build. `torch.use_deterministic_algorithms` is not needed on either layout. The exceptions are listed below.
 
-The dense layout is used on CUDA for 3D input with at most `nb_threshold` atoms per system (default 120), no `cell`, no Hessian, and no caller-supplied `mol_idx` or `nbmat`. Everything else runs on the packed neighbor-list layout. There, `deterministic=True` sorts each row of the neighbor lists the calculator builds into a canonical order (a caller-supplied `nbmat` is used in the order given), and the backward of the Warp ConvSV kernel gathers each atom's gradient in a fixed order through a transposed copy of the neighbor list instead of accumulating it with atomic adds. Together with PyTorch's deterministic mode, which the calculator does not switch on, this makes energies and forces bitwise reproducible on CUDA, including periodic inputs and forces with `train=True` ([#140](https://github.com/isayevlab/aimnetcentral/issues/140)). The PyTorch mode is still needed for two reductions outside the Warp kernel: the per-molecule `scatter_add_` sums (energies) and the backward of the neighbor-list `index_select` gathers (forces). Without it, a one-time `UserWarning` fires and both energies and forces keep run-to-run noise.
+The dense layout is used on CUDA for 3D input with at most `nb_threshold` atoms per system (default 120), no `cell`, no Hessian, and no caller-supplied `mol_idx` or `nbmat`. Everything else runs on the packed neighbor-list layout. There, `deterministic=True` sorts each row of the neighbor lists the calculator builds into a canonical order (a caller-supplied `nbmat` is used in the order given), and the backward of the Warp ConvSV kernel gathers each atom's gradient in a fixed order through a transposed copy of the neighbor list instead of accumulating it with atomic adds ([#140](https://github.com/isayevlab/aimnetcentral/issues/140)). The remaining reductions outside the Warp kernel, the per-molecule sums (`mol_sum`, charge equilibration) and the backward of the neighbor-list gathers (`get_ij`, the ConvSV `a_j` gather), use fixed-order sorted-segment sums instead of `scatter_add_` and `index_add` ([#160](https://github.com/isayevlab/aimnetcentral/issues/160)). Energies and forces are then bitwise reproducible on CUDA, including periodic inputs and forces with `train=True`. CPU evaluations always use the packed layout and take the same fixed-order sums. FP16 and BF16 inputs to these sums accumulate in FP32.
 
-The fixed-order backward is not used for a caller-supplied batched `(B, N, M)` neighbor matrix or for a legacy TorchScript `.jpt` model, so their forces are not covered. CPU evaluations always use the packed layout; they have been bitwise repeatable in testing, but that is not yet guaranteed.
+The fixed-order sums are custom autograd functions over fixed (non-differentiable) index tensors. They support reverse-mode autodiff to any order (each one's backward is the other, so the double backward of forces with `train=True` stays fixed-order) and `torch.func.vmap` over a vector-Jacobian product, as used by `calculate_hessian`. They have no forward-mode rule: `torch.func.jvp`, `jacfwd`, and `torch.func.hessian` (forward-over-reverse) through a model running with `deterministic=True` raise `NotImplementedError`; use reverse-over-reverse (`jacrev(jacrev(...))`) instead.
+
+These parts are not covered and keep run-to-run rounding noise on CUDA even with `deterministic=True`:
+
+- Hessians (`hessian=True`): the calculator does not build the transposed neighbor list for them, so the Warp ConvSV backward keeps its atomic adds (see the Hessian note below).
+- Stress (`stress=True`) for a batch of periodic systems: the per-atom gathers of each system's strain and cell by `mol_idx` keep their `index_add` / `index_put_` backward.
+- Ewald and PME Coulomb (a one-time `UserWarning` fires).
+- A caller-supplied batched `(B, N, M)` neighbor matrix (neighbor mode 2): its Warp ConvSV kernel has no fixed-order backward.
+- A legacy TorchScript `.jpt` model, which runs its own scripted code.
+- Parameter gradients with `train=True` (see the notes below).
 
 ```python
 calc = AIMNet2Calculator("aimnet2", deterministic=True)
 ```
 
-For reproducible energies and forces on the packed layout, enable PyTorch's deterministic mode as well. It is process-wide, so the calculator leaves that choice to you:
-
-```python
-import os
-
-os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"  # before CUDA is first used
-torch.use_deterministic_algorithms(True)  # or (True, warn_only=True) without the variable
-```
-
-PyTorch's deterministic reductions are slower, so benchmark your workload. In one measurement on an L40S they roughly doubled the cost of an energy-and-forces call for a batch of 32 molecules. For single systems of 100 to 5000 atoms (packed layout, DFT-D3 detached), `deterministic=True` with that mode made the force backward about 3.5 to 6 times slower in CUDA time than the default and raised peak memory by up to about 0.9 GB at 5000 atoms. Most of that cost is PyTorch's deterministic `index_put_`. The fixed-order ConvSV backward costs much less: the calculator rebuilds its transposed neighbor list (about 0.3 ms) on each call that can run a backward (forces, stress, `train=True`, or inputs that require grad), and in a molecular-dynamics-style loop with forces at every step this added 1 to 2% per step at 113 and 1008 atoms. The list adds less than 1 MB of memory at 5000 atoms.
+The fixed-order sums cost some speed on the packed layout. In one measurement on an RTX 4090 Laptop GPU, an energy-and-forces call for taxol (113 atoms, `nb_threshold=0`) took 12.2 ms with `deterministic=True` and 7.9 ms without; the extra GPU time is under 1 ms (a stable sort of each neighbor list and the segment sums), the rest is launch and autograd overhead. The fixed-order ConvSV backward costs little: the calculator rebuilds its transposed neighbor list (about 0.3 ms) on each call that can run a backward (forces, stress, `train=True`, or inputs that require grad), and in a molecular-dynamics-style loop with forces at every step this added 1 to 2% per step at 113 and 1008 atoms. The list adds less than 1 MB of memory at 5000 atoms. `deterministic=False` is unaffected.
 
 Notes:
 
-- Covers external D3 and `simple`/`dsf` Coulomb. Ewald/PME kernels are not covered; a one-time `UserWarning` fires if combined.
+- Covers external D3 and `simple`/`dsf` Coulomb; Ewald/PME is not covered (above).
 - The pure-torch paths materialize pairwise tensors, so for very large single systems the kernel defaults are faster; benchmark before enabling in large-system MD.
 - Reproducibility holds per machine/build; a different GPU or PyTorch build still shifts results at rounding level.
-- Hessians are outside the bitwise guarantee, even with `deterministic=True` and PyTorch's deterministic mode. The dense Hessian is built with `torch.func.vmap` over batched second-order operations, and on CUDA repeated evaluations differ by about 1e-5 eV/Å², which is negligible for vibrational frequencies ([#143](https://github.com/isayevlab/aimnetcentral/issues/143)).
+- Hessians are outside the bitwise guarantee. They are built with `torch.func.vmap` over a vector-Jacobian product of the forces, and on CUDA the second-order Warp ConvSV kernels still accumulate with atomic adds, so repeated evaluations differed by about 1e-5 eV/Å² in testing, which is negligible for vibrational frequencies ([#143](https://github.com/isayevlab/aimnetcentral/issues/143)).
 - Reproducibility also requires the same batch composition and order. Adding an unrelated molecule to a batch, or switching between the dense and packed layouts, changes forces at the rounding level (about 1e-6 eV/Å), and an optimizer can amplify that into a different local minimum.
 - For conformer ranking, converge tightly (for example `fmax` of 1e-3 eV/Å) before ranking, and re-optimize the finalists one at a time on the dense layout (raise `nb_threshold` above the molecule size if needed; peak memory grows, roughly 3x at 128 atoms).
 - The `cache_static` DFTD3 term cache does not apply in this mode.
