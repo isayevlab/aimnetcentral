@@ -281,7 +281,11 @@ def embedded_lrcoulomb_modules(model: nn.Module) -> list[nn.Module]:
 
 
 def has_lrcoulomb(model: nn.Module) -> bool:
-    """Check if model has LRCoulomb module embedded.
+    """Check if model has an ``LRCoulomb`` module under the conventional ``lrcoulomb`` key.
+
+    Kept name-based for ``split_lr_modules()`` / ``extract_coulomb_rc()`` compatibility;
+    use :func:`embedded_lrcoulomb_modules` to detect embedded ``LRCoulomb`` submodules
+    regardless of attribute name.
 
     Parameters
     ----------
@@ -291,7 +295,7 @@ def has_lrcoulomb(model: nn.Module) -> bool:
     Returns
     -------
     bool
-        True if LRCoulomb module is found.
+        True if an ``lrcoulomb`` child module is found.
     """
     return any(name == "lrcoulomb" for name, _ in named_children_rec(model))
 

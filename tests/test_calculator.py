@@ -3975,7 +3975,7 @@ def test_embedded_lrcoulomb_dsf_with_d3ts_under_nonstandard_keys_allows_pbc():
 
     # Setting an infinite cutoff under active PBC must raise ValueError rather than segfaulting.
     calc.set_lr_cutoff(float("inf"))
-    with pytest.raises(ValueError, match="infinite embedded Coulomb cutoff"):
+    with pytest.raises(ValueError, match="infinite embedded long-range cutoff"):
         calc({"coord": coord, "numbers": numbers, "charge": 0.0, "cell": cell})
 
 
@@ -4078,3 +4078,82 @@ def test_model_without_coulomb_still_allows_set_lr_cutoff_inf_and_set_lrcoulomb_
     numbers = torch.tensor([8, 1, 1], dtype=torch.long)
     out = calc({"coord": coord, "numbers": numbers, "charge": 0.0})
     assert torch.isfinite(out["energy"]).all()
+
+
+def test_custom_key_embedded_dftd3_without_coulomb_builds_lr_nblist():
+    """Custom-key embedded DFTD3 with no Coulomb and no metadata must still enable self.lr
+    and build a finite dispersion neighbor list for both open and periodic inputs."""
+    from aimnet.modules import DFTD3
+
+    class _CustomDFTD3Only(torch.nn.Module):
+        cutoff = 5.0
+
+        def __init__(self):
+            super().__init__()
+            self.custom_dftd3 = DFTD3(s8=0.5, a1=0.4, a2=4.0)
+
+        def forward(self, data: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+            from aimnet import nbops, ops
+
+            data = nbops.set_nb_mode(data)
+            data = nbops.calc_masks(data)
+            coord = data["coord"]
+            for key in list(data):
+                if key.startswith("shifts"):
+                    data[key] = data[key].to(coord.dtype)
+            data["d_ij"] = ops.calc_distances(data)[0]
+            batch = coord.shape[0] if coord.ndim == 3 else 1
+            data["energy"] = torch.zeros(batch, dtype=coord.dtype, device=coord.device)
+            return self.custom_dftd3(data)
+
+    calc = AIMNet2Calculator(
+        _CustomDFTD3Only(), device="cpu", nb_threshold=0, needs_coulomb=False, needs_dispersion=False
+    )
+    assert calc.lr is True
+    assert calc.cutoff_lr == 15.0
+
+    coord = torch.tensor([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]], dtype=torch.float32)
+    numbers = torch.tensor([6, 6], dtype=torch.long)
+    out_open = calc({"coord": coord, "numbers": numbers, "charge": 0.0})
+    assert torch.isfinite(out_open["energy"]).all()
+
+    cell = 20.0 * torch.eye(3, dtype=torch.float32)
+    out_pbc = calc({"coord": coord, "numbers": numbers, "charge": 0.0, "cell": cell})
+    assert torch.isfinite(out_pbc["energy"]).all()
+
+
+def test_metadata_only_embedded_coulomb_and_direct_make_nbmat_reject_pbc():
+    """Metadata-only embedded Coulomb and direct make_nbmat() calls must reject active PBC
+    without emitting spurious simple->DSF auto-switch warnings."""
+
+    class _MetaOnlyEmbeddedCoulomb(torch.nn.Module):
+        cutoff = 5.0
+
+        def __init__(self):
+            super().__init__()
+            self._metadata = {"needs_coulomb": False, "coulomb_mode": "full_embedded", "has_embedded_lr": True}
+
+        def forward(self, data: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+            coord = data["coord"]
+            batch = coord.shape[0] if coord.ndim == 3 else 1
+            data["energy"] = torch.zeros(batch, dtype=coord.dtype, device=coord.device)
+            return data
+
+    calc = AIMNet2Calculator(
+        _MetaOnlyEmbeddedCoulomb(), device="cpu", nb_threshold=0, needs_coulomb=False, needs_dispersion=False
+    )
+    coord = torch.tensor([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]], dtype=torch.float32)
+    numbers = torch.tensor([1, 1], dtype=torch.long)
+    cell = 20.0 * torch.eye(3, dtype=torch.float32)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="all-pairs LRCoulomb"):
+            calc({"coord": coord, "numbers": numbers, "charge": 0.0, "cell": cell})
+    assert not any("Switching to DSF" in str(w.message) for w in caught)
+
+    # Direct make_nbmat() must also reject active PBC on embedded all-pairs Coulomb.
+    model = _SyntheticEmbeddedCoulombAndD3TS(coulomb_method="simple")
+    calc_simple = AIMNet2Calculator(model, device="cpu", nb_threshold=0, needs_coulomb=False, needs_dispersion=False)
+    with pytest.raises(ValueError, match="all-pairs LRCoulomb"):
+        calc_simple.make_nbmat({"coord": coord, "numbers": numbers, "cell": cell})
