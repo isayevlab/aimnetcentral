@@ -3021,7 +3021,10 @@ class AIMNet2Calculator:
 
     def set_grad_tensors(self, data: dict[str, Tensor], forces=False, stress=False, hessian=False) -> dict[str, Tensor]:
         data, self._saved_for_grad, _ = derivatives.set_grad_tensors(
-            data, forces=forces, stress=stress, hessian=hessian,
+            data,
+            forces=forces,
+            stress=stress,
+            hessian=hessian,
             dftd3_differentiable=getattr(self, "_embedded_tabulated_dftd3", False),
         )
         return data

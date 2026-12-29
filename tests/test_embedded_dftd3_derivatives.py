@@ -63,9 +63,7 @@ class TestEmbeddedDFTD3Hessian:
         """The ``_dftd3_differentiable`` data-dict flag switches to the torch path."""
         module = DFTD3(s8=0.3908, a1=0.5660, a2=3.1280, cutoff=8.0).to(device=device, dtype=torch.float64)
 
-        coord0 = torch.tensor(
-            [[[0.0, 0.0, 0.0], [1.65, 0.10, 0.0]]], dtype=torch.float64, device=device
-        )
+        coord0 = torch.tensor([[[0.0, 0.0, 0.0], [1.65, 0.10, 0.0]]], dtype=torch.float64, device=device)
         numbers = torch.tensor([[6, 8]], device=device)
 
         template = {"coord": coord0, "numbers": numbers}
@@ -115,9 +113,7 @@ class TestEmbeddedDFTD3Hessian:
         """Embedded (flag) path gives the same Hessian as the external hessian=True path."""
         module = DFTD3(s8=0.3908, a1=0.5660, a2=3.1280, cutoff=8.0).to(device=device, dtype=torch.float64)
 
-        coord0 = torch.tensor(
-            [[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]], dtype=torch.float64, device=device
-        )
+        coord0 = torch.tensor([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]], dtype=torch.float64, device=device)
         numbers = torch.tensor([[8, 1, 1]], device=device)
         template = {"coord": coord0.unsqueeze(0), "numbers": numbers}
         template = add_dftd3_keys(template, device, cutoff=8.0)
