@@ -212,7 +212,8 @@ class ConvSV(nn.Module):
         elif mode == 2:
             a_flat = _flatten_mode2(a, "atomic features")
             g_flat = _flatten_mode2(g_sv, "ConvSV geometry")
-            gather_flat = _flatten_mode2(data["_nbmat_gather"], "ConvSV gather indices")
+            # Validate the gather layout; the torch fallback below gathers by key.
+            _flatten_mode2(data["_nbmat_gather"], "ConvSV gather indices")
             kernel_flat = _flatten_mode2(data["_nbmat_kernel"], "ConvSV kernel indices")
             b, n = a.shape[:2]
             use_warp = (
@@ -237,8 +238,8 @@ class ConvSV(nn.Module):
                 # the gathered features are zeroed explicitly instead of relying
                 # on ``g_sv`` having been masked by its producer.
                 mask_ij = data["mask_ij"]
-                a_j = a_flat.index_select(0, gather_flat.flatten()).unflatten(0, mask_ij.shape)
-                # In place: a_j is a fresh index_select output, so no autograd hazard.
+                a_j = _gather_neighbors(a_flat, data, "_nbmat_gather")
+                # In place: a_j is a fresh gather output, so no autograd hazard.
                 a_j.masked_fill_(mask_ij.reshape(*mask_ij.shape, *([1] * (a_j.ndim - 3))), 0.0)
                 if self.d2features:
                     avf_sv = torch.einsum("...mag,...mgd->...agd", a_j, g_sv)
@@ -253,16 +254,16 @@ class ConvSV(nn.Module):
                     avf_sv = conv_sv_2d_sp(a, data["nbmat"], g_sv, transpose=_nbmat_transpose(data))
                 else:
                     _warn_warp_cuda_unavailable()
-                    a_j = a.index_select(0, data["nbmat"].flatten()).unflatten(0, data["nbmat"].shape)
+                    a_j = _gather_neighbors(a, data, "nbmat")
                     avf_sv = torch.einsum("...mag,...mgd->...agd", a_j, g_sv)
             elif mode > 0:
-                a_j = a.index_select(0, data["nbmat"].flatten()).unflatten(0, data["nbmat"].shape)
+                a_j = _gather_neighbors(a, data, "nbmat")
                 avf_sv = torch.einsum("...mag,...mgd->...agd", a_j, g_sv)
             else:
                 avf_sv = torch.einsum("...mag,...mgd->...agd", a.unsqueeze(1), g_sv)
         else:
             if mode > 0:
-                a_j = a.index_select(0, data["nbmat"].flatten()).unflatten(0, data["nbmat"].shape)
+                a_j = _gather_neighbors(a, data, "nbmat")
                 avf_sv = torch.einsum("...ma,...mgd->...agd", a_j, g_sv)
             else:
                 avf_sv = torch.einsum("...ma,...mgd->...agd", a.unsqueeze(1), g_sv)
@@ -336,6 +337,18 @@ def _warn_warp_cuda_unavailable() -> None:
         RuntimeWarning,
         stacklevel=3,
     )
+
+
+def _gather_neighbors(a: Tensor, data: dict[str, Tensor], key: str) -> Tensor:
+    """Gather neighbor rows of ``a`` by ``data[key]``, shaped like ``data[key]``.
+
+    With ``deterministic=True`` the backward sums each atom's gradient in a
+    fixed order instead of the ``index_add`` atomics of ``index_select``.
+    """
+    idx = data[key]
+    if nbops.is_deterministic(data):
+        return nbops.fixed_order_gather(a, data, key).unflatten(0, idx.shape)
+    return a.index_select(0, idx.flatten()).unflatten(0, idx.shape)
 
 
 def _nbmat_transpose(data: dict[str, Tensor]) -> tuple[Tensor, Tensor] | None:

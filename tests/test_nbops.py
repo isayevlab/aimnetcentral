@@ -1,6 +1,7 @@
 """Tests for aimnet.nbops - neighbor operations module."""
 
 import os
+import warnings
 
 import pytest
 import torch
@@ -1125,3 +1126,238 @@ def test_global_mode2_rejects_singular_cell():
     data["cell"] = cell
     with pytest.raises(ValueError, match="non-singular"):
         nbops.validate_mode2_input(data)
+
+
+# =============================================================================
+# Fixed-order reductions for deterministic=True (issue #160)
+# =============================================================================
+
+
+def _packed_data(device, n_atoms: int = 40, max_nb: int = 12, n_mol: int = 3, seed: int = 0) -> dict:
+    """Mode-1 data with random neighbor rows, a padding row, and sorted mol_idx."""
+    g = torch.Generator().manual_seed(seed)
+    n = n_atoms + 1  # trailing padding atom
+    nbmat = torch.randint(0, n_atoms, (n, max_nb), generator=g)
+    counts = torch.randint(0, max_nb + 1, (n,), generator=g)
+    nbmat[torch.arange(max_nb).unsqueeze(0) >= counts.unsqueeze(1)] = n - 1
+    nbmat[-1] = n - 1
+    mol_idx = torch.sort(torch.randint(0, n_mol, (n_atoms,), generator=g)).values
+    mol_idx[-1] = n_mol - 1
+    mol_idx = torch.cat([mol_idx, mol_idx[-1:]])
+    numbers = torch.ones(n, dtype=torch.long)
+    numbers[-1] = 0
+    data = {"nbmat": nbmat.to(device), "mol_idx": mol_idx.to(device), "numbers": numbers.to(device)}
+    data = nbops.set_nb_mode(data)
+    return nbops.calc_masks(data)
+
+
+_FIXED_ORDER_DEVICES = [
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")),
+]
+
+
+class TestFixedOrderReductions:
+    """``deterministic=True`` routes gathers and per-molecule sums through sorted-segment sums."""
+
+    def test_gather_matches_index_select(self, device):
+        data = _packed_data(device)
+        x = torch.randn(data["nbmat"].shape[0], 5, device=device, dtype=torch.float64, requires_grad=True)
+        ref = x.index_select(0, data["nbmat"].flatten())
+        out = nbops.fixed_order_gather(x, data, "nbmat")
+        assert torch.equal(out, ref)
+        go = torch.randn_like(ref)
+        (g_ref,) = torch.autograd.grad(ref, x, go)
+        (g_out,) = torch.autograd.grad(out, x, go)
+        torch.testing.assert_close(g_out, g_ref)
+
+    @pytest.mark.parametrize("shape", [(), (4,), (2, 3)])
+    def test_sum_matches_scatter_add(self, device, shape):
+        data = _packed_data(device)
+        idx = data["mol_idx"].long()
+        x = torch.randn(idx.shape[0], *shape, device=device, dtype=torch.float64)
+        ref = torch.zeros(3, *shape, device=device, dtype=x.dtype).index_add_(0, idx, x)
+        torch.testing.assert_close(nbops.fixed_order_sum(x, data, "mol_idx", 3), ref)
+
+    def test_empty_segment_sums_to_zero(self, device):
+        data = {"mol_idx": torch.tensor([0, 0, 2, 2], device=device)}
+        out = nbops.fixed_order_sum(torch.ones(4, device=device), data, "mol_idx", 3)
+        assert out.tolist() == [2.0, 0.0, 2.0]
+
+    def test_unsorted_index(self, device):
+        data = {"idx": torch.tensor([2, 0, 1, 0, 2, 2], device=device)}
+        x = torch.arange(6.0, device=device)
+        ref = torch.zeros(3, device=device).index_add_(0, data["idx"], x)
+        assert torch.equal(nbops.fixed_order_sum(x, data, "idx", 3), ref)
+
+    def test_gradcheck_through_second_order(self):
+        data = _packed_data("cpu", n_atoms=8, max_nb=4)
+        x = torch.randn(data["nbmat"].shape[0], 2, dtype=torch.float64, requires_grad=True)
+        y = torch.randn(data["mol_idx"].shape[0], 2, dtype=torch.float64, requires_grad=True)
+        n_mol = int(data["mol_idx"].max()) + 1
+        assert torch.autograd.gradcheck(lambda t: nbops.fixed_order_gather(t, data, "nbmat"), (x,))
+        assert torch.autograd.gradgradcheck(lambda t: nbops.fixed_order_gather(t, data, "nbmat") ** 2, (x,))
+        assert torch.autograd.gradcheck(lambda t: nbops.fixed_order_sum(t, data, "mol_idx", n_mol), (y,))
+        assert torch.autograd.gradgradcheck(lambda t: nbops.fixed_order_sum(t**2, data, "mol_idx", n_mol), (y,))
+
+    def test_vmap_over_vjp(self):
+        """Hessians vmap over a vjp of the force graph (``derivatives.calculate_hessian``)."""
+        data = _packed_data("cpu", n_atoms=6, max_nb=4)
+        x = torch.randn(data["nbmat"].shape[0], dtype=torch.float64, requires_grad=True)
+        n_mol = int(data["mol_idx"].max()) + 1
+
+        def energy(t, fixed):
+            if fixed:
+                x_j = nbops.fixed_order_gather(t, data, "nbmat")
+                return nbops.fixed_order_sum(x_j.view(t.shape[0], -1).sum(-1) ** 2 * t, data, "mol_idx", n_mol).sum()
+            x_j = t.index_select(0, data["nbmat"].flatten())
+            e = x_j.view(t.shape[0], -1).sum(-1) ** 2 * t
+            return torch.zeros(n_mol, dtype=t.dtype).index_add(0, data["mol_idx"].long(), e).sum()
+
+        hessians = []
+        for fixed in (False, True):
+            (grad,) = torch.autograd.grad(energy(x, fixed), x, create_graph=True)
+            eye = torch.eye(x.shape[0], dtype=x.dtype)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")  # no per-sample vmap fallback
+                hessians.append(
+                    torch.func.vmap(lambda v, g=grad: torch.autograd.grad(g, x, v, retain_graph=True)[0])(eye)
+                )
+        torch.testing.assert_close(hessians[1], hessians[0])
+
+    def test_plan_is_cached_and_rebuilt_when_index_changes(self):
+        data = _packed_data("cpu")
+        x = torch.randn(data["nbmat"].shape[0], 3)
+        nbops.fixed_order_gather(x, data, "nbmat")
+        assert all(isinstance(v, torch.Tensor) for v in data.values())
+        order = data["_fixed_order_nbmat_order"]
+        nbops.fixed_order_gather(x, data, "nbmat")
+        assert data["_fixed_order_nbmat_order"] is order
+        data["nbmat"] = data["nbmat"].flip(0)
+        out = nbops.fixed_order_gather(x, data, "nbmat")
+        assert data["_fixed_order_nbmat_order"] is not order
+        assert torch.equal(out, x.index_select(0, data["nbmat"].flatten()))
+
+    @pytest.mark.parametrize("device", _FIXED_ORDER_DEVICES)
+    @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+    @pytest.mark.parametrize("mutate", ["copy_", "setitem"])
+    def test_plan_is_rebuilt_after_in_place_index_change(self, device, dtype, mutate):
+        """The cache is keyed on the version counter, not only on tensor identity."""
+        n_rows = 5
+        data = {"idx": torch.tensor([4, 0, 1, 0, 2, 4, 3, 1], device=device, dtype=dtype)}
+        x = torch.randn(n_rows, 3, device=device, dtype=torch.float64, requires_grad=True)
+        y = torch.randn(data["idx"].shape[0], 3, device=device, dtype=torch.float64, requires_grad=True)
+        nbops.fixed_order_gather(x, data, "idx")
+        nbops.fixed_order_sum(y, data, "idx", n_rows)
+        order = data["_fixed_order_idx_order"]
+        src = data["idx"]
+        if mutate == "copy_":
+            src.copy_(torch.tensor([1, 1, 3, 2, 0, 0, 4, 2], device=device, dtype=dtype))
+        else:
+            src[0] = 3
+            src[-1] = 0
+        assert data["idx"] is src  # same object: only the version counter changed
+        ref_idx = src.long()
+        go = torch.randn(ref_idx.shape[0], 3, device=device, dtype=torch.float64)
+        gather = nbops.fixed_order_gather(x, data, "idx")
+        assert data["_fixed_order_idx_order"] is not order
+        assert torch.equal(gather, x.index_select(0, ref_idx))
+        (g_gather,) = torch.autograd.grad(gather, x, go)
+        torch.testing.assert_close(g_gather, torch.zeros_like(x).index_add(0, ref_idx, go))
+        gs = torch.randn(n_rows, 3, device=device, dtype=torch.float64)
+        total = nbops.fixed_order_sum(y, data, "idx", n_rows)
+        torch.testing.assert_close(total, torch.zeros(n_rows, 3, device=device, dtype=y.dtype).index_add(0, ref_idx, y))
+        (g_sum,) = torch.autograd.grad(total, y, gs)
+        assert torch.equal(g_sum, gs.index_select(0, ref_idx))
+
+    def test_plan_rebuilt_when_num_rows_changes(self):
+        data = {"idx": torch.tensor([0, 1, 1])}
+        assert nbops.fixed_order_sum(torch.ones(3), data, "idx", 2).tolist() == [1.0, 2.0]
+        assert nbops.fixed_order_sum(torch.ones(3), data, "idx", 4).tolist() == [1.0, 2.0, 0.0, 0.0]
+
+    @pytest.mark.parametrize("device", _FIXED_ORDER_DEVICES)
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("trailing", [(), (2,)])
+    def test_half_precision_accumulates_in_fp32(self, device, dtype, trailing):
+        """A serial fp16 sum of ones stops at 2048 (bf16 at 256); 4096 is exact in both."""
+        n = 4096
+        data = {"idx": torch.zeros(n, dtype=torch.long, device=device)}
+        ones = torch.ones(n, *trailing, device=device, dtype=dtype)
+        out = nbops.fixed_order_sum(ones, data, "idx", 1)
+        assert out.dtype == dtype
+        assert torch.equal(out, torch.full((1, *trailing), 4096.0, device=device, dtype=dtype))
+        # The gather backward is the same segment sum.
+        x = torch.ones(1, *trailing, device=device, dtype=dtype, requires_grad=True)
+        (grad,) = torch.autograd.grad(nbops.fixed_order_gather(x, data, "idx"), x, ones)
+        assert grad.dtype == dtype
+        assert torch.equal(grad, torch.full_like(x, 4096.0))
+
+    @pytest.mark.parametrize("bad", [-1, 3])
+    def test_out_of_range_index_raises(self, bad):
+        """An index outside [0, num_rows) must not be dropped or shift other slots (CPU raises at once)."""
+        data = {"idx": torch.tensor([0, bad, 1, 2])}
+        with pytest.raises(RuntimeError, match="outside"):
+            nbops.fixed_order_sum(torch.ones(4), data, "idx", 3)
+
+    def test_empty_index(self, device):
+        data = {"idx": torch.zeros(0, dtype=torch.long, device=device)}
+        out = nbops.fixed_order_sum(torch.ones(0, 2, device=device), data, "idx", 3)
+        assert torch.equal(out, torch.zeros(3, 2, device=device))
+        assert nbops.fixed_order_gather(torch.ones(3, 2, device=device), data, "idx").shape == (0, 2)
+
+    @pytest.mark.skipif(_dynamo_disabled(), reason="torch.compile is disabled in this environment")
+    def test_compiles_fullgraph_without_cache(self):
+        """Under torch.compile the version counter is not traceable; the plan is rebuilt, not cached."""
+        data = {"idx": torch.tensor([2, 0, 1, 0, 2])}
+        x = torch.arange(3.0, dtype=torch.float64, requires_grad=True)
+
+        def f(t, d):
+            return nbops.fixed_order_sum(nbops.fixed_order_gather(t, d, "idx") ** 2, d, "idx", 3)
+
+        out = torch.compile(f, backend="aot_eager", fullgraph=True)(x, data)
+        assert "_fixed_order_idx_key" not in data
+        torch.testing.assert_close(out, f(x, dict(data)))
+
+    def test_inference_mode_skips_version_cache(self):
+        """Inference tensors do not track _version; skip caching cleanly instead of raising."""
+        with torch.inference_mode():
+            data = {"idx": torch.tensor([2, 0, 1, 0, 2])}
+            x = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64)
+            gathered = nbops.fixed_order_gather(x, data, "idx")
+            summed = nbops.fixed_order_sum(gathered, data, "idx", 3)
+            assert "_fixed_order_idx_key" not in data
+            torch.testing.assert_close(gathered, x.index_select(0, data["idx"]))
+            expected = torch.zeros_like(x).index_add(0, data["idx"], gathered)
+            torch.testing.assert_close(summed, expected)
+
+    @pytest.mark.parametrize("mode", [1, 2])
+    def test_get_ij_and_mol_sum_match_default(self, device, mode):
+        if mode == 1:
+            data = _packed_data(device)
+            x = torch.randn(data["nbmat"].shape[0], 4, device=device, dtype=torch.float64, requires_grad=True)
+        else:
+            data = _global_mode2_data(torch.device(device))
+            data = nbops.calc_masks(nbops.set_nb_mode(data))
+            x = torch.randn(*data["numbers"].shape, 4, device=device, dtype=torch.float64, requires_grad=True)
+        det = {**data, "_deterministic": torch.tensor(True)}
+        results = []
+        for d in (data, det):
+            _, x_j = nbops.get_ij(x, d)
+            e = nbops.mol_sum((x_j.sum(-2) * x).sum(-1), d)
+            (grad,) = torch.autograd.grad(e.sum(), x)
+            results.append((x_j, e, grad))
+        for ref, out in zip(*results, strict=True):
+            torch.testing.assert_close(out, ref)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA atomics are what is being replaced")
+    def test_cuda_backward_bitwise_repeatable(self):
+        """Many slots per row: the default index_add backward rounds differently run to run."""
+        n = 4096
+        g = torch.Generator(device="cuda").manual_seed(0)
+        data = {"nbmat": torch.randint(0, 8, (n, 64), device="cuda", generator=g)}
+        x = torch.randn(n, 16, device="cuda", requires_grad=True, generator=g)
+        go = torch.randn(n * 64, 16, device="cuda", generator=g)
+        grads = [torch.autograd.grad(nbops.fixed_order_gather(x, data, "nbmat"), x, go)[0] for _ in range(10)]
+        assert all(torch.equal(gr, grads[0]) for gr in grads[1:])
+        sums = [nbops.fixed_order_sum(go, data, "nbmat", n) for _ in range(10)]
+        assert all(torch.equal(s, sums[0]) for s in sums[1:])

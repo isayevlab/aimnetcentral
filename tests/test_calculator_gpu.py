@@ -799,22 +799,13 @@ class TestDeterministicMode:
             assert torch.equal(out["energy"], outs[0]["energy"])
             assert torch.equal(out["forces"], outs[0]["forces"])
 
-    @pytest.fixture
-    def torch_deterministic(self):
-        """Enable torch's deterministic algorithms for one test, then restore."""
-        enabled = torch.are_deterministic_algorithms_enabled()
-        warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
-        torch.use_deterministic_algorithms(True, warn_only=True)
-        yield
-        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
-
     @pytest.mark.ase
-    def test_packed_layout_energy_bitwise_reproducible(self, torch_deterministic):
+    def test_packed_layout_energy_bitwise_reproducible(self):
         outs = self._repeat_taxol(nb_threshold=0)
         assert all(torch.equal(out["energy"], outs[0]["energy"]) for out in outs[1:])
 
     @pytest.mark.ase
-    def test_packed_layout_periodic_energy_bitwise_reproducible(self, torch_deterministic):
+    def test_packed_layout_periodic_energy_bitwise_reproducible(self):
         """Periodic images repeat neighbor indices, so the row order needs the shift tie-break."""
         crystal = load_mol(CIF_SPIRO)
         calc = AIMNet2Calculator("aimnet2", deterministic=True)
@@ -824,12 +815,12 @@ class TestDeterministicMode:
         assert all(torch.equal(e, energies[0]) for e in energies[1:])
 
     @pytest.mark.ase
-    def test_packed_layout_forces_bitwise_reproducible(self, torch_deterministic):
+    def test_packed_layout_forces_bitwise_reproducible(self):
         outs = self._repeat_taxol(nb_threshold=0)
         assert all(torch.equal(out["forces"], outs[0]["forces"]) for out in outs[1:])
 
     @pytest.mark.ase
-    def test_packed_layout_training_forces_bitwise_reproducible(self, torch_deterministic):
+    def test_packed_layout_training_forces_bitwise_reproducible(self):
         """train=True keeps the force graph (create_graph), so the deterministic double backward is recorded."""
         outs = self._repeat_taxol(nb_threshold=0, train=True)
         assert all(torch.equal(out["forces"], outs[0]["forces"]) for out in outs[1:])
@@ -847,9 +838,7 @@ class TestDeterministicMode:
 
         def hessian() -> torch.Tensor:
             calc = AIMNet2Calculator("aimnet2", deterministic=True, nb_threshold=0, train=True)
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")  # packed layout without torch's deterministic mode
-                out = calc(dict(data), forces=True)
+            out = calc(dict(data), forces=True)
             return calc.calculate_hessian(out["forces"], calc._saved_for_grad["coord"])
 
         gathered = hessian()
@@ -858,7 +847,7 @@ class TestDeterministicMode:
         torch.testing.assert_close(gathered, hessian(), atol=1e-3, rtol=1e-3)
 
     @pytest.mark.ase
-    def test_packed_layout_periodic_forces_bitwise_reproducible(self, torch_deterministic):
+    def test_packed_layout_periodic_forces_bitwise_reproducible(self):
         crystal = load_mol(CIF_SPIRO)
         calc = AIMNet2Calculator("aimnet2", deterministic=True)
         with warnings.catch_warnings():
@@ -894,11 +883,9 @@ class TestDeterministicMode:
 
         calc = AIMNet2Calculator("aimnet2", deterministic=deterministic, nb_threshold=0)
         data = self._caffeine_packed()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")  # packed layout without torch's deterministic mode
+        calc(dict(data), forces=True)
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
             calc(dict(data), forces=True)
-            with profile(activities=[ProfilerActivity.CPU]) as prof:
-                calc(dict(data), forces=True)
         ops = {e.key for e in prof.key_averages() if e.key.startswith("aimnet::conv_sv_2d_sp")}
         assert ops, "the packed layout must use the Warp ConvSV kernel"
         assert all(("_det_" in op) == deterministic for op in ops), ops
@@ -923,54 +910,39 @@ class TestDeterministicMode:
         data = self._caffeine_packed()
         if case == "coord_requires_grad":
             data["coord"].requires_grad_(True)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")  # packed layout without torch's deterministic mode
-            out = calc(dict(data), forces=case == "forces")
+        out = calc(dict(data), forces=case == "forces")
         assert bool(calls) == builds
         if case == "coord_requires_grad":
             # External autograd through the calculator reaches the gather backward.
             (grad,) = torch.autograd.grad(out["energy"].sum(), data["coord"])
             assert torch.isfinite(grad).all()
 
-    @staticmethod
-    def _packed_warnings(calc: AIMNet2Calculator, batched: bool = False) -> list[warnings.WarningMessage]:
-        """Packed-layout warnings from two evaluations of caffeine.
+    @pytest.mark.ase
+    def test_packed_layout_does_not_need_torch_deterministic_mode(self):
+        """The fixed-order sums replace torch's deterministic mode, so nothing asks for it (#160)."""
+        assert not torch.are_deterministic_algorithms_enabled()
+        calc = AIMNet2Calculator("aimnet2", deterministic=True, nb_threshold=0)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for _ in range(2):
+                calc(self._caffeine_packed(), forces=True)
+        assert not [w for w in caught if "use_deterministic_algorithms" in str(w.message)]
 
-        2D input always takes the packed layout; ``batched`` gives 3D input,
-        which stays dense up to ``nb_threshold`` atoms.
-        """
-        mol = load_mol(CAFFEINE_FILE)
+    @pytest.mark.ase
+    def test_packed_layout_matches_dense_layout(self):
+        """The fixed-order packed path agrees with the dense layout within float32 rounding."""
+        dense, packed = self._repeat_taxol(nb_threshold=200)[0], self._repeat_taxol(nb_threshold=0)[0]
+        torch.testing.assert_close(packed["energy"], dense["energy"], atol=1e-4, rtol=1e-6)
+        torch.testing.assert_close(packed["forces"], dense["forces"], atol=1e-4, rtol=1e-4)
+
+    @pytest.mark.ase
+    def test_packed_layout_matches_default_path(self):
+        mol = load_mol(TAXOL_FILE)
         data = {
             "coord": torch.as_tensor(mol["coord"], dtype=torch.float32, device="cuda"),
             "numbers": torch.as_tensor(mol["numbers"], device="cuda"),
             "charge": torch.zeros(1, device="cuda"),
         }
-        if batched:
-            data["coord"] = data["coord"].unsqueeze(0)
-            data["numbers"] = data["numbers"].unsqueeze(0)
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            for _ in range(2):
-                calc(dict(data), forces=True)
-        return [w for w in caught if "packed neighbor-list layout" in str(w.message)]
-
-    @pytest.mark.ase
-    def test_packed_layout_warns_once_without_torch_deterministic(self):
-        assert not torch.are_deterministic_algorithms_enabled()
-        calc = AIMNet2Calculator("aimnet2", deterministic=True, nb_threshold=0)
-        assert len(self._packed_warnings(calc)) == 1
-
-    @pytest.mark.ase
-    def test_packed_layout_does_not_warn_with_torch_deterministic(self, torch_deterministic):
-        calc = AIMNet2Calculator("aimnet2", deterministic=True, nb_threshold=0)
-        assert self._packed_warnings(calc) == []
-
-    @pytest.mark.ase
-    def test_dense_layout_does_not_warn(self):
-        calc = AIMNet2Calculator("aimnet2", deterministic=True)
-        assert self._packed_warnings(calc, batched=True) == []
-
-    @pytest.mark.ase
-    def test_packed_layout_does_not_warn_without_deterministic(self):
-        calc = AIMNet2Calculator("aimnet2", nb_threshold=0)
-        assert self._packed_warnings(calc) == []
+        outs = [AIMNet2Calculator("aimnet2", deterministic=det)(dict(data), forces=True) for det in (False, True)]
+        torch.testing.assert_close(outs[1]["energy"], outs[0]["energy"], atol=1e-4, rtol=1e-6)
+        torch.testing.assert_close(outs[1]["forces"], outs[0]["forces"], atol=1e-4, rtol=1e-4)
