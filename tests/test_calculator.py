@@ -2295,6 +2295,60 @@ class TestDeterministicMode:
         assert torch.allclose(r["energy"].double(), rd["energy"].double(), atol=1e-6)
         assert torch.allclose(r["forces"].double(), rd["forces"].double(), atol=1e-5)
 
+    @staticmethod
+    def _float_accumulations(calc: AIMNet2Calculator, data: dict, **kwargs) -> set[str]:
+        """Order-dependent floating-point accumulation ops dispatched by one evaluation, backward included."""
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class Recorder(TorchDispatchMode):
+            def __init__(self):
+                super().__init__()
+                self.seen: set[str] = set()
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                kwargs = kwargs or {}
+                name = func.__name__
+                accumulates = "index_add" in name or "scatter_add" in name or "scatter_reduce" in name
+                if "index_put" in name:
+                    accumulates = bool(kwargs.get("accumulate", len(args) > 3 and args[3]))
+                if accumulates and any(isinstance(a, torch.Tensor) and a.is_floating_point() for a in args):
+                    self.seen.add(name)
+                return func(*args, **kwargs)
+
+        with Recorder() as recorder:
+            calc(dict(data), **kwargs)
+        return recorder.seen
+
+    @pytest.mark.parametrize("train", [False, True])
+    def test_packed_layout_has_no_order_dependent_sums(self, water_molecule, train):
+        """deterministic=True replaces every index_add/scatter_add_ of the packed forward and backward (#160)."""
+        dimer = {
+            "coord": torch.cat([water_molecule["coord"], water_molecule["coord"] + 3.0]),
+            "numbers": torch.cat([water_molecule["numbers"], water_molecule["numbers"]]),
+            "charge": torch.zeros(2),
+            "mol_idx": torch.tensor([0, 0, 0, 1, 1, 1]),
+        }
+        default = AIMNet2Calculator("aimnet2", nb_threshold=0, device="cpu", train=train)
+        # The check must be able to see what it rules out.
+        assert {"index_add.default", "scatter_add_.default"} <= self._float_accumulations(default, dimer, forces=True)
+        calc = AIMNet2Calculator("aimnet2", nb_threshold=0, device="cpu", deterministic=True, train=train)
+        assert self._float_accumulations(calc, dimer, forces=True) == set()
+
+    def test_packed_layout_repeats_bitwise(self, water_molecule):
+        calc = AIMNet2Calculator("aimnet2", nb_threshold=0, device="cpu", deterministic=True)
+        outs = [calc(dict(water_molecule), forces=True) for _ in range(3)]
+        for out in outs[1:]:
+            assert torch.equal(out["energy"], outs[0]["energy"])
+            assert torch.equal(out["forces"], outs[0]["forces"])
+
+    def test_deterministic_hessian_matches_default(self, water_molecule):
+        calc = AIMNet2Calculator("aimnet2", nb_threshold=0, device="cpu")
+        calc_det = AIMNet2Calculator("aimnet2", nb_threshold=0, device="cpu", deterministic=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")  # no per-sample vmap fallback in the fixed-order sums
+            h_det = calc_det(dict(water_molecule), hessian=True)["hessian"]
+        torch.testing.assert_close(h_det, calc(dict(water_molecule), hessian=True)["hessian"], atol=1e-4, rtol=1e-4)
+
     def test_deterministic_warns_for_ewald(self, water_molecule):
         calc = AIMNet2Calculator("aimnet2", nb_threshold=0, device="cpu", deterministic=True)
         calc.set_lrcoulomb_method("ewald")
