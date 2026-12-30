@@ -63,10 +63,14 @@ def set_grad_tensors(
     """
     saved_for_grad: dict[str, Tensor] = {}
     external_strain_inputs: dict[str, Tensor] | None = None
+    cell = data.get("cell")
+    caller_needs_diff = (not forces and not stress and data["coord"].requires_grad) or (
+        isinstance(cell, Tensor) and cell.requires_grad
+    )
     if forces or hessian:
         data["coord"].requires_grad_(True)
         saved_for_grad["coord"] = data["coord"]
-    if dftd3_differentiable and (hessian or stress):
+    if dftd3_differentiable and (hessian or stress or caller_needs_diff):
         data["_dftd3_differentiable"] = torch.empty(0, dtype=torch.bool, device=data["coord"].device)
     if stress:
         assert "cell" in data and data["cell"] is not None, "Stress calculation requires cell"

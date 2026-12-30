@@ -7,6 +7,7 @@ atoms only, one trailing dummy atom, ``mol_idx``, and ``nbmat``/``shifts``
 (plus long-range lists) whose fill value is the dummy's index.
 """
 
+import math
 from collections.abc import Iterable, Mapping
 from typing import cast
 
@@ -90,11 +91,12 @@ def neighbor_cutoffs(model: nn.Module) -> dict[str, CutoffSpec]:
                 )
             _set_cutoff(cutoffs, "_coulomb", (module.method, float(module.ewald_accuracy)))
         elif isinstance(module, DFTD3):
-            raise NotImplementedError(
-                "Stress training is not available for a model carrying a tabulated DFT-D3 module: it contributes "
-                "no cell gradient, so the stress would silently omit most of the dispersion virial. Use D3TS, or "
-                "train without the module and add dispersion in the calculator."
-            )
+            cutoff = float(module.smoothing_off)
+            if not math.isfinite(cutoff) or cutoff <= 0:
+                raise ValueError(
+                    f"Stress training requires a finite positive DFTD3 cutoff (smoothing_off), got {cutoff}."
+                )
+            _set_cutoff(cutoffs, "_dftd3", cutoff)
         elif isinstance(module, D3TS):
             _set_cutoff(cutoffs, "_dftd3", D3TS_CUTOFF)
     return cutoffs

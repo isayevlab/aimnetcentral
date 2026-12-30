@@ -1547,12 +1547,16 @@ class DFTD3(nn.Module):
     ) -> dict[str, Tensor] | tuple[dict[str, Tensor], ExternalDerivativeTerms | None]:
         """Compute DFT-D3 energy and optional explicit derivative terms.
 
-        The embedded path returns an autograd-capable energy only when the
-        coordinate or explicit calculator strain inputs require it. Explicit
-        derivative requests return detached energy and derivative terms.
-        The strain-wrapper kwargs are for direct differentiable callers; the
-        calculator uses explicit derivative terms for stress because DFT-D3 has
-        no trainable parameters.
+        The embedded path uses the fast first-order ``_DFTD3EnergyFunction``
+        kernel for energy/forces and routes through the pure-torch
+        ``_compute_energy_torch`` path when ``hessian=True`` or when
+        ``"_dftd3_differentiable"`` or ``"_deterministic"`` is present in
+        ``data`` (without explicit derivative terms), preserving exact second
+        derivatives, cell/strain gradients, and fixed-order reductions.
+        Explicit derivative requests return detached energy and derivative
+        terms. The strain-wrapper kwargs are for direct differentiable callers;
+        the calculator uses explicit derivative terms for stress on external
+        DFT-D3 because DFT-D3 has no trainable parameters.
 
         The returned virial follows the calculator-side external-derivative
         convention: ``get_derivatives`` subtracts ``terms.virial.mT`` from the
@@ -1560,7 +1564,7 @@ class DFTD3(nn.Module):
         ``dE/dscaling`` in :class:`tests.test_dftd3.TestDFTD3ForwardTerms`.
         """
         derivative_terms = compute_forces or compute_virial
-        differentiable = "_dftd3_differentiable" in data
+        differentiable = "_dftd3_differentiable" in data or nbops.is_deterministic(data)
         if hessian or (not derivative_terms and differentiable):
             if hessian and derivative_terms:
                 raise ValueError("hessian=True uses differentiable DFTD3 energy; do not request explicit terms")

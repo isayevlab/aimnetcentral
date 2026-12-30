@@ -1,5 +1,3 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: MIT
 """Regression tests for embedded tabulated DFT-D3 Hessian and stress (issue #132).
 
 Verifies that a tabulated ``DFTD3`` module inside a model's own module tree
@@ -55,7 +53,6 @@ def _fd_hessian(energy_fn, coord_flat, step=5e-3):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.gpu
 class TestEmbeddedDFTD3Hessian:
     """Embedded tabulated DFTD3 Hessian through the differentiable path."""
 
@@ -155,15 +152,19 @@ def _setup_pbc_data(coord_real, cell_value, numbers_real, device, cutoff=8.0):
     pbc = torch.tensor([True, True, True], device=device)
     batch_idx_real = torch.zeros(n_real, dtype=torch.int32, device=device)
 
-    nbmat_real, _, shifts_real = neighbor_list(
+    max_neighbors = 512
+    nbmat_real, num_neighbors, shifts_real = neighbor_list(
         positions=coord_real,
         cutoff=cutoff,
         cell=cell_value.unsqueeze(0),
         pbc=pbc,
         batch_idx=batch_idx_real,
-        max_neighbors=64,
+        max_neighbors=max_neighbors,
         half_fill=False,
         fill_value=pad_idx,
+    )
+    assert int(num_neighbors.max().item()) <= max_neighbors, (
+        f"Neighbor list overflowed max_neighbors={max_neighbors} (max count {int(num_neighbors.max().item())})"
     )
 
     coord = torch.cat([coord_real, coord_real.new_zeros((1, 3))], dim=0)
@@ -192,7 +193,6 @@ def _setup_pbc_data(coord_real, cell_value, numbers_real, device, cutoff=8.0):
     return data
 
 
-@pytest.mark.gpu
 class TestEmbeddedDFTD3Stress:
     """Embedded tabulated DFTD3 cell gradient / stress through the differentiable path."""
 
@@ -221,6 +221,7 @@ class TestEmbeddedDFTD3Stress:
         assert grad_scaling is not None
         assert grad_scaling.abs().sum() > 0, "Cell gradient is zero — differentiable path not active"
 
+    @pytest.mark.slow
     def test_embedded_strain_grad_matches_fd(self, pbc_crystal_small, device):
         """Embedded strain gradient (via _dftd3_differentiable) matches FD."""
         coord_real = pbc_crystal_small["coord"].to(device=device, dtype=torch.float64)
@@ -284,9 +285,9 @@ class TestEmbeddedDFTD3Stress:
         _grad_coord, grad_scaling = torch.autograd.grad(out["energy"].sum(), (coord_unstrained, scaling))
 
         # External convention: -terms.virial.mT == dE/dscaling
-        # External virial uses float32 kernel; embedded path is float64 — expect ~1e-3 mismatch
-        torch.testing.assert_close(grad_scaling, (-external_virial.mT).double(), rtol=2e-3, atol=2e-3)
+        torch.testing.assert_close(grad_scaling, (-external_virial.mT).double(), rtol=1e-4, atol=1e-4)
 
+    @pytest.mark.slow
     def test_embedded_pbc_hessian_matches_fd(self, pbc_crystal_small, device):
         """PBC Hessian (force→Hessian FD) through embedded (flag) path matches FD."""
         coord_real = pbc_crystal_small["coord"].to(device=device, dtype=torch.float64)
@@ -377,3 +378,156 @@ class TestEmbeddedDFTD3Stress:
 
             torch.testing.assert_close(e_torch, e_kernel, rtol=1e-12, atol=1e-12)
             torch.testing.assert_close(e_torch, torch.zeros_like(e_torch), rtol=1e-12, atol=1e-12)
+
+
+def _make_embedded_dftd3_calc(device, *, deterministic: bool = False, train: bool = False, cutoff: float = 8.0):
+    """Build a minimal AIMNet2Calculator wrapping an embedded tabulated DFTD3."""
+    from aimnet.calculators import AIMNet2Calculator
+
+    dispersion = DFTD3(s8=0.3908, a1=0.5660, a2=3.1280, cutoff=cutoff)
+
+    class _EmbeddedDFTD3Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.cutoff = 5.0
+            self.outputs = torch.nn.ModuleDict({"d3bj": dispersion})
+            self._metadata = {
+                "cutoff": 5.0,
+                "needs_coulomb": False,
+                "needs_dispersion": False,
+                "has_embedded_lr": True,
+                "has_embedded_d3ts": False,
+                "implemented_species": [1, 6, 7, 8],
+            }
+
+        def forward(self, data: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+            data = nbops.set_nb_mode(data)
+            data = nbops.calc_masks(data)
+            return self.outputs["d3bj"](data)
+
+    AIMNet2Calculator._constructed_families.clear()
+    calc = AIMNet2Calculator(_EmbeddedDFTD3Model(), device=device, deterministic=deterministic, train=train)
+    return calc, dispersion
+
+
+class TestEmbeddedDFTD3CalculatorIntegration:
+    """Calculator-level routing for embedded tabulated DFTD3."""
+
+    def test_train_forces_fast_path_skips_torch_path(self, device, monkeypatch):
+        """train=True with forces=True keeps the fast kernel path (no _compute_energy_torch)."""
+        calc, dispersion = _make_embedded_dftd3_calc(device, train=True)
+        calls = 0
+        orig = dispersion._compute_energy_torch
+
+        def _spy(data):
+            nonlocal calls
+            calls += 1
+            return orig(data)
+
+        monkeypatch.setattr(dispersion, "_compute_energy_torch", _spy)
+        data = {
+            "coord": torch.tensor([[0.0, 0.0, 0.0], [1.65, 0.10, 0.0], [-0.24, 1.45, 0.20]], device=device),
+            "numbers": torch.tensor([6, 8, 1], device=device),
+            "charge": 0.0,
+        }
+        res_train = calc.eval(dict(data), forces=True)
+        assert calls == 0, "train=True, forces=True should not enter _compute_energy_torch"
+        assert torch.isfinite(res_train["forces"]).all()
+        assert res_train["forces"].abs().sum() > 0
+
+        res_hess = calc.eval(dict(data), hessian=True)
+        assert calls == 1
+        torch.testing.assert_close(res_train["forces"].detach(), res_hess["forces"].detach(), rtol=1e-4, atol=1e-4)
+
+    def test_caller_owned_coord_and_cell_requires_grad(self, device):
+        """Caller-attached coord/cell autograd graphs activate the differentiable path."""
+        calc, _ = _make_embedded_dftd3_calc(device)
+        calc_train, _ = _make_embedded_dftd3_calc(device, train=True)
+
+        # 1. External Hessian over calc.eval(data) with coord.requires_grad=True
+        coord0 = torch.tensor([[0.0, 0.0, 0.0], [1.65, 0.10, 0.0], [-0.24, 1.45, 0.20]], device=device)
+        numbers = torch.tensor([6, 8, 1], device=device)
+
+        def energy_fn(c):
+            return calc.eval({"coord": c, "numbers": numbers, "charge": 0.0})["energy"].sum()
+
+        h_external = torch.autograd.functional.hessian(energy_fn, coord0)
+        h_calc = calc.eval({"coord": coord0, "numbers": numbers, "charge": 0.0}, hessian=True)["hessian"]
+        assert torch.isfinite(h_external).all()
+        assert h_external.abs().sum() > 0
+        torch.testing.assert_close(h_external, h_calc, rtol=1e-4, atol=1e-4)
+
+        # 2. Caller-owned cell.requires_grad=True (forces=False on eval, and forces=True with train=True)
+        pbc_coord = torch.tensor([[0.0, 0.0, 0.0], [1.65, 0.10, 0.0], [2.50, 2.50, 2.50]], device=device)
+        pbc_numbers = torch.tensor([6, 8, 6], device=device)
+        cell0 = torch.eye(3, device=device) * 5.0
+
+        delta = 1e-3
+        fd_grad_cell = torch.zeros_like(cell0)
+        for i in range(3):
+            for j in range(3):
+                c_p = cell0.clone()
+                c_p[i, j] += delta
+                c_m = cell0.clone()
+                c_m[i, j] -= delta
+                e_p = calc.eval({"coord": pbc_coord, "numbers": pbc_numbers, "charge": 0.0, "cell": c_p})["energy"]
+                e_m = calc.eval({"coord": pbc_coord, "numbers": pbc_numbers, "charge": 0.0, "cell": c_m})["energy"]
+                fd_grad_cell[i, j] = (e_p.item() - e_m.item()) / (2 * delta)
+
+        for active_calc, forces_flag in ((calc, False), (calc_train, True)):
+            cell_leaf = cell0.clone().requires_grad_(True)
+            out = active_calc.eval(
+                {"coord": pbc_coord, "numbers": pbc_numbers, "charge": 0.0, "cell": cell_leaf},
+                forces=forces_flag,
+            )
+            (grad_cell,) = torch.autograd.grad(out["energy"].sum(), cell_leaf)
+            assert torch.isfinite(grad_cell).all()
+            assert grad_cell.abs().sum() > 0
+            torch.testing.assert_close(grad_cell, fd_grad_cell, rtol=2e-2, atol=1e-3)
+
+    def test_deterministic_mode_routes_embedded_dftd3_through_torch_path(self, device, monkeypatch):
+        """deterministic=True routes embedded DFTD3 through the pure-torch fixed-order path."""
+        calc, dispersion = _make_embedded_dftd3_calc(device, deterministic=True)
+        calls = 0
+        orig = dispersion._compute_energy_torch
+
+        def _spy(data):
+            nonlocal calls
+            calls += 1
+            return orig(data)
+
+        monkeypatch.setattr(dispersion, "_compute_energy_torch", _spy)
+        mol_data = {
+            "coord": torch.tensor([[0.0, 0.0, 0.0], [1.65, 0.10, 0.0], [-0.24, 1.45, 0.20]], device=device),
+            "numbers": torch.tensor([6, 8, 1], device=device),
+            "charge": 0.0,
+        }
+        pbc_data = {
+            "coord": torch.tensor([[0.0, 0.0, 0.0], [1.65, 0.10, 0.0], [2.50, 2.50, 2.50]], device=device),
+            "numbers": torch.tensor([6, 8, 6], device=device),
+            "charge": 0.0,
+            "cell": torch.eye(3, device=device) * 5.0,
+        }
+
+        e1 = calc.eval(dict(mol_data))
+        e2 = calc.eval(dict(mol_data))
+        assert calls == 2
+        assert torch.equal(e1["energy"], e2["energy"])
+
+        f1 = calc.eval(dict(mol_data), forces=True)
+        f2 = calc.eval(dict(mol_data), forces=True)
+        assert calls == 4
+        assert torch.equal(f1["energy"], f2["energy"])
+        assert torch.equal(f1["forces"], f2["forces"])
+
+        s1 = calc.eval(dict(pbc_data), forces=True, stress=True)
+        s2 = calc.eval(dict(pbc_data), forces=True, stress=True)
+        assert calls == 6
+        assert torch.equal(s1["energy"], s2["energy"])
+        assert torch.equal(s1["forces"], s2["forces"])
+        assert torch.equal(s1["stress"], s2["stress"])
+
+        h1 = calc.eval(dict(mol_data), hessian=True)
+        assert calls == 7
+        assert torch.isfinite(h1["hessian"]).all()
+        assert h1["hessian"].abs().sum() > 0

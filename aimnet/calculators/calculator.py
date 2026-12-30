@@ -412,8 +412,9 @@ class AIMNet2Calculator:
                 self.external_dftd3 = self.external_dftd3.to(self.device)
 
         # A tabulated DFT-D3 left inside the model tree reaches autograd through a
-        # first-order-only Function, so second derivatives and cell gradients are
-        # silently wrong. Detect it once; the affected requests are refused below.
+        # first-order-only Function, so second derivatives and cell gradients need
+        # the differentiable torch path. Detect it once so set_grad_tensors can
+        # signal DFTD3 via ``_dftd3_differentiable`` when required.
         self._embedded_tabulated_dftd3 = has_embedded_tabulated_dftd3(self.model)
 
         # Determine if model has long-range modules (embedded or external).
@@ -1739,7 +1740,13 @@ class AIMNet2Calculator:
             data["_aev_inference_constants"] = cached[1]
         if model_prepared:
             # Captured intermediates must not escape into calculator state.
-            data, saved, _ = derivatives.set_grad_tensors(data, forces=forces, stress=stress, hessian=hessian)
+            data, saved, _ = derivatives.set_grad_tensors(
+                data,
+                forces=forces,
+                stress=stress,
+                hessian=hessian,
+                dftd3_differentiable=getattr(self, "_embedded_tabulated_dftd3", False),
+            )
         else:
             data = self.set_grad_tensors(data, forces=forces, stress=stress, hessian=hessian)
             saved = self._saved_for_grad
