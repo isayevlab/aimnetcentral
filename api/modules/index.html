@@ -4049,12 +4049,16 @@ to shared _lr suffix (nbmat_lr, shifts_lr) if not found.</p>
     <div class="doc doc-contents ">
 
         <p>Compute DFT-D3 energy and optional explicit derivative terms.</p>
-<p>The embedded path returns an autograd-capable energy only when the
-coordinate or explicit calculator strain inputs require it. Explicit
-derivative requests return detached energy and derivative terms.
-The strain-wrapper kwargs are for direct differentiable callers; the
-calculator uses explicit derivative terms for stress because DFT-D3 has
-no trainable parameters.</p>
+<p>The embedded path uses the fast first-order <code>_DFTD3EnergyFunction</code>
+kernel for energy/forces and routes through the pure-torch
+<code>_compute_energy_torch</code> path when <code>hessian=True</code> or when
+<code>"_dftd3_differentiable"</code> or <code>"_deterministic"</code> is present in
+<code>data</code> (without explicit derivative terms), preserving exact second
+derivatives, cell/strain gradients, and fixed-order reductions.
+Explicit derivative requests return detached energy and derivative
+terms. The strain-wrapper kwargs are for direct differentiable callers;
+the calculator uses explicit derivative terms for stress on external
+DFT-D3 because DFT-D3 has no trainable parameters.</p>
 <p>The returned virial follows the calculator-side external-derivative
 convention: <code>get_derivatives</code> subtracts <code>terms.virial.mT</code> from the
 strain gradient (the same path DSF uses). FD-validated against
@@ -4063,22 +4067,7 @@ strain gradient (the same path DSF uses). FD-validated against
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>aimnet/modules/lr.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">1522</span>
-<span class="normal">1523</span>
-<span class="normal">1524</span>
-<span class="normal">1525</span>
-<span class="normal">1526</span>
-<span class="normal">1527</span>
-<span class="normal">1528</span>
-<span class="normal">1529</span>
-<span class="normal">1530</span>
-<span class="normal">1531</span>
-<span class="normal">1532</span>
-<span class="normal">1533</span>
-<span class="normal">1534</span>
-<span class="normal">1535</span>
-<span class="normal">1536</span>
-<span class="normal">1537</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">1537</span>
 <span class="normal">1538</span>
 <span class="normal">1539</span>
 <span class="normal">1540</span>
@@ -4224,7 +4213,27 @@ strain gradient (the same path DSF uses). FD-validated against
 <span class="normal">1680</span>
 <span class="normal">1681</span>
 <span class="normal">1682</span>
-<span class="normal">1683</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span>
+<span class="normal">1683</span>
+<span class="normal">1684</span>
+<span class="normal">1685</span>
+<span class="normal">1686</span>
+<span class="normal">1687</span>
+<span class="normal">1688</span>
+<span class="normal">1689</span>
+<span class="normal">1690</span>
+<span class="normal">1691</span>
+<span class="normal">1692</span>
+<span class="normal">1693</span>
+<span class="normal">1694</span>
+<span class="normal">1695</span>
+<span class="normal">1696</span>
+<span class="normal">1697</span>
+<span class="normal">1698</span>
+<span class="normal">1699</span>
+<span class="normal">1700</span>
+<span class="normal">1701</span>
+<span class="normal">1702</span>
+<span class="normal">1703</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span>
     <span class="bp">self</span><span class="p">,</span>
     <span class="n">data</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">],</span>
     <span class="o">*</span><span class="p">,</span>
@@ -4237,12 +4246,16 @@ strain gradient (the same path DSF uses). FD-validated against
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]</span> <span class="o">|</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">],</span> <span class="n">ExternalDerivativeTerms</span> <span class="o">|</span> <span class="kc">None</span><span class="p">]:</span>
 <span class="w">    </span><span class="sd">&quot;&quot;&quot;Compute DFT-D3 energy and optional explicit derivative terms.</span>
 
-<span class="sd">    The embedded path returns an autograd-capable energy only when the</span>
-<span class="sd">    coordinate or explicit calculator strain inputs require it. Explicit</span>
-<span class="sd">    derivative requests return detached energy and derivative terms.</span>
-<span class="sd">    The strain-wrapper kwargs are for direct differentiable callers; the</span>
-<span class="sd">    calculator uses explicit derivative terms for stress because DFT-D3 has</span>
-<span class="sd">    no trainable parameters.</span>
+<span class="sd">    The embedded path uses the fast first-order ``_DFTD3EnergyFunction``</span>
+<span class="sd">    kernel for energy/forces and routes through the pure-torch</span>
+<span class="sd">    ``_compute_energy_torch`` path when ``hessian=True`` or when</span>
+<span class="sd">    ``&quot;_dftd3_differentiable&quot;`` or ``&quot;_deterministic&quot;`` is present in</span>
+<span class="sd">    ``data`` (without explicit derivative terms), preserving exact second</span>
+<span class="sd">    derivatives, cell/strain gradients, and fixed-order reductions.</span>
+<span class="sd">    Explicit derivative requests return detached energy and derivative</span>
+<span class="sd">    terms. The strain-wrapper kwargs are for direct differentiable callers;</span>
+<span class="sd">    the calculator uses explicit derivative terms for stress on external</span>
+<span class="sd">    DFT-D3 because DFT-D3 has no trainable parameters.</span>
 
 <span class="sd">    The returned virial follows the calculator-side external-derivative</span>
 <span class="sd">    convention: ``get_derivatives`` subtracts ``terms.virial.mT`` from the</span>
@@ -4250,8 +4263,9 @@ strain gradient (the same path DSF uses). FD-validated against
 <span class="sd">    ``dE/dscaling`` in :class:`tests.test_dftd3.TestDFTD3ForwardTerms`.</span>
 <span class="sd">    &quot;&quot;&quot;</span>
     <span class="n">derivative_terms</span> <span class="o">=</span> <span class="n">compute_forces</span> <span class="ow">or</span> <span class="n">compute_virial</span>
-    <span class="k">if</span> <span class="n">hessian</span><span class="p">:</span>
-        <span class="k">if</span> <span class="n">derivative_terms</span><span class="p">:</span>
+    <span class="n">differentiable</span> <span class="o">=</span> <span class="s2">&quot;_dftd3_differentiable&quot;</span> <span class="ow">in</span> <span class="n">data</span> <span class="ow">or</span> <span class="n">nbops</span><span class="o">.</span><span class="n">is_deterministic</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">hessian</span> <span class="ow">or</span> <span class="p">(</span><span class="ow">not</span> <span class="n">derivative_terms</span> <span class="ow">and</span> <span class="n">differentiable</span><span class="p">):</span>
+        <span class="k">if</span> <span class="n">hessian</span> <span class="ow">and</span> <span class="n">derivative_terms</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">&quot;hessian=True uses differentiable DFTD3 energy; do not request explicit terms&quot;</span><span class="p">)</span>
         <span class="n">energy_ev</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_compute_energy_torch</span><span class="p">(</span><span class="n">data</span><span class="p">)</span><span class="o">.</span><span class="n">double</span><span class="p">()</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">key_out</span> <span class="ow">in</span> <span class="n">data</span><span class="p">:</span>
