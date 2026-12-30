@@ -16,6 +16,7 @@ from torch import Tensor, nn
 from aimnet import nbops
 from aimnet.config import build_module, get_init_module, get_module, load_yaml
 from aimnet.data import SizeGroupedDataset
+from aimnet.models.utils import has_embedded_tabulated_dftd3
 from aimnet.modules import Forces
 
 
@@ -249,6 +250,7 @@ class _CompiledTrainingRunner(nn.Module):
         self.core = core
         self.target_keys = target_keys
         self.compile_training = compile_training
+        self._has_embedded_dftd3 = has_embedded_tabulated_dftd3(core)
         self._input_schema: tuple[tuple[str, int, torch.dtype, str, tuple[int, ...] | None], ...] | None = None
         self._input_keys: tuple[str, ...] = ()
         self._state_names: tuple[str, ...] = ()
@@ -379,6 +381,8 @@ class _CompiledTrainingRunner(nn.Module):
             else:
                 data["coord"] = torch.einsum("bni,bij->bnj", coord, strain)
             data["cell"] = cell @ strain
+            if self._has_embedded_dftd3:
+                data["_dftd3_differentiable"] = torch.empty(0, dtype=torch.bool, device=coord.device)
         data = apply_core(data)
         if self.need_forces or self.need_stress:
             inputs = (coord,) if strain is None else (coord, strain)

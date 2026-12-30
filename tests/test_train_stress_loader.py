@@ -207,6 +207,17 @@ def test_neighbor_cutoffs_follow_long_range_modules():
     assert ewald == {"": pytest.approx(4.6), "_coulomb": ("ewald", pytest.approx(1e-6))}
     d3ts = {"d3": {"class": "aimnet.modules.D3TS", "kwargs": {"a1": 0.4, "a2": 4.8, "s8": 0.3}}}
     assert neighbor_cutoffs(_build_model(d3ts)) == {"": pytest.approx(4.0), "_dftd3": pytest.approx(15.0)}
+    dftd3 = {
+        "dftd3": {
+            "class": "aimnet.modules.DFTD3",
+            "kwargs": {"s8": 0.3908, "a1": 0.5660, "a2": 3.1280, "cutoff": 8.5},
+        }
+    }
+    assert neighbor_cutoffs(_build_model(dftd3)) == {"": pytest.approx(4.0), "_dftd3": pytest.approx(8.5)}
+    dftd3_inf = _build_model(dftd3)
+    dftd3_inf.outputs["dftd3"].smoothing_off = float("inf")
+    with pytest.raises(ValueError, match="finite positive DFTD3 cutoff"):
+        neighbor_cutoffs(dftd3_inf)
     with pytest.raises(ValueError, match="ewald"):
         neighbor_cutoffs(_build_model(_lrcoulomb(method="simple")))
     with pytest.raises(NotImplementedError, match="dsf"):
@@ -267,6 +278,79 @@ def test_loader_ewald_stress_matches_calculator():
     calc = AIMNet2Calculator(base, device="cpu", needs_coulomb=True)
     calc.set_lrcoulomb_method("ewald")
     _assert_matches_calculator(model, calc)
+
+
+def test_loader_embedded_dftd3_stress_matches_calculator(tmp_path, monkeypatch):
+    """Embedded tabulated DFTD3 contributes its full dispersion virial during stress training."""
+    from aimnet.calculators import AIMNet2Calculator
+    from aimnet.train import train as train_module
+
+    d3_kwargs = {"s8": 0.3908, "a1": 0.5660, "a2": 3.1280, "cutoff": 8.0}
+    dftd3_extra = {"dftd3": {"class": "aimnet.modules.DFTD3", "kwargs": d3_kwargs}}
+    model = _build_model(dftd3_extra)
+
+    # 1. Matches calculator owning the same model with embedded DFTD3
+    # Align the calculator's dispersion neighbor cutoff with smoothing_off (8.0 A),
+    # since AIMNet2Calculator defaults embedded dispersion lists to at least 15.0 A.
+    calc_emb = AIMNet2Calculator(copy.deepcopy(model), device="cpu")
+    calc_emb.set_dftd3_cutoff(8.0)
+    _assert_matches_calculator(model, calc_emb)
+
+    # 2. Matches calculator with external DFTD3 (explicit virial kernel)
+    base = _build_model()
+    base.load_state_dict({k: v for k, v in model.state_dict().items() if not k.startswith("outputs.dftd3")})
+    base._metadata = {
+        "cutoff": 4.0,
+        "needs_coulomb": False,
+        "needs_dispersion": True,
+        "d3_params": {"s8": 0.3908, "a1": 0.5660, "a2": 3.1280},
+    }
+    calc_ext = AIMNet2Calculator(base, device="cpu", needs_dispersion=True)
+    calc_ext.set_dftd3_cutoff(8.0)
+    _assert_matches_calculator(model, calc_ext)
+
+    # 3. Full built-in stress training loop runs cleanly with embedded DFTD3
+    data_file = tmp_path / "periodic_dftd3.h5"
+    _write_dataset(data_file)
+    save = tmp_path / "weights_dftd3.pt"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    train_module.run(0, 1, _model_config(dftd3_extra), OmegaConf.to_yaml(_train_config(data_file)), None, str(save))
+    state = torch.load(save, weights_only=True)
+    assert state and all(torch.isfinite(v).all() for v in state.values() if v.is_floating_point())
+
+
+@pytest.mark.gpu
+def test_compiled_stress_runner_with_embedded_dftd3():
+    """Compiled AOTAutograd stress training traces and matches eager with embedded DFTD3."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from aimnet.train.neighbor_lists import neighbor_cutoffs
+    from aimnet.train.utils import build_compiled_training_runner, prepare_batch
+
+    dftd3_extra = {
+        "dftd3": {
+            "class": "aimnet.modules.DFTD3",
+            "kwargs": {"s8": 0.3908, "a1": 0.5660, "a2": 3.1280, "cutoff": 8.0},
+        }
+    }
+    model_eager = _build_model(dftd3_extra).cuda()
+    model_compiled = copy.deepcopy(model_eager)
+    (batch,), _ = _loader_batches(neighbor_cutoffs(model_eager))
+
+    eager = build_compiled_training_runner(model_eager, ("energy", "forces", "stress"), compile_training=False)
+    compiled = build_compiled_training_runner(model_compiled, ("energy", "forces", "stress"), compile_training=True)
+
+    pred_eager = eager(prepare_batch(dict(batch[0]), device="cuda"))
+    pred_compiled = compiled(prepare_batch(dict(batch[0]), device="cuda"))
+
+    torch.testing.assert_close(pred_compiled["energy"], pred_eager["energy"], rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(pred_compiled["forces"], pred_eager["forces"], rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(pred_compiled["stress"], pred_eager["stress"], rtol=1e-4, atol=1e-4)
+
+    loss = pred_compiled["energy"].sum() + pred_compiled["forces"].pow(2).sum() + pred_compiled["stress"].pow(2).sum()
+    loss.backward()
+    grads = [p.grad for p in model_compiled.parameters() if p.grad is not None]
+    assert grads and all(torch.isfinite(g).all() for g in grads)
 
 
 def _dense_batch(natoms: int, nsamples: int = 2) -> dict:
