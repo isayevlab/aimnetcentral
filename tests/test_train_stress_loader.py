@@ -322,6 +322,8 @@ def test_loader_embedded_dftd3_stress_matches_calculator(tmp_path, monkeypatch):
 @pytest.mark.gpu
 def test_compiled_stress_runner_with_embedded_dftd3():
     """Compiled AOTAutograd stress training traces and matches eager with embedded DFTD3."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
     from aimnet.train.neighbor_lists import neighbor_cutoffs
     from aimnet.train.utils import build_compiled_training_runner, prepare_batch
 
