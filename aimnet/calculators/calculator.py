@@ -164,28 +164,32 @@ class AIMNet2Calculator:
         improves torch.compile compatibility and reduces memory usage.
         Set to True only when training the model.
     deterministic : bool
-        Route external DFT-D3 (and DSF Coulomb) through their differentiable
-        pure-torch paths instead of the atomics-based nvalchemiops CUDA
-        kernels. Default is False. On CUDA this makes repeated identical
-        evaluations bitwise reproducible only on the dense layout: 3D input
-        with at most ``nb_threshold`` atoms per system, no ``cell``, no
-        Hessian, and no caller-supplied ``mol_idx`` or ``nbmat``. On the
-        packed neighbor-list layout used otherwise, the calculator sorts the
-        neighbor rows it builds into a canonical order (a caller-supplied
-        ``nbmat`` is used as given) and the Warp convolution backward
-        gathers each atom's gradient in a fixed order instead of using
-        atomics, so energies and forces are also bitwise reproducible on CUDA
-        once ``torch.use_deterministic_algorithms(True)`` is enabled (a
-        one-time warning fires without it; the flag covers the per-molecule
-        ``scatter_add_`` sums and the backward of the neighbor gathers). CPU
-        always uses the packed layout;
-        repeated CPU evaluations have been bitwise identical in testing, but
-        that is not yet guaranteed. Ewald/PME Coulomb is not covered (a
-        one-time warning fires). Reproducibility also requires
-        the same batch composition and order, GPU, and software build;
-        changing any of them, or switching layout, shifts results at the
-        rounding level, which iterative optimizers can amplify. The static
-        DFTD3 cache does not apply in this mode.
+        Make repeated identical evaluations bitwise reproducible on CUDA.
+        Default is False. External DFT-D3 (and DSF Coulomb) take their
+        differentiable pure-torch paths instead of the atomics-based
+        nvalchemiops CUDA kernels. On the packed neighbor-list layout (used
+        above ``nb_threshold`` atoms, for periodic input, and for
+        caller-supplied ``mol_idx`` or ``nbmat``) the calculator also sorts
+        the neighbor rows it builds into a canonical order (a caller-supplied
+        ``nbmat`` is used as given), the Warp convolution backward gathers
+        each atom's gradient in a fixed order instead of using atomics, and
+        the neighbor-list gathers, their backward, and the per-molecule sums
+        use fixed-order (sorted-segment) sums instead of
+        ``index_add``/``scatter_add_``. Energies and forces are then bitwise
+        reproducible on both layouts without
+        ``torch.use_deterministic_algorithms``. CPU always uses the packed
+        layout and takes the same fixed-order sums. Not covered: Hessians
+        (``hessian=True`` keeps the atomic Warp ConvSV backward), stress with a
+        3D ``(B, 3, 3)`` cell (the per-atom strain and cell gathers),
+        Ewald/PME Coulomb (warns once), a caller-supplied batched
+        ``(B, N, M)`` ``nbmat`` (mode-2 Warp kernel), legacy TorchScript
+        models, and parameter gradients with ``train=True``. The fixed-order
+        sums support reverse-mode autodiff of any order and ``vmap``, but not
+        forward mode (``torch.func.jvp``/``jacfwd`` raise). Reproducibility also
+        requires the same batch composition and order, GPU, and software
+        build; changing any of them, or switching layout, shifts results at
+        the rounding level, which iterative optimizers can amplify. The
+        static DFTD3 cache does not apply in this mode.
     ensemble_member : int
         Zero-based member selected from a Hugging Face ensemble.
     revision : str | None
@@ -537,7 +541,6 @@ class AIMNet2Calculator:
         # deterministic, instead of the atomics-based nvalchemiops kernels.
         self._deterministic = bool(deterministic)
         self._warned_deterministic_lr = False
-        self._warned_deterministic_packed = False
         self.model.train(train)
         if not train:
             # Disable gradients on all parameters for inference mode
@@ -593,7 +596,7 @@ class AIMNet2Calculator:
     def _warn_cuda_graph_fallback(self, reason: str) -> None:
         """Warn once per calculator and reason that requested CUDA-graph replay is not used.
 
-        Mirrors ``_warn_deterministic_packed``: a flag on the instance, so long MD/optimization loops warn once.
+        Mirrors ``_warned_deterministic_lr``: a flag on the instance, so long MD/optimization loops warn once.
         """
         warned = self.__dict__.setdefault("_cuda_graph_warned", set())
         if reason in warned:
@@ -1979,7 +1982,6 @@ class AIMNet2Calculator:
             self._reject_unsupported_periodic_lr(data.get("cell"), data.get("pbc"))
         # Nothing to build when the whole input is padding; the caller returns zeros.
         if data["coord"].ndim == 2 and not self._packed_empty:
-            self._warn_deterministic_packed()
             # Skip neighbor list calculation if already provided
             if "nbmat" not in data:
                 streaming = "_inference_atoms_per_system" in data and self._can_use_inference_kernels(
@@ -2011,6 +2013,9 @@ class AIMNet2Calculator:
                     if cache_key is not None:
                         self._remember_static_nbmat(cache_key, raw_data, data)
             data = self.pad_input(data)
+        if self._deterministic:
+            # Neighbor gathers and per-molecule sums read this to take their fixed-order forms.
+            data["_deterministic"] = torch.tensor(True)
         return data
 
     @staticmethod
@@ -2027,23 +2032,6 @@ class AIMNet2Calculator:
 
         if WARP_CUDA_AVAILABLE:
             data["_nbmat_csr_ptr"], data["_nbmat_csr_idx"] = conv_sv_2d_sp_transpose(nbmat, nbmat.shape[0])
-
-    def _warn_deterministic_packed(self) -> None:
-        """Warn once that packed-layout determinism needs torch's deterministic mode."""
-        if (
-            not getattr(self, "_deterministic", False)
-            or getattr(self, "_warned_deterministic_packed", False)
-            or torch.device(self.device).type != "cuda"
-            or torch.are_deterministic_algorithms_enabled()
-        ):
-            return
-        warnings.warn(
-            "deterministic=True on the packed neighbor-list layout gives bitwise-reproducible "
-            "energies and forces only with torch.use_deterministic_algorithms(True) (set "
-            "CUBLAS_WORKSPACE_CONFIG=:4096:8 before CUDA starts, or pass warn_only=True).",
-            stacklevel=5,  # the caller of __call__
-        )
-        self._warned_deterministic_packed = True
 
     def _static_nbmat_cache_key(
         self,
@@ -2698,7 +2686,7 @@ class AIMNet2Calculator:
         """
         zero = data["coord"].new_zeros(())
         for tensor in (*data.values(), *self.model.parameters()):
-            if tensor.requires_grad:
+            if isinstance(tensor, Tensor) and tensor.requires_grad:
                 zero = zero + tensor.flatten()[:0].sum().to(zero)
         return zero
 
