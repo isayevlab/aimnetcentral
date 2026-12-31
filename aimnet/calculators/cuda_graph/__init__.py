@@ -6,8 +6,8 @@ handles the calls it supports with static-layout engines replayed as CUDA graphs
 * ``dense``: ``N <= nb_threshold`` (dense mode), shared model computation;
 * ``sparse``: ``N > nb_threshold`` (neighbor-list mode), shared model computation.
 
-Both paths use the shared optimized primitives only when ``inference_kernels=True``;
-eligible Coulomb calculations then use ``aimnet.kernels.coulomb_wp``.
+Both paths use the shared optimized primitives only when ``inference_kernels=True``: for
+models of the released size the kernels on blocks of atoms (``aimnet.kernels.atom_blocks_wp``).
 
 Every call it does not support runs on the regular code path, unchanged.
 """

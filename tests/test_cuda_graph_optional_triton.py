@@ -18,6 +18,8 @@ if not torch.cuda.is_available():
 @pytest.mark.parametrize("forces", [False, True], ids=["energy", "energy_forces"])
 def test_missing_triton_keeps_dense_graph_replay(monkeypatch, model, forces):
     """Exercise the real ImportError branch, not merely ``fused_aev=False``."""
+    # The kernels on blocks of atoms, which replace this path for released models, need no Triton.
+    monkeypatch.setattr(AIMNet2Calculator, "_supports_atom_blocks", lambda self: False)
     graph = AIMNet2Calculator(model, device="cuda", compile_model=False, cuda_graph=True, inference_kernels=True)
     regular = AIMNet2Calculator(model, device="cuda", compile_model=False, cuda_graph=False)
     molecule = load_mol(CAFFEINE_FILE)

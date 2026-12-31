@@ -283,13 +283,46 @@ def test_low_capability_warns_for_inference_kernels(monkeypatch, stub_model, fre
         AIMNet2Calculator(stub_model, device="cuda:0", inference_kernels=True)
 
 
+def test_old_warp_warns_for_inference_kernels(monkeypatch, stub_model):
+    monkeypatch.setattr(triton_support, "triton_unsupported_reason", lambda device: None)
+    monkeypatch.setattr(graph_options, "installed_versions", lambda: {**GOOD_VERSIONS, "warp-lang": "1.15.2"})
+    with pytest.warns(UserWarning, match=r"kernels on blocks of atoms are not used .* 1\.15\.2 is older than 1\.16"):
+        calc = AIMNet2Calculator(stub_model, device="cuda", inference_kernels=True)
+    assert not calc._has_atom_block_kernels()
+    # Graphs also need a newer nvalchemi-toolkit-ops, which these kernels do not use.
+    monkeypatch.setattr(
+        graph_options, "installed_versions", lambda: {**GOOD_VERSIONS, "nvalchemi-toolkit-ops": "0.4.1"}
+    )
+    assert graph_options.atom_blocks_dependency_problem() is None
+
+
 def test_force_tolerance_rejects_differences_above_fp32_noise():
     ref = {"energy": torch.zeros(1), "charges": torch.zeros(1, 4), "forces": torch.ones(1, 4, 3)}
     same = (torch.zeros(1), ref["forces"] + 1e-5, torch.zeros(1, 4))
-    cache_module.CUDAGraphCache._compare(*same, ref, forces=True, B=1, N=4)  # within noise: accepted
+    numbers = torch.ones(4, dtype=torch.long)
+    cache_module.CUDAGraphCache._compare(*same, ref, forces=True, B=1, N=4, numbers=numbers)
     off = (torch.zeros(1), ref["forces"] + 5e-4, torch.zeros(1, 4))
     with pytest.raises(RuntimeError, match="forces"):
-        cache_module.CUDAGraphCache._compare(*off, ref, forces=True, B=1, N=4)
+        cache_module.CUDAGraphCache._compare(*off, ref, forces=True, B=1, N=4, numbers=numbers)
+
+
+def test_graph_admission_checks_each_structure_without_padding():
+    numbers = torch.tensor([[1, 0, 0, 0], [1, 1, 1, 1]])
+    ref = {"energy": torch.zeros(2), "charges": torch.zeros(2, 4), "forces": torch.zeros(2, 4, 3)}
+    ref["forces"][1, 0, 0] = 100
+    # The third row is a graph capacity filler, never a third reference structure.
+    e, f, q = torch.zeros(3), torch.zeros(3, 4, 3), torch.zeros(3, 4)
+    e[1:] = torch.tensor([1e-5, 1.0])
+    f[1] = ref["forces"][1]
+    compare = cache_module.CUDAGraphCache._compare
+    compare(e, f, q, ref, True, 2, 4, numbers)
+    e[0] = 1e-5
+    with pytest.raises(RuntimeError, match="energy"):
+        compare(e, f, q, ref, True, 2, 4, numbers)
+    e[0] = 0
+    f[0, 0, 0] = 5e-4
+    with pytest.raises(RuntimeError, match="forces"):
+        compare(e, f, q, ref, True, 2, 4, numbers)
 
 
 class _Driver:

@@ -23,11 +23,18 @@ from aimnet.modules.lr import ExternalDerivativeTerms, _require_pme_capable_nval
 
 from . import derivatives
 from ._cuda_lock import cuda_work
-from ._graph_options import cuda_graph_enabled, external_stacklevel
+from ._graph_options import (
+    atom_blocks_dependency_problem,
+    cuda_graph_enabled,
+    cuda_graph_platform_problem,
+    external_stacklevel,
+)
+from ._model_contract import ModelContract
 from .neighbors import (  # noqa: F401  (re-exported for backwards compatibility)
     AdaptiveNeighborList,
     StaticInputCache,
     _add_padding_row,
+    _packed_d3_cutoff,
     _wrap_fractional,
     maybe_pad_dim0,
     maybe_unpad_dim0,
@@ -157,7 +164,8 @@ class AIMNet2Calculator:
         external DFTD3 terms for repeated static CUDA inputs. Default is False.
         This opt-in cache is limited to exact reuse of the same non-periodic
         2D input tensors and is bypassed for Hessian, stress, training,
-        caller-supplied ``mol_idx``, and caller-supplied ``nbmat``.
+        caller-supplied ``mol_idx``, caller-supplied ``nbmat``, and calls
+        evaluated on blocks of atoms (``inference_kernels``).
     train : bool
         Whether to enable training mode. Default is False (inference mode).
         When False, all model parameters have requires_grad=False, which
@@ -233,12 +241,15 @@ class AIMNet2Calculator:
         the compiled forward. :meth:`clear_cuda_graphs` releases the
         captured graphs and their memory pool.
     inference_kernels : bool
-        Use the shared optimized AEV/ConvSV and streaming full-Coulomb
-        inference primitives on eligible CUDA calls. Default is ``False``.
-        The Triton kernels among them need compute capability >= 8.0 and an
-        importable ``triton``; otherwise the equivalent PyTorch expressions
-        run (warned once). No effect on compiled calls
-        (``compile_model=True``); inside CUDA-graph replays they are used.
+        Use first-order inference kernels on eligible CUDA calls. Default is
+        ``False``. Stock closed-shell models of the released size run on
+        blocks of four atoms without neighbor matrices (non-periodic, full
+        Coulomb; needs ``warp-lang >= 1.16``). Other eligible calls use the
+        shared AEV/ConvSV and streaming full-Coulomb kernels; the Triton
+        kernels among them need compute capability >= 8.0 and an importable
+        ``triton``, otherwise the equivalent PyTorch expressions run (warned
+        once). No effect on compiled calls (``compile_model=True``); inside
+        CUDA-graph replays they are used.
 
     Attributes
     ----------
@@ -316,6 +327,9 @@ class AIMNet2Calculator:
         self.device = str(torch.device(device))
         self.inference_kernels = bool(inference_kernels)
         self._inference_aev_cache = None
+        self._atom_block_contract: tuple[ModelContract, tuple[Any, ...]] | None = None  # see _supports_atom_blocks
+        self._atom_block_support: tuple[Any, bool] = (None, False)
+        self._atom_block_buffers: tuple[Any, Any] = (None, None)  # layout, buffers of the last regular call
         self.model: nn.Module
         self.external_coulomb: LRCoulomb | None = None
         self.external_dftd3: DFTD3 | None = None
@@ -563,11 +577,19 @@ class AIMNet2Calculator:
         if self.inference_kernels and on_cuda:
             from aimnet.kernels.triton_support import triton_unsupported_reason
 
+            problem = atom_blocks_dependency_problem()
+            if problem is not None:
+                warnings.warn(
+                    f"inference_kernels=True: the kernels on blocks of atoms are not used ({problem}); "
+                    "the other inference kernels run instead.",
+                    UserWarning,
+                    stacklevel=2,
+                )
             reason = triton_unsupported_reason(self.device)
             if reason is not None:
                 warnings.warn(
                     f"inference_kernels=True: the Triton inference kernels are not used ({reason}); "
-                    "the equivalent PyTorch expressions run instead.",
+                    "calls that are not evaluated on blocks of atoms run the equivalent PyTorch expressions instead.",
                     UserWarning,
                     stacklevel=2,
                 )
@@ -1464,7 +1486,10 @@ class AIMNet2Calculator:
         # an exception mid-eval cannot leave the calculator on the switched method.
         self._pbc_coulomb_restore = None
         try:
-            data = self.prepare_input(data, hessian=hessian)
+            if self.inference_kernels and not (stress or hessian) and self._has_stock_steps():
+                data = self._prepare_input(data, hessian=False, features_only=False, atom_blocks=True)
+            else:
+                data = self.prepare_input(data, hessian=hessian)
             if self._packed_empty:
                 assert self._packed_layout is not None
                 return self._empty_output(data, self._packed_layout, forces=forces, stress=stress, hessian=hessian)
@@ -1720,6 +1745,101 @@ class AIMNet2Calculator:
             and (model_prepared or self._compiled_forward is None)
         )
 
+    def _supports_atom_blocks(self) -> bool:
+        """Whether the kernels on blocks of atoms (``aimnet.kernels.atom_blocks_wp``) are selected and fit this model.
+
+        They do not form ``d_ij``, ``g_sv`` or a neighbor matrix. So the model must be the stock implementation without
+        hooks, as for CUDA-graph replay, and have the size of the released models. Checked again when the model changes.
+        """
+        if (
+            not self.inference_kernels
+            or self._deterministic
+            or torch.device(self.device).type != "cuda"
+            or torch.is_autocast_enabled("cuda")  # the kernels compute in float32
+        ):
+            return False
+        roots = (self.model, self.external_coulomb, self.external_dftd3)
+        contract = self._atom_block_contract
+        if contract is None or any(a is not b for a, b in zip(contract[1], roots, strict=True)):
+            contract = self._atom_block_contract = (ModelContract(*roots), roots)
+        token = contract[0].snapshot()
+        if token is None:
+            return False
+        if self._atom_block_support[0] != token:
+            self._atom_block_support = (token, self._has_atom_block_kernels())
+        return self._atom_block_support[1]
+
+    def _has_atom_block_kernels(self) -> bool:
+        if cuda_graph_platform_problem() is not None or atom_blocks_dependency_problem() is not None:
+            return False
+        from aimnet.kernels import WARP_CUDA_AVAILABLE
+        from aimnet.kernels.conv_sv_blocks_wp import supports_convolutions  # type: ignore[attr-defined]
+        from aimnet.kernels.dftd3_blocks_wp import supports_tables  # type: ignore[attr-defined]
+        from aimnet.kernels.mlp_blocks_wp import supports_mlp  # type: ignore[attr-defined]
+
+        model: Any = self.model
+        d3, sr = self.external_dftd3, model.outputs._modules.get("srcoulomb")
+        ranges = [model.aev.rc_s] + ([] if sr is None else [sr.rc])
+        tensors = [t for m in (model, d3) if m is not None for t in (*m.parameters(), *m.buffers())]
+        return (
+            WARP_CUDA_AVAILABLE
+            # The kernels read pointers. A module that was assigned later can be on another device.
+            and len({t.device for t in tensors}) == 1
+            and supports_convolutions(model.conv_a, model.conv_q, model.aev)
+            and model.afv.weight.dtype == torch.float32
+            and all(supports_mlp(mlp) for mlp in model.mlps)
+            # The block reduction sums exactly one energy per atom.
+            and supports_mlp(model.outputs.energy_mlp.mlp, scalar_output=True)
+            and all(rc.dtype == torch.float32 and float(rc) <= self._nblist.cutoff for rc in ranges)
+            and (
+                d3 is None or (d3.rcov.dtype == d3.r4r2.dtype == torch.float32 and supports_tables(d3.c6ab, d3.cn_ref))
+            )
+        )
+
+    def _has_stock_steps(self) -> bool:
+        """Whether neither a subclass nor the instance replaces one of ``_EVALUATION_STEPS``."""
+        return all(getattr(getattr(self, name), "__func__", None) is step for name, step in _EVALUATION_STEPS.items())
+
+    def _can_use_atom_blocks(self, data: dict[str, Tensor]) -> bool:
+        return (
+            self._can_use_inference_kernels(data)
+            and data.get("cell") is None
+            and "nbmat" not in data
+            and (self.external_coulomb is None or self._coulomb_cutoff == math.inf)
+            # Other intermediate results of the model are not formed.
+            and {*self.keys_out} <= {"energy", "charges", "spin_charges", "forces", "hessian", "stress", "aim"}
+            and self._supports_atom_blocks()
+        )
+
+    @torch.inference_mode(False)  # never inference tensors: the buffers are kept for later differentiable calls
+    @torch.no_grad()
+    def _add_atom_blocks(self, data: dict[str, Tensor], sizes: tuple[int, ...]) -> None:
+        """Blocks of atoms with neighbor lists for a regular call, which are rebuilt with more room if they overflow."""
+        from .neighbor_buffers import ReusableAtomBlocks
+
+        coord, numbers = data["coord"].detach().flatten(0, -2), data["numbers"].flatten().to(torch.int64)
+        dense, cutoff = data["coord"].ndim == 3, float(self._nblist.cutoff)
+        padded = dense and self._has_padding(data)
+        # Kernels of the last call may still read its buffers, so another stream and a shallow copy get new ones.
+        stream = torch.cuda.current_stream(coord.device).cuda_stream
+        layout = (sizes, coord.shape[0], padded, cutoff, coord.device, stream, id(self))
+        buffers = self._atom_block_buffers[1] if self._atom_block_buffers[0] == layout else None
+        capacity = min(max(sizes), 128) if buffers is None else buffers.capacity
+        while True:
+            if buffers is None:
+                buffers = ReusableAtomBlocks(cutoff, sizes, coord.shape[0], capacity, coord.device, padded)
+            blocks = buffers.fill(coord, numbers)
+            longest = int(buffers.counts.max())
+            if longest <= capacity:
+                break
+            capacity = buffers.capacity_for(longest, max(sizes))
+            buffers = None
+        self._atom_block_buffers = (layout, buffers)
+        data["_atom_blocks"] = blocks  # type: ignore[assignment]
+        if self.external_dftd3 is not None:
+            pairs = float(self.external_dftd3.smoothing_off) if dense else _packed_d3_cutoff(self)
+            data["_dftd3_pair_cutoff"] = torch.tensor(pairs, dtype=torch.float64, device="cpu")
+
     def _evaluate_prepared(self, data, *, forces=False, stress=False, hessian=False, model_prepared=False):
         """Shared model, external physics and derivative evaluation.
 
@@ -1734,10 +1854,14 @@ class AIMNet2Calculator:
             token = tuple((id(t), t._version) for t in (aev.rc_s, aev.eta_s, aev.shifts_s))
             cached = self._inference_aev_cache
             if cached is None or cached[0] != token:
-                cached = (token, aev.prepare_inference())
+                constants = aev.prepare_inference()
+                with torch.inference_mode(False):
+                    basis = torch.cat((constants[:2], aev.shifts_s.detach().to("cpu")))
+                cached = (token, constants, basis)
                 self._inference_aev_cache = cached
             data["_inference_kernels"] = torch.tensor(True)
             data["_aev_inference_constants"] = cached[1]
+            data["_block_basis"] = cached[2]
         if model_prepared:
             # Captured intermediates must not escape into calculator state.
             data, saved, _ = derivatives.set_grad_tensors(
@@ -1879,12 +2003,16 @@ class AIMNet2Calculator:
     def prepare_input(self, data: dict[str, Any], *, hessian: bool = False) -> dict[str, Tensor]:
         return self._prepare_input(data, hessian=hessian, features_only=False)
 
-    def _prepare_input(self, data: dict[str, Any], *, hessian: bool, features_only: bool) -> dict[str, Tensor]:
+    def _prepare_input(
+        self, data: dict[str, Any], *, hessian: bool, features_only: bool, atom_blocks: bool = False
+    ) -> dict[str, Tensor]:
         """Convert, flatten and build neighbor lists for one evaluation.
 
         ``features_only`` prepares the message-passing network alone, for
         ``extract_features``: no streaming-Coulomb ranges, Coulomb method
         switching, static neighbor-list cache, or long-range lists.
+        With ``atom_blocks``, supported input gets blocks of atoms in place of
+        every neighbor matrix; only ``_evaluate_prepared`` can evaluate those.
         """
         raw_data = data
         self._static_input_cache_key = None
@@ -1894,7 +2022,7 @@ class AIMNet2Calculator:
         data = self.to_input_tensors(data)
         # Only rectangular/nonperiodic inputs establish uniform system ranges
         # for the optional streaming Coulomb primitive. Ragged mol_idx inputs
-        # retain their ordinary neighbor-based implementation.
+        # have none; blocks of atoms carry their own ranges.
         if (
             not features_only
             and self.inference_kernels
@@ -1961,8 +2089,14 @@ class AIMNet2Calculator:
             )
         if not features_only and not self._packed_empty:
             self._reject_unsupported_periodic_lr(data.get("cell"), data.get("pbc"))
+        blocks: tuple[int, ...] | None = None
+        if atom_blocks and not self._packed_empty and self._can_use_atom_blocks(data):
+            blocks = self._structure_sizes(data)
         # Nothing to build when the whole input is padding; the caller returns zeros.
         if data["coord"].ndim == 2 and not self._packed_empty:
+            if blocks is not None:
+                # The layout stays packed (mode 1); the pairs are in the lists of the blocks.
+                data["nbmat"] = data["numbers"].new_empty((data["coord"].shape[0] + 1, 0), dtype=torch.int32)
             # Skip neighbor list calculation if already provided
             if "nbmat" not in data:
                 streaming = "_inference_atoms_per_system" in data and self._can_use_inference_kernels(
@@ -1994,10 +2128,20 @@ class AIMNet2Calculator:
                     if cache_key is not None:
                         self._remember_static_nbmat(cache_key, raw_data, data)
             data = self.pad_input(data)
+        if blocks is not None:
+            self._add_atom_blocks(data, blocks)
         if self._deterministic:
             # Neighbor gathers and per-molecule sums read this to take their fixed-order forms.
             data["_deterministic"] = torch.tensor(True)
         return data
+
+    @staticmethod
+    def _structure_sizes(data: dict[str, Tensor]) -> tuple[int, ...] | None:
+        """Rows of every structure, or None if a structure has none."""
+        if data["coord"].ndim == 3:
+            return (data["coord"].shape[1],) * data["coord"].shape[0]
+        sizes = tuple(torch.bincount(data["mol_idx"].to(torch.long)).tolist())
+        return sizes if min(sizes) > 0 else None
 
     @staticmethod
     def _add_nbmat_transpose(data: dict[str, Tensor]) -> None:
@@ -3282,3 +3426,21 @@ class AIMNet2Calculator:
             outs.append(hv)
         result = torch.stack(outs, 0)
         return result[0] if single else result
+
+
+# The methods that make or see the prepared data of an evaluation. Blocks of atoms replace neighbor matrices and
+# distances there, so a calculator with another implementation of one of them keeps the other kernels.
+_EVALUATION_STEPS = {
+    name: vars(AIMNet2Calculator)[name]
+    for name in (
+        "prepare_input",
+        "make_nbmat",
+        "pad_input",
+        "set_grad_tensors",
+        "get_derivatives",
+        "process_output",
+        "unpad_output",
+        "mol_unflatten",
+        "keep_only",
+    )
+}

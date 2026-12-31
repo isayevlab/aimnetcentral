@@ -1,6 +1,6 @@
-"""CPU-only contracts for the specialized CUDA-graph inference engines.
+"""CPU-only contracts for the specialized inference paths: CUDA-graph engines and kernels on blocks of atoms.
 
-Graph replay bypasses Python module dispatch and embeds some scalar constants. A
+They bypass Python module dispatch, and graph replay embeds some scalar constants. A
 successful comparison at one geometry cannot validate an arbitrary ``forward``
 or hook. Accept only the stock module implementation, and fingerprint its
 parameters, buffers, topology and scalar options on *every* call.
@@ -108,6 +108,9 @@ class ModelContract:
         self._last = None
         self._generation = 0
         self._rebuild()
+
+    def __reduce__(self):  # a copy watches the copied modules
+        return type(self), (self.model, self.coulomb, self.dftd3)
 
     def _supported(self):
         m, c, d = self.model, self.coulomb, self.dftd3

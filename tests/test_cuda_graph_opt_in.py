@@ -90,6 +90,9 @@ for options in ({}, {'cuda_graph': False}):
     assert AIMNet2Calculator(model, device='cuda', **options)._cuda_graph is None
 os.environ['AIMNET_CUDA_GRAPH'] = '0'
 assert AIMNet2Calculator(model, device='cuda', cuda_graph=None)._cuda_graph is None
+# The kernels on blocks of atoms check the model with the contract of graph replay, without loading its backend.
+assert not AIMNet2Calculator(model, device='cuda', inference_kernels=True)._supports_atom_blocks()
+assert 'aimnet.calculators._model_contract' in sys.modules
 assert not any(name.startswith('aimnet.calculators.cuda_graph') for name in sys.modules)
 """
     env = os.environ.copy()

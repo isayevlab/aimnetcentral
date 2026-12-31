@@ -107,6 +107,11 @@ class AtomicSum(nn.Module):
         return f"key_in: {self.key_in}, key_out: {self.key_out}"
 
     def forward(self, data: dict[str, Tensor]) -> dict[str, Tensor]:
+        if "_atom_blocks" in data:  # validated by the calculator (inference_kernels=True)
+            from aimnet.kernels.atom_blocks_wp import structure_sums  # type: ignore[attr-defined]
+
+            data[self.key_out] = structure_sums(data[self.key_in].flatten(), data["_atom_blocks"])
+            return data
         data[self.key_out] = nbops.mol_sum(data[self.key_in], data)
         return data
 
@@ -125,6 +130,11 @@ class Output(nn.Module):
         return f"key_in: {self.key_in}, key_out: {self.key_out}"
 
     def forward(self, data: dict[str, Tensor]) -> dict[str, Tensor]:
+        if "_atom_blocks" in data:  # validated by the calculator (inference_kernels=True)
+            from aimnet.kernels.mlp_blocks_wp import gelu_mlp  # type: ignore[attr-defined]
+
+            data[self.key_out] = gelu_mlp(self.mlp, data[self.key_in], data["_atom_blocks"]).squeeze(-1)
+            return data
         v = self.mlp(data[self.key_in]).squeeze(-1)
         if nbops.is_input_padded(data):
             v = nbops.mask_i_(v, data, mask_value=0.0)

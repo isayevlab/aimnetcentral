@@ -67,6 +67,13 @@ def _calc_coulomb_sr(
     return factor * nbops.mol_sum(e_i, data)
 
 
+def _pair_energy_blocks(data: dict[str, Tensor], key_in: str, rc: Tensor | None = None) -> Tensor:
+    """sum_ij q_i q_j / d_ij per molecule on blocks of atoms, times ``exp_cutoff`` if ``rc`` is given; first order."""
+    from aimnet.kernels.coulomb_blocks_wp import pair_energy  # type: ignore[attr-defined]
+
+    return pair_energy(data["coord"].flatten(0, -2), data[key_in].flatten(), data["_atom_blocks"], rc)
+
+
 @dataclass(slots=True)
 class ExternalDerivativeTerms:
     """Explicit derivative terms returned by external nvalchemiops backends."""
@@ -377,11 +384,15 @@ class LRCoulomb(nn.Module):
         """Optional first-order CUDA implementation shared by eager and graph calls.
 
         The calculator supplies validated *CPU* layout metadata only for plain
-        inference. No all-pairs neighbor matrix is needed. Training, Hessian,
+        inference. No all-pairs neighbor matrix is needed. Blocks of atoms
+        serve every layout, ragged and padded ones included. Otherwise
         arbitrary/ragged layouts, padded dense inputs and unsupported precision
-        retain :meth:`coul_simple`; this first-order kernel is not a replacement
-        for the differentiable reference implementation.
+        retain :meth:`coul_simple`, as training and Hessians always do; this
+        first-order kernel is not a replacement for the differentiable
+        reference implementation.
         """
+        if "_atom_blocks" in data and not self.subtract_sr:
+            return self._factor * _pair_energy_blocks(data, self.key_in)
         enabled = data.get("_inference_kernels")
         atoms_per_system = data.get("_inference_atoms_per_system")
         if enabled is None or not bool(enabled) or atoms_per_system is None:
@@ -866,7 +877,10 @@ class SRCoulomb(nn.Module):
 
     def forward(self, data: dict[str, Tensor]) -> dict[str, Tensor]:
         """Subtract short-range Coulomb from energy."""
-        e_sr = _calc_coulomb_sr(data, self.rc, self.envelope, self.key_in, self._factor)
+        if "_atom_blocks" in data:  # validated by the calculator (inference_kernels=True)
+            e_sr = self._factor * _pair_energy_blocks(data, self.key_in, self.rc)
+        else:
+            e_sr = _calc_coulomb_sr(data, self.rc, self.envelope, self.key_in, self._factor)
 
         # Subtract short-range Coulomb from energy (in float64)
         if self.key_out in data:
@@ -1185,7 +1199,10 @@ class DFTD3(nn.Module):
     GPU-accelerated computation of dispersion energies, forces, and virial. The
     embedded model path injects explicit forces/virial into autograd only when
     coordinate or strain gradients are requested; the external calculator path
-    returns detached derivative terms.
+    returns detached derivative terms. With ``inference_kernels=True`` on the
+    calculator, energies and forces of supported models come from
+    ``aimnet.kernels.dftd3_blocks_wp`` instead, without a neighbor matrix; its
+    docstring states the one difference in the equations.
 
     Parameters
     ----------
@@ -1534,6 +1551,38 @@ class DFTD3(nn.Module):
             e_ij = e_ij.masked_fill(~pair_mask, 0.0)
         return constants.half_Hartree * nbops.mol_sum(e_ij.sum(-1), distance_data)
 
+    def _forward_blocks(
+        self, data: dict[str, Tensor], compute_forces: bool
+    ) -> dict[str, Tensor] | tuple[dict[str, Tensor], ExternalDerivativeTerms | None]:
+        """Energy and explicit forces from blocks of atoms, without a neighbor matrix (``inference_kernels=True``).
+
+        ``_dftd3_pair_cutoff`` is the cutoff of the neighbor list that the other path would use: the coordination
+        numbers count every pair of that list, so it is part of the potential.
+        """
+        from aimnet.kernels.dftd3_blocks_wp import dftd3_energy_forces  # type: ignore[attr-defined]
+
+        coord = data["coord"]
+        energy, forces = dftd3_energy_forces(
+            coord.detach().flatten(0, -2),
+            data["_atom_blocks"],
+            float(data["_dftd3_pair_cutoff"]),
+            rcov=self.rcov,
+            r4r2=self.r4r2,
+            c6=self.c6ab,
+            cn_ref=self.cn_ref,
+            s6=float(self.s6),
+            s8=float(self.s8),
+            a1=float(self.a1),
+            a2=float(self.a2),
+            smoothing_on=float(self.smoothing_on),
+            smoothing_off=float(self.smoothing_off),
+            forces=compute_forces,
+        )
+        data[self.key_out] = data[self.key_out].double() + energy if self.key_out in data else energy
+        if forces is None:
+            return data
+        return data, ExternalDerivativeTerms(forces=forces.view_as(coord))
+
     def forward(
         self,
         data: dict[str, Tensor],
@@ -1574,6 +1623,9 @@ class DFTD3(nn.Module):
             else:
                 data[self.key_out] = energy_ev
             return data
+
+        if "_atom_blocks" in data and not compute_virial:
+            return self._forward_blocks(data, compute_forces)
 
         use_strain_wrapper = False
         if not derivative_terms and isinstance(scaling, Tensor) and scaling.requires_grad:

@@ -93,6 +93,14 @@ def cuda_graph_dependency_problem() -> str | None:
     )
 
 
+def atom_blocks_dependency_problem() -> str | None:
+    """Why the installed Warp cannot run the kernels on blocks of atoms, or None when it can."""
+    version, minimum = installed_versions().get("warp-lang"), GRAPH_MIN_VERSIONS["warp-lang"]
+    if version is not None and version_at_least(version, minimum):
+        return None
+    return f"the installed warp-lang {version or 'unknown'} is older than {'.'.join(map(str, minimum))}"
+
+
 def cuda_graph_platform_problem() -> str | None:
     """Why this PyTorch build cannot run the graph backend, or None."""
     if getattr(torch.version, "hip", None):

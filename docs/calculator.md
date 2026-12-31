@@ -245,7 +245,12 @@ Enable CUDA-graph replay for supported repeated inference layouts with `True`. T
 
 #### `inference_kernels`
 
-Opt into shared AEV/ConvSV and streaming full-Coulomb inference kernels with `True`. The default is `False`. Eligible regular eager and CUDA-graph calls use the same optimized primitives, so this option can be evaluated independently of graph replay. Compile-only calls retain their compiled path, so the option has no effect there (warned once). The Triton kernels need compute capability 8.0 or newer; older GPUs use the equivalent PyTorch expressions. Training and requests for higher derivatives use the appropriate regular implementations. See the independent comparison modes in [CUDA-Graph Inference](cuda_graph.md).
+Opt into first-order inference kernels on CUDA with `True`. The default is `False`. Eligible regular eager and CUDA-graph calls use the same kernels, so this option can be evaluated independently of graph replay. There are two sets:
+
+- **Kernels on blocks of atoms** evaluate stock closed-shell AIMNet2 models of the released size: `aimnet2`, `aimnet2-b973c`, `aimnet2-2025` and `aimnet2-pd`, but not `aimnet2-rxn`, which has further output heads. Four atoms share one neighbor list, and distances and radial functions are computed where they are used, so neither per-pair arrays nor a neighbor matrix are stored. They cover non-periodic energy and force requests with full Coulomb and DFT-D3 (or without either), and need `warp-lang>=1.16`, but not Triton. The energy head must output one scalar per atom. For [DFT-D3](long_range.md#dftd3), the kernels retain small interpolation weights omitted by the default backend; energies and forces can differ slightly. In regular calls, a subclass that replaces a step of the evaluation, such as `prepare_input` or `make_nbmat`, keeps the other kernels; CUDA-graph replays never call these steps.
+- **AEV/ConvSV and streaming full-Coulomb kernels** serve other models, such as open-shell ones, and finite Coulomb cutoffs. In regular calls, the AEV/ConvSV kernels need `[B, N, 3]` input with `N <= nb_threshold`, and the streaming kernel needs full Coulomb and input without padding or `mol_idx`. The Triton kernels among them need compute capability 8.0 or newer; older GPUs use the equivalent PyTorch expressions.
+
+The option has no effect on calls with a `cell` or a caller-provided `nbmat`, nor on compile-only calls, which retain their compiled path (warned once). Training, stress and Hessian requests, input tensors that require gradients, and `deterministic=True` use the appropriate regular implementations. See the independent comparison modes in [CUDA-Graph Inference](cuda_graph.md).
 
 #### `compile_kwargs`
 
@@ -269,7 +274,7 @@ When enabled, the calculator can reuse calculator-built neighbor matrices and de
 
 Charge and multiplicity are intentionally not part of this geometry cache key. This allows same-geometry property grids, for example AIMNet2-NSE or cDFT-style calculations over different charge or multiplicity settings, to reuse geometry-dependent work while the model still recomputes charge-dependent outputs.
 
-The cache is bypassed for CPU inputs, periodic inputs, Hessian calls, stress calls, training mode, caller-provided `mol_idx`, caller-provided `nbmat`, and host/NumPy inputs that are copied to CUDA inside the calculator. It does not cache model outputs, Coulomb terms, or moving-geometry neighbor lists.
+The cache is bypassed for CPU inputs, periodic inputs, Hessian calls, stress calls, training mode, caller-provided `mol_idx`, caller-provided `nbmat`, and host/NumPy inputs that are copied to CUDA inside the calculator. It is also bypassed for calls evaluated on blocks of atoms (`inference_kernels=True`), which build no neighbor matrix. It does not cache model outputs, Coulomb terms, or moving-geometry neighbor lists.
 
 ```python
 calc = AIMNet2Calculator("aimnet2", device="cuda", nb_threshold=0, cache_static=True)

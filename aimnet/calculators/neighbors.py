@@ -169,6 +169,18 @@ class AdaptiveNeighborList:
             return nbmat, num_neighbors, shifts
 
 
+def _packed_d3_cutoff(calc) -> float | None:
+    """Cutoff of the neighbor list the regular path gives DFT-D3 for packed ``[N, 3]`` input (nb_mode 1).
+
+    Dense ``[B, N, 3]`` input uses DFT-D3's own ``smoothing_off`` list (nb_mode 0), but packed input shares the
+    calculator's long-range list (all pairs with full Coulomb, the D3 cutoff without Coulomb). Coordination numbers
+    count every listed pair, so a dense replay of packed input must use that list."""
+    for nblist in (getattr(calc, "_nblist_lr", None), getattr(calc, "_nblist_dftd3", None)):
+        if nblist is not None:
+            return float(nblist.cutoff)
+    return None
+
+
 class StaticInputCache:
     """Bounded storage for static-geometry reuse across MD-loop evaluations.
 

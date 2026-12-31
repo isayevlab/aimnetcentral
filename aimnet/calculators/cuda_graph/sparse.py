@@ -3,6 +3,8 @@
 Neighbor construction uses public reusable nvalchemi buffers. Only actual consumers
 own long-range lists; streaming Coulomb itself needs no all-pairs matrix. D3 retains
 exactly the reference neighbor policy, including its coordination-number support.
+With ``inference_kernels=True`` a model of the released size gets blocks of atoms with
+neighbor lists instead (``aimnet.kernels.atom_blocks_wp``), and no matrix at all.
 """
 
 from __future__ import annotations
@@ -13,9 +15,10 @@ import weakref
 import torch
 from torch import nn
 
-from aimnet.calculators.neighbor_buffers import ReusableNeighborMatrix
+from aimnet.calculators.neighbor_buffers import ReusableAtomBlocks, ReusableNeighborMatrix
 
 from .._cuda_lock import cuda_work
+from ..neighbors import _packed_d3_cutoff
 from ._capture import capture, warm_up
 from ._nonfinite import NonfiniteCoordinatesError, mark_outputs, nonfinite_mark
 
@@ -49,14 +52,6 @@ class StaticSparseAIMNet2(nn.Module):
         self.charge = charge.float().clone()
         self.cutoff = float(calc.cutoff)
         x0 = coord_example.reshape(t, 3)
-        if capacity is None:
-            trial = ReusableNeighborMatrix(self.cutoff, batch, ptr, min(_round16(n), 512), t)
-            _, counts = trial.fill(x0)
-            capacity = _round16(max(16, math.ceil(int(counts.max()) * margin)))
-        self.capacity = int(capacity)
-        self.neighbors = ReusableNeighborMatrix(self.cutoff, batch, ptr, self.capacity, t)
-        self._nb_buf, self._nn_buf = self.neighbors.matrix, self.neighbors.counts
-        self._pad_row = torch.full((1, self.capacity), t, dtype=torch.int32, device=dev)
         self.mask_i = torch.arange(t + 1, device=dev) == t
         # Isolated atoms, evaluated in place of a structure with a non-finite coordinate (see ``_evaluate``).
         self._isolated = torch.zeros((1, n, 3), device=dev)
@@ -72,12 +67,24 @@ class StaticSparseAIMNet2(nn.Module):
             "mask_i": self.mask_i,
             "_inference_atoms_per_system": torch.tensor(n),
         }
+        self.nbmat_lr = None
+        self._d3_neighbors = None
+        self.blocks = None
+        if calc._supports_atom_blocks():
+            self._prepare_blocks(calc, x0)
+            return
+        if capacity is None:
+            trial = ReusableNeighborMatrix(self.cutoff, batch, ptr, min(_round16(n), 512), t)
+            _, counts = trial.fill(x0)
+            capacity = _round16(max(16, math.ceil(int(counts.max()) * margin)))
+        self.capacity = int(capacity)
+        self.neighbors = ReusableNeighborMatrix(self.cutoff, batch, ptr, self.capacity, t)
+        self._nb_buf, self._nn_buf = self.neighbors.matrix, self.neighbors.counts
+        self._pad_row = torch.full((1, self.capacity), t, dtype=torch.int32, device=dev)
         # The regular simple-Coulomb path shares all pairs with D3. Keep those
         # pairs for D3 CN even when Coulomb switches to its streaming kernel.
         use_stream = calc.inference_kernels and not calc._deterministic
         need_pairs = self.coul is not None and (self.d3 is not None or not use_stream)
-        self.nbmat_lr = None
-        self._d3_neighbors = None
         if need_pairs:
             indices = torch.arange(n, device=dev, dtype=torch.int32)
             template = indices.expand(n, n)[~torch.eye(n, device=dev, dtype=torch.bool)].reshape(n, n - 1)
@@ -94,8 +101,23 @@ class StaticSparseAIMNet2(nn.Module):
         elif self.d3 is not None:
             self._d3_neighbors = ReusableNeighborMatrix(float(calc._dftd3_cutoff), batch, ptr, max(1, n - 1), t)
 
+    def _prepare_blocks(self, calc, x0):
+        """Blocks of atoms for the kernels without a neighbor matrix, with lists that have room for ``x0``."""
+        sizes, dev = (self.N,) * self.B, x0.device
+        trial = ReusableAtomBlocks(self.cutoff, sizes, self.T + 1, 1, dev)
+        trial.fill(torch.cat((x0, x0.new_zeros((1, 3)))), self.numbers_pad)
+        self.capacity = trial.capacity_for(int(trial.counts.max()), self.N)
+        self.blocks = ReusableAtomBlocks(self.cutoff, sizes, self.T + 1, self.capacity, dev)
+        self._nn_buf = self.blocks.counts
+        if self.d3 is not None:
+            cutoff = _packed_d3_cutoff(calc)
+            self.static["_dftd3_pair_cutoff"] = torch.tensor(cutoff, dtype=torch.float64, device="cpu")
+
     def prepare(self, coord):
         x = torch.cat((coord.reshape(self.T, 3), coord.new_zeros((1, 3)))).detach()
+        if self.blocks is not None:
+            data = {**self.static, "coord": x, "_atom_blocks": self.blocks.fill(x, self.numbers_pad)}
+            return data, self._nn_buf.max() > self.capacity
         matrix, counts = self.neighbors.fill(x[: self.T])
         nbmat = torch.cat((matrix, self._pad_row))
         data = {**self.static, "coord": x, "nbmat": nbmat, "mask_ij": nbmat == self.T}

@@ -503,20 +503,22 @@ def test_replay_gives_nan_for_the_affected_structure(replays, name, forces):
 
 @pytest.mark.gpu
 @pytest.mark.filterwarnings("error:AIMNet2Calculator. CUDA-graph")
-@pytest.mark.parametrize("kernels", [False, True], ids=["stock", "inference_kernels"])
+@pytest.mark.parametrize("kernels", [None, "neighbor matrix", "atom blocks"])
 @pytest.mark.parametrize(("name", "host_reads"), [("single", 0), ("padded", 0), ("large batch", 1)])
 def test_replay_host_reads_and_input_types(replays, monkeypatch, name, host_reads, kernels):
     """A replay adds no host read, whatever its coordinates, and marks every kind of input that it accepts."""
     # One calculator for both settings, which are part of a graph's key: clearing the graphs of one of two graph
     # calculators breaks the other one (#184).
-    monkeypatch.setattr(replays.calc, "inference_kernels", kernels)
+    monkeypatch.setattr(replays.calc, "inference_kernels", kernels is not None)
     monkeypatch.setattr(replays.calc, "_inference_aev_cache", None)
+    if kernels == "neighbor matrix":
+        monkeypatch.setattr(replays.calc, "_supports_atom_blocks", lambda: False)
     data, bad = _layout(name, "cuda")
     reference = _shared_calc("cuda", False)(data, forces=True)
     for _ in range(2):
         replays.calc(data, forces=True)
     assert replays.captures == 1
-    assert (replays.calc._inference_aev_cache is not None) == kernels
+    assert (replays.calc._inference_aev_cache is not None) == (kernels is not None)
 
     broken = _spoil(data, bad)
     for request in (data, broken):
