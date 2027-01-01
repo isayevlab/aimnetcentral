@@ -26,8 +26,15 @@ jobs:
                   fetch-depth: 0 # Fetch all history and tags for hatch-vcs
                   ref: ${{ env.RELEASE_TAG }}
 
-            - name: Set up the environment
-              uses: ./.github/actions/setup-uv-env
+            - name: Set up python
+              uses: actions/setup-python@v7.1.0
+              with:
+                  python-version: "3.11"
+
+            - name: Install uv
+              uses: astral-sh/setup-uv@v10.4.0
+              with:
+                  enable-cache: false
 
             - name: Verify release tag checkout
               run: |
@@ -62,10 +69,11 @@ jobs:
                   fetch-depth: 0 # Fetch all history and tags for hatch-vcs
                   ref: ${{ env.RELEASE_TAG }}
 
-            - name: Set up the environment
+            - name: Set up docs environment (no PyTorch)
               uses: ./.github/actions/setup-uv-env
               with:
-                  groups: "dev,docs"
+                  groups: docs
+                  install-project: "false"
 
             - name: Deploy documentation
               run: uv run mkdocs gh-deploy --force

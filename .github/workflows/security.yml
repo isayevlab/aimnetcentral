@@ -4,15 +4,15 @@ on:
     push:
         branches: [main]
         paths: ["**/*.py", ".github/workflows/security.yml"]
-    pull_request:
-        paths: ["**/*.py", ".github/workflows/security.yml"]
     schedule:
         - cron: "0 6 * * 2" # Tuesdays 06:00 UTC
+    workflow_dispatch:
 
-# CodeQL is not a required check, so path filtering cannot block a merge.
+# CodeQL is not a required PR check; running on main pushes and weekly schedule
+# avoids burning ~1-2 min per PR push while keeping main continuously scanned.
 concurrency:
-    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: true
 
 permissions:
     contents: read

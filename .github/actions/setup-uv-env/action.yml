@@ -1,5 +1,5 @@
 name: "setup-uv-env"
-description: "Composite action to setup the Python and uv environment."
+description: "Composite action to setup a fast CPU-only Python and uv environment."
 
 inputs:
     python-version:
@@ -12,47 +12,107 @@ inputs:
         default: ""
     groups:
         required: false
-        description: "Comma-separated list of dependency groups to install (e.g. 'dev' or 'dev,docs')."
+        description: "Comma-separated list of dependency groups to install (e.g. 'dev' or 'docs')."
         default: "dev"
+    install-project:
+        required: false
+        description: "Whether to install aimnet and its runtime dependencies (set 'false' for lint/docs jobs)."
+        default: "true"
+    torch-version:
+        required: false
+        description: "Optional CPU torch version override (e.g. '2.15.*' or 'latest'). Defaults to the version in uv.lock."
+        default: ""
 
 runs:
     using: "composite"
     steps:
         - name: Set up python
-          uses: actions/setup-python@v6.2.0
+          uses: actions/setup-python@v7.1.0
           with:
               python-version: ${{ inputs.python-version }}
 
         - name: Install uv
-          uses: astral-sh/setup-uv@v8.1.0
+          uses: astral-sh/setup-uv@v10.4.0
           with:
-              enable-cache: true
-              cache-dependency-glob: "uv.lock"
+              # Disabled: uv's CI cache pruning produced ~3 GiB caches per Python version
+              # that took ~45s to restore while still re-downloading wheels from PyPI.
+              # With CPU-only torch or --no-install-project, fresh installs take ~5-12s.
+              enable-cache: false
 
         - name: Install dependencies
           env:
+              INPUT_PYTHON: ${{ inputs.python-version }}
               INPUT_GROUPS: ${{ inputs.groups }}
               INPUT_EXTRAS: ${{ inputs.extras }}
+              INPUT_INSTALL_PROJECT: ${{ inputs.install-project }}
+              INPUT_TORCH_VERSION: ${{ inputs.torch-version }}
           run: |
-              set -e
+              set -euo pipefail
 
-              # Build uv sync command; --locked fails if uv.lock is out of date
-              CMD="uv sync --locked"
+              if [ "$INPUT_INSTALL_PROJECT" = "false" ]; then
+                # Lightweight environment for lint / docs jobs: skip aimnet and PyTorch entirely.
+                CMD=(uv sync --locked --no-install-project)
+                if [ -n "$INPUT_GROUPS" ]; then
+                  for g in $(echo "$INPUT_GROUPS" | tr ',' ' '); do
+                    CMD+=(--only-group "$g")
+                  done
+                fi
+                echo "Running: ${CMD[*]}"
+                "${CMD[@]}"
+                echo "UV_NO_SYNC=1" >> "$GITHUB_ENV"
+                exit 0
+              fi
 
-              # Add groups
+              # Verify uv.lock is up to date with pyproject.toml (same guarantee as --locked).
+              uv lock --check
+
+              # Export the locked dependency set and swap Linux CUDA PyTorch + NVIDIA/Triton
+              # wheels (~3.1 GiB) for the matching CPU-only PyTorch wheel (~180 MiB) on
+              # CPU-only GitHub Actions runners.
+              EXPORT_CMD=(
+                uv export --locked --no-hashes --no-emit-project --no-annotate --no-header
+                --python "$INPUT_PYTHON"
+              )
               if [ -n "$INPUT_GROUPS" ]; then
                 for g in $(echo "$INPUT_GROUPS" | tr ',' ' '); do
-                  CMD="$CMD --group $g"
+                  EXPORT_CMD+=(--group "$g")
                 done
               fi
-
-              # Add extras
               if [ -n "$INPUT_EXTRAS" ]; then
                 for e in $(echo "$INPUT_EXTRAS" | tr ',' ' '); do
-                  CMD="$CMD --extra $e"
+                  EXPORT_CMD+=(--extra "$e")
                 done
               fi
 
-              echo "Running: $CMD"
-              $CMD
+              REQS_ALL="$RUNNER_TEMP/locked-reqs.txt"
+              REQS_CPU="$RUNNER_TEMP/locked-reqs-cpu.txt"
+              "${EXPORT_CMD[@]}" -o "$REQS_ALL"
+
+              LOCKED_TORCH=$(grep -E '^torch==' "$REQS_ALL" | head -n 1 | sed -E 's/^torch==([^ ;]+).*/\1/')
+              if [ -z "$LOCKED_TORCH" ]; then
+                echo "Failed to determine locked torch version from uv.lock" >&2
+                exit 1
+              fi
+
+              if [ -z "$INPUT_TORCH_VERSION" ]; then
+                TORCH_REQ="torch==${LOCKED_TORCH}"
+              elif [ "$INPUT_TORCH_VERSION" = "latest" ]; then
+                TORCH_REQ="torch"
+              else
+                TORCH_REQ="torch==${INPUT_TORCH_VERSION}"
+              fi
+
+              grep -vE '^(torch|triton)([=<>!; ]|$)|^(cuda|nvidia)-' "$REQS_ALL" > "$REQS_CPU"
+
+              echo "Installing CPU environment (Python ${INPUT_PYTHON}, ${TORCH_REQ})"
+              uv venv --python "$INPUT_PYTHON" .venv
+              uv pip install --python .venv/bin/python --no-deps "$TORCH_REQ" \
+                --index-url https://download.pytorch.org/whl/cpu
+              uv pip install --python .venv/bin/python --no-deps -r "$REQS_CPU"
+              uv pip install --python .venv/bin/python --no-deps -e .
+              uv pip check --python .venv/bin/python
+              .venv/bin/python -c "import torch; print('torch', torch.__version__)"
+
+              # Prevent downstream `uv run` calls from re-syncing CUDA torch from uv.lock.
+              echo "UV_NO_SYNC=1" >> "$GITHUB_ENV"
           shell: bash
