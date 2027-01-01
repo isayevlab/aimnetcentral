@@ -33,11 +33,13 @@ def _same(actual, reference):
 
 def _forbid_streaming(monkeypatch):
     import aimnet.kernels.coulomb_wp as coulomb
+    from aimnet.calculators.neighbor_buffers import ReusableAtomBlocks
 
     def forbidden(*args, **kwargs):
         raise AssertionError("This input must retain reference Coulomb semantics")
 
     monkeypatch.setattr(coulomb, "full_coulomb_rows", forbidden)
+    monkeypatch.setattr(ReusableAtomBlocks, "fill", forbidden)  # its kernels evaluate all pairs, too
 
 
 @pytest.mark.parametrize("threshold", [0, 120], ids=["packed", "dense"])
@@ -58,6 +60,7 @@ def test_finite_coulomb_cutoff_never_uses_full_pair_streaming(monkeypatch, thres
 
 
 def test_rectangular_padded_packed_input_does_not_enable_streaming(monkeypatch):
+    monkeypatch.setattr(AIMNet2Calculator, "_supports_atom_blocks", lambda self: False)
     optimized = AIMNet2Calculator("aimnet2-2025", cuda_graph=False, inference_kernels=True, nb_threshold=0)
     reference = AIMNet2Calculator("aimnet2-2025", cuda_graph=False, inference_kernels=False, nb_threshold=0)
     data = _waters(batch=2)
@@ -98,8 +101,11 @@ def test_caller_gradient_requests_use_reference_autograd(monkeypatch, gradient_i
     optimized._cuda_graph.clear()
 
 
+@pytest.mark.parametrize("blocks", [True, False], ids=["atom blocks", "neighbor matrix"])
 @pytest.mark.parametrize("threshold", [0, 120], ids=["packed", "dense"])
-def test_static_cache_does_not_freeze_d3_during_graph_replay(threshold):
+def test_static_cache_does_not_freeze_d3_during_graph_replay(monkeypatch, threshold, blocks):
+    if not blocks:
+        monkeypatch.setattr(AIMNet2Calculator, "_supports_atom_blocks", lambda self: False)
     optimized = AIMNet2Calculator(
         "aimnet2-2025", cuda_graph=True, inference_kernels=True, cache_static=True, nb_threshold=threshold
     )
@@ -198,6 +204,7 @@ def test_inference_mode_first_call_keeps_forces_on_the_torch_fallback(monkeypatc
     import aimnet.modules.aev_inference as aev_inference
 
     monkeypatch.setattr(aev_inference, "_triton_kernel", lambda: None)  # a CUDA installation without Triton
+    monkeypatch.setattr(AIMNet2Calculator, "_supports_atom_blocks", lambda self: False)
     optimized = AIMNet2Calculator("aimnet2-2025", cuda_graph=False, inference_kernels=True)
     reference = AIMNet2Calculator("aimnet2-2025", cuda_graph=False)
     data = _waters(batch=2)

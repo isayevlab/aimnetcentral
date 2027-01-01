@@ -173,7 +173,7 @@ All nvalchemiops-backed external methods support inference forces/stress, force/
 
 - **DSF**: plain inference combines PyTorch autograd for the NN and the charge chain with explicit fixed-charge DSF forces/virial. Force/stress training and Hessian requests route through the closed-form differentiable torch path, which is relaxed-charge (includes the `d²E/(dq·dr)` charge-response coupling).
 - **Ewald / PME**: a single energy-only nvalchemiops call (>= 0.4.1) leaves positions, charges, and cell in the autograd graph; inference forces/stress, training losses, dense Hessians, and Hessian-vector products all come from the calculator's total-energy autograd and are relaxed-charge, the same contract as the DSF torch path (Ewald and PME are directly comparable with each other; DSF's shifted-force truncation still differs from the full lattice sum near the cutoff). Selecting PME on nvalchemiops 0.4.0 raises `RuntimeError`: its charge-gradient backward silently corrupts train-mode forces inside the full calculator graph (fixed upstream in 0.4.1).
-- **DFT-D3**: inference forces and stress come from detached nvalchemiops force/virial terms. Hessian requests use the pure-torch differentiable DFT-D3 path.
+- **DFT-D3**: nvalchemiops normally provides detached forces and virials. Eligible non-periodic calls with `inference_kernels=True` use atom-block kernels for energy and forces. See [DFTD3](#dftd3) for the difference in C6 interpolation. Hessians use a differentiable PyTorch implementation.
 - **Global mode 2**: all four producers accept batched `(B, N, M)` global-index neighbor matrices with aligned lattice shifts; derivative support matches the flat path above, and Hessians select real atoms. Ewald estimates its parameters per system and PME per batch, in both cases from the real atoms only, so a system's energy does not depend on the padding width of its batch and matches the flat evaluation (the same batch of systems, for PME) to rounding. See the calculator docs for the input contract and the Coulomb neighbor-list cutoff requirement.
 
 ## Method Comparison
@@ -309,7 +309,9 @@ Total energy is summed per molecule and multiplied by `-half_Hartree`.
 
 ## DFTD3
 
-`DFTD3` computes DFT-D3 dispersion correction using the BJ damping function with C6/C8 terms. It calls the nvalchemiops DFT-D3 kernel directly and returns explicit detached forces/virial when requested; it does not expose coordinate/cell autograd. No 3-body term (Axilrod-Teller-Muto) is included.
+`DFTD3` computes the two-body DFT-D3 correction with BJ damping and C6/C8 terms. It does not include the three-body Axilrod-Teller-Muto term. The default inference backend is nvalchemiops. It returns detached forces and virials on request rather than differentiating through the kernel.
+
+For eligible non-periodic calls with `inference_kernels=True`, `aimnet.kernels.dftd3_blocks_wp` computes interpolation weights per atom. The default backend drops pair weights smaller than exp(-12) times the largest weight for that pair. The atom-block implementation retains them. This is a difference in interpolation, not just FP32 rounding. In tests on molecular structures, the resulting force differences were of order 1e-5 eV/Å. The atom-block path requires separable reference weights and a reciprocal C6 table; other tables use the regular path.
 
 ### Smoothing Window
 
@@ -360,7 +362,7 @@ calc.set_dftd3_cutoff(cutoff=20.0, smoothing_fraction=0.15)
 
 ### Forces
 
-DFT-D3 is an explicit external backend for inference forces and stress. In calculator calls, forces and stress are requested from nvalchemiops and combined with the model derivatives by the calculator. The module API returns these detached terms with `forward(data, compute_forces=True)` or `forward(data, compute_virial=True)`. Hessian requests use a pure-torch differentiable DFT-D3 energy path.
+DFT-D3 is an explicit external backend for inference forces and stress. In calculator calls, forces and stress are requested from nvalchemiops (or, for eligible calls with `inference_kernels=True`, forces from `aimnet.kernels.dftd3_blocks_wp`) and combined with the model derivatives by the calculator. The module API returns these detached terms with `forward(data, compute_forces=True)` or `forward(data, compute_virial=True)`. Hessian requests use a pure-torch differentiable DFT-D3 energy path.
 
 ### D3 Parameters
 

@@ -12,8 +12,8 @@ from torch import nn
 
 import aimnet
 from aimnet.calculators import AIMNet2Calculator
+from aimnet.calculators._model_contract import ModelContract
 from aimnet.calculators.cuda_graph.cache import CUDAGraphCache, _Generation
-from aimnet.calculators.cuda_graph.contracts import ModelContract
 from aimnet.calculators.cuda_graph.dense import StaticDenseAIMNet2
 from aimnet.calculators.cuda_graph.sparse import StaticSparseAIMNet2
 from aimnet.models.aimnet2 import AIMNet2
@@ -132,6 +132,24 @@ def test_kernel_selection_changes_graph_layout_key(model):
     assert optimized is not None and optimized != stock
     calc.inference_kernels = False
     assert cache._settings() == stock
+
+
+def test_cuda_autocast_changes_graph_layout_key(model, monkeypatch):
+    calc = AIMNet2Calculator(model, device="cpu", cuda_graph=False)
+    cache = CUDAGraphCache(calc)
+    # Exercise the CUDA precision settings even on CPU-only builds.
+    dtype = None
+    monkeypatch.setattr(torch, "is_autocast_enabled", lambda device: device == "cuda" and dtype is not None)
+    monkeypatch.setattr(torch, "get_autocast_dtype", lambda device: dtype)
+    regular = cache._settings()
+    dtype = torch.float16
+    fp16 = cache._settings()
+    dtype = torch.bfloat16
+    bf16 = cache._settings()
+    keys = {regular, fp16, bf16}
+    assert None not in keys and len(keys) == 3
+    dtype = None
+    assert cache._settings() == regular
 
 
 def test_d3_neighbor_cutoff_changes_graph_key_without_changing_smoothing(model):

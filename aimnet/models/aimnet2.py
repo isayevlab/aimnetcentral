@@ -1,5 +1,5 @@
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch import Tensor, nn
@@ -106,7 +106,25 @@ class AIMNet2(AIMNet2Base):
         data["charge"] = data["charge"].sum(dim=-1)
         return data
 
+    def _prepare_in_blocks(self, data: dict[str, Tensor], charges: bool) -> Tensor:
+        """``_prepare_in_a`` or ``_prepare_in_aq`` from blocks of atoms, without stored distances or basis functions."""
+        from aimnet.kernels.conv_sv_blocks_wp import block_network_input  # type: ignore[attr-defined]
+
+        _in = block_network_input(
+            data["coord"].flatten(0, -2),
+            data["a"].flatten(0, -3).flatten(-2, -1),
+            data["charges"].flatten() if charges else None,
+            data["_atom_blocks"],
+            data["_block_basis"],
+            self.conv_a.agh,
+            data["_block_weights"],
+            self.conv_q.agh,
+        )
+        return _in.view(*data["numbers"].shape, -1)
+
     def _prepare_in_a(self, data: dict[str, Tensor]) -> Tensor:
+        if "_atom_blocks" in data:
+            return self._prepare_in_blocks(data, charges=False)
         a_i = nbops.get_i(data["a"], data)
         avf_a = self.conv_a(data, data["a"])
         if self.d2features:
@@ -121,6 +139,8 @@ class AIMNet2(AIMNet2Base):
         return _in
 
     def _prepare_in_aq(self, data: dict[str, Tensor]) -> Tensor:
+        if "_atom_blocks" in data:
+            return self._prepare_in_blocks(data, charges=True)
         # A and Q within a pass are independent consumers of the same basis.
         # Group only their contraction, keeping the canonical charge iterations
         # and the individual ConvSV output projections. Hooks and overrides must
@@ -151,6 +171,16 @@ class AIMNet2(AIMNet2Base):
         return torch.cat([self._prepare_in_a(data), self._prepare_in_q(data)], dim=-1)
 
     def _update_q(self, data: dict[str, Tensor], x: Tensor, delta_q: bool = True) -> dict[str, Tensor]:
+        if "_atom_blocks" in data:
+            # One operation for the lines below. The training-only entries _delta_Q and charges_pre are not computed.
+            from aimnet.kernels.mlp_blocks_wp import update_charges  # type: ignore[attr-defined]
+
+            a, q = data["a"], data["charges"].flatten() if delta_q else None
+            a_new, q = update_charges(
+                x.flatten(0, -2), a.flatten(0, -3).flatten(-2, -1), q, data["charge"].flatten(), data["_atom_blocks"]
+            )
+            data["a"], data["charges"] = a_new.view_as(a), q.view(*data["numbers"].shape, 1)
+            return data
         _q, _f, delta_a = x.split(
             [
                 self.num_charge_channels,
@@ -216,7 +246,14 @@ class AIMNet2(AIMNet2Base):
 
         data.pop("_geometry_carry", None)
         data.pop("_geometry_carry_root", None)
-        data = self.aev(data)
+        blocks = "_atom_blocks" in data  # only set by the calculator, for a model whose intermediates nobody observes
+        if blocks:
+            from aimnet.kernels.mlp_blocks_wp import gelu_mlp  # type: ignore[attr-defined]
+
+            # Neither d_ij nor g_sv is formed: every pass evaluates the pair functions where it needs them.
+            data["_block_weights"] = cast(Tensor, self.conv_a.agh).detach().permute(1, 2, 0).contiguous()
+        else:
+            data = self.aev(data)
 
         if _can_carry_dense_geometry(self, data):
             data["_geometry_carry_root"] = data["g_sv"]
@@ -230,9 +267,12 @@ class AIMNet2(AIMNet2Base):
                 else:
                     _in = self._prepare_in_aq(data)
 
-                _out = mlp(_in)
-                if nbops.is_input_padded(data):
-                    _out = nbops.mask_i_(_out, data, mask_value=0.0)
+                if blocks:
+                    _out = gelu_mlp(mlp, _in, data["_atom_blocks"])
+                else:
+                    _out = mlp(_in)
+                    if nbops.is_input_padded(data):
+                        _out = nbops.mask_i_(_out, data, mask_value=0.0)
 
                 if ipass == 0:
                     data = self._update_q(data, _out, delta_q=False)

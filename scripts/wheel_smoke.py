@@ -25,11 +25,15 @@ assert inspect.signature(AIMNet2Calculator).parameters["inference_kernels"].defa
 assert not any(name.startswith("aimnet.calculators.cuda_graph") for name in sys.modules)
 
 for module in (
+    "aimnet.calculators._model_contract",
     "aimnet.calculators.cuda_graph.cache",
-    "aimnet.calculators.cuda_graph.contracts",
     "aimnet.calculators.cuda_graph.dense",
     "aimnet.calculators.cuda_graph.sparse",
+    "aimnet.kernels.conv_sv_blocks_wp",
+    "aimnet.kernels.coulomb_blocks_wp",
     "aimnet.kernels.coulomb_wp",
+    "aimnet.kernels.dftd3_blocks_wp",
+    "aimnet.kernels.mlp_blocks_wp",
 ):
     importlib.import_module(module)
 

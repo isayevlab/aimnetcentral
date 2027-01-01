@@ -297,6 +297,7 @@ calc = AIMNet2Calculator("aimnet2", device="cuda:1")
 | Device | `"cuda"` (auto-detected) | 10-50x speedup over CPU |
 | `compile_model` | `True` for repeated evals | Skip for single-point calculations |
 | `compile_kwargs` | `{}` (default) | Avoid `reduce-overhead` with varying sizes |
+| `inference_kernels` | Try `True` for repeated non-periodic energy and force calls on CUDA | Compare with `compile_model` separately; combines with `cuda_graph=True` |
 | `nb_threshold` | `120` (default) | Lower for memory-constrained GPUs |
 | `train` | `False` (default) | Only `True` when actually training |
 | Warmup | 2 calls before timing | First calls include compilation overhead |

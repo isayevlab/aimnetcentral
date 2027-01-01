@@ -9,10 +9,13 @@ from aimnet.calculators import AIMNet2Calculator
 pytestmark = [pytest.mark.gpu, pytest.mark.weights]
 
 
+@pytest.mark.parametrize("blocks", [True, False], ids=["atom blocks", "neighbor matrix"])
 @pytest.mark.parametrize("model", ["aimnet2", "aimnet2-2025"])
-def test_grouped_public_mixed_batch_parity_symmetry_and_clear(model):
+def test_grouped_public_mixed_batch_parity_symmetry_and_clear(monkeypatch, model, blocks):
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required")
+    if not blocks:
+        monkeypatch.setattr(AIMNet2Calculator, "_supports_atom_blocks", lambda self: False)
     molecules = [load_mol(CAFFEINE_FILE), load_mol(TAXOL_FILE)]
     size = max(len(m["numbers"]) for m in molecules) + 2
     data = {

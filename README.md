@@ -17,7 +17,7 @@ AIMNet2 predicts energies, forces, atomic charges, stress tensors, and Hessians 
 - `AIMNet2EnsembleCalculator` for the mean and disagreement of the four members of a model family ([guide](https://isayevlab.github.io/aimnetcentral/tutorials/ensembles/))
 - ASE, PySisyphus, Sella, TorchSim, Hugging Face Hub, and command-line workflows
 - Long-range Coulomb (DSF, Ewald, PME) and DFT-D3(BJ) dispersion on GPU
-- Optional CUDA-graph replay and `torch.compile` for repeated evaluations
+- Optional inference kernels, CUDA-graph replay, and `torch.compile` for repeated evaluations
 - Python 3.11 to 3.14 and PyTorch 2.10 or newer
 
 ## Install
@@ -116,6 +116,14 @@ See the [periodic systems tutorial](https://isayevlab.github.io/aimnetcentral/tu
 ### Performance
 
 `compile_model=False` and `cuda_graph=False` are the defaults. For many repeated evaluations of the same system size on a GPU, such as MD or geometry optimization, `cuda_graph=True` replays captured CUDA graphs and is often several times faster for small and medium molecules. See [CUDA-graph inference](https://isayevlab.github.io/aimnetcentral/cuda_graph/) for supported models and memory costs, and [performance tuning](https://isayevlab.github.io/aimnetcentral/tutorials/performance/) for batching and `torch.compile`.
+
+For repeated energy and force evaluations of supported non-periodic systems on an NVIDIA GPU, try combining CUDA-graph replay with the optimized inference kernels:
+
+```python
+calc = AIMNet2Calculator("aimnet2-2025", cuda_graph=True, inference_kernels=True)
+```
+
+Both options are off by default. The atom-block kernels require `warp-lang>=1.16`; older versions use the previous kernels. For systems with DFT-D3, the atom-block path retains small interpolation weights that the default backend drops. See the [calculator guide](https://isayevlab.github.io/aimnetcentral/calculator/) for supported requests and [DFT-D3](https://isayevlab.github.io/aimnetcentral/long_range/#dftd3) for numerical differences.
 
 ## Model Families
 

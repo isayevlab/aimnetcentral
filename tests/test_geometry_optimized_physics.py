@@ -36,9 +36,12 @@ def _compare(actual, expected):
         torch.testing.assert_close(actual[key], expected[key], rtol=1e-5 if key == "forces" else 0.0, atol=atol)
 
 
-def test_optimized_public_cutoff_scan_finite_difference_and_inference_first_call():
+@pytest.mark.parametrize("blocks", [True, False], ids=["atom blocks", "neighbor matrix"])
+def test_optimized_public_cutoff_scan_finite_difference_and_inference_first_call(monkeypatch, blocks):
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required")
+    if not blocks:
+        monkeypatch.setattr(AIMNet2Calculator, "_supports_atom_blocks", lambda self: False)
     regular = AIMNet2Calculator("aimnet2-2025", cuda_graph=False, inference_kernels=False)
     graph = AIMNet2Calculator("aimnet2-2025", cuda_graph=True, inference_kernels=True)
     try:

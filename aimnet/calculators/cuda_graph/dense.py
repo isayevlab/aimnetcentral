@@ -46,14 +46,24 @@ class StaticDenseAIMNet2(nn.Module):
                 _natom=torch.tensor(self.N, device=numbers.device),
                 mol_sizes=torch.tensor(self.N, device=numbers.device),
             )
+        cutoff = None if self.d3 is None else float(self.d3.smoothing_off if d3_cutoff is None else d3_cutoff)
         self._d3_neighbors = None
-        if self.d3 is not None:
+        self.blocks = None
+        if calc._supports_atom_blocks():
+            # Blocks of atoms for the kernels that form no pair arrays (``aimnet.kernels.atom_blocks_wp``). A list has
+            # at most one entry per atom of the structure, so it cannot overflow.
+            from aimnet.calculators.neighbor_buffers import ReusableAtomBlocks
+
+            layout = ((self.N,) * self.B, self.B * self.N, self.N)
+            self.blocks = ReusableAtomBlocks(float(calc.cutoff), *layout, numbers.device, padded)
+            if cutoff is not None:
+                self.static["_dftd3_pair_cutoff"] = torch.tensor(cutoff, dtype=torch.float64, device="cpu")
+        elif cutoff is not None:
             from aimnet.calculators.neighbor_buffers import ReusableNeighborMatrix
 
             b, n = self.B, self.N
             batch = torch.arange(b, device=numbers.device, dtype=torch.int32).repeat_interleave(n)
             ptr = torch.arange(b + 1, device=numbers.device, dtype=torch.int32) * n
-            cutoff = float(self.d3.smoothing_off) if d3_cutoff is None else float(d3_cutoff)
             self._d3_neighbors = ReusableNeighborMatrix(cutoff, batch, ptr, max(1, n - 1), b * n)
 
     def set_inputs(self, numbers, charge):
@@ -65,14 +75,16 @@ class StaticDenseAIMNet2(nn.Module):
     def prepare(self, coord):
         data = {**self.static, "coord": coord.detach()}
         if self.padded:
-            mask = data["numbers"] == 0
-            data.update(
-                mask_i=mask,
-                mask_ij=self._eye | mask.unsqueeze(-1) | mask.unsqueeze(-2),
-                mol_sizes=(~mask).sum(-1),
-                _natom=(~mask).sum(-1),
-            )
-            data["mask_ij_lr"] = data["mask_ij"]
+            data["mask_i"] = mask = data["numbers"] == 0
+            if self.blocks is None:
+                data.update(
+                    mask_ij=self._eye | mask.unsqueeze(-1) | mask.unsqueeze(-2),
+                    mol_sizes=(~mask).sum(-1),
+                    _natom=(~mask).sum(-1),
+                )
+                data["mask_ij_lr"] = data["mask_ij"]
+        if self.blocks is not None:
+            data["_atom_blocks"] = self.blocks.fill(coord.detach().flatten(0, 1), data["numbers"].flatten())
         if self._d3_neighbors is not None:
             matrix, _ = self._d3_neighbors.fill(coord.flatten(0, 1))
             data["_dftd3_neighbor_matrix"] = matrix

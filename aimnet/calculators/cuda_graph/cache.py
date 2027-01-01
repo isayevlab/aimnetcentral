@@ -32,7 +32,7 @@ Policy:
   (a dense batch graph is then reused for other compositions); an engine that disagrees beyond float32 noise is not
   used;
 * before a replay, captured allocation addresses and sizes are checked on the CPU. The full model contract
-  (``contracts.py``) is checked on every call while the GPU replays; a changed model's result is discarded unread
+  (``_model_contract.py``) is checked on every call while the GPU replays; a changed model's result is discarded unread
   (the regular path answers). Detached views keep replaced parameter/buffer storage alive, while the address/size
   guard prevents replay after ``resize_`` reallocates a still-live storage;
 * a call that records a graph, or that is checked against the regular path, raises ``ValueError`` for NaN or infinite
@@ -86,9 +86,10 @@ from .._graph_options import (
     cuda_graph_platform_problem,
     external_stacklevel,
 )
+from .._model_contract import ModelContract
+from ..neighbors import _packed_d3_cutoff
 from ._capture import acquire_stream, compiled_forward_invalidates_graphs, release_stream
 from ._nonfinite import NonfiniteCoordinatesError
-from .contracts import ModelContract
 from .dense import GraphedEF, StaticDenseAIMNet2, check_dense_model
 from .sparse import AutoGraphedSparseEF, check_sparse_model
 
@@ -225,18 +226,6 @@ def _owned_bytes(runner, segments: list, exclude: set) -> int:
     return total
 
 
-def _packed_d3_cutoff(calc) -> float | None:
-    """Cutoff of the neighbor list the regular path gives DFT-D3 for packed ``[N, 3]`` input (nb_mode 1).
-
-    Dense ``[B, N, 3]`` input uses DFT-D3's own ``smoothing_off`` list (nb_mode 0), but packed input shares the
-    calculator's long-range list (all pairs with full Coulomb, the D3 cutoff without Coulomb). Coordination numbers
-    count every listed pair, so a dense replay of packed input must use that list."""
-    for nblist in (getattr(calc, "_nblist_lr", None), getattr(calc, "_nblist_dftd3", None)):
-        if nblist is not None:
-            return float(nblist.cutoff)
-    return None
-
-
 def _max_filler_rows(b: int) -> int:
     """Filler rows a batch of ``b`` may carry when it reuses a graph recorded for a larger batch (a third of ``b``,
     at least one): a batch that shrinks as molecules converge reuses a few captures instead of one per batch size."""
@@ -348,7 +337,7 @@ class CUDAGraphCache:
     def _settings_reason(self) -> tuple[tuple | None, str | None]:
         """(settings, None), or (None, why the engines do not reproduce the calculator's settings).
 
-        Plain attribute reads; the model contract is checked separately by ``_check_model``."""
+        Host-only checks; the model contract is checked separately by ``_check_model``."""
         calc = self._calc
         if calc.model is not self._model:
             return None, "the calculator's model was replaced after construction"
@@ -375,6 +364,8 @@ class CUDAGraphCache:
             float(calc.cutoff),
             int(calc.nb_threshold),
             bool(calc.inference_kernels),
+            # Replay cannot change the casts or kernel selection made during capture.
+            torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None,
         ), None
 
     def _check_model(self) -> tuple[bool, bool]:
@@ -625,25 +616,30 @@ class CUDAGraphCache:
         ``inputs``: species/charge buffers of a padded layout; its filler rows past ``B`` are not compared."""
         e, f, q = entry.runner(coord, *inputs)
         ref = self._reference(data, forces) if reference is None else reference
-        return self._compare(e, f, q, ref, forces, B, N)
+        return self._compare(e, f, q, ref, forces, B, N, data["numbers"])
 
     @staticmethod
-    def _compare(e, f, q, ref, forces: bool, B: int, N: int) -> tuple:
+    def _compare(e, f, q, ref, forces: bool, B: int, N: int, numbers) -> tuple:
         """Raise unless the first ``B`` rows of a graph's E/F/q match the regular result ``ref`` within fp32 noise."""
         e, q = e[:B], q[:B]
         f = None if f is None else f[:B]
         bad = []
-        de = float((e.detach().double() - ref["energy"].detach().double().reshape(B)).abs().max())
-        if not de <= _CHECK_E_PER_ATOM * N:
-            bad.append(f"energy {de:.2e} eV")
+        # Padding and large forces in other structures must not relax a row's admission check.
+        atoms = torch.as_tensor(numbers, device=e.device).reshape(B, N).count_nonzero(dim=1).double()
+        de = (e.detach().double().reshape(B) - ref["energy"].detach().double().reshape(B)).abs()
+        energy_ok = de <= _CHECK_E_PER_ATOM * atoms
+        if not energy_ok.all():
+            bad.append(f"energy {float(de[~energy_ok].max()):.2e} eV")
         dq = float((q.detach() - ref["charges"].detach().reshape(B, N)).abs().max())
         if not dq <= _CHECK_Q:
             bad.append(f"charges {dq:.2e} e")
         if forces:
             rf = ref["forces"].detach().reshape(B, N, 3)
-            df = float((f - rf).abs().max())
-            if not df <= _CHECK_F + _CHECK_F_REL * float(rf.abs().max()) + _CHECK_F_PER_ATOM * N:
-                bad.append(f"forces {df:.2e} eV/A")
+            df = (f - rf).abs().amax(dim=(1, 2))
+            scale = rf.abs().amax(dim=(1, 2)).double()
+            force_ok = df <= _CHECK_F + _CHECK_F_REL * scale + _CHECK_F_PER_ATOM * atoms
+            if not force_ok.all():
+                bad.append(f"forces {float(df[~force_ok].max()):.2e} eV/A")
         if bad:
             raise RuntimeError("captured engine disagrees with the regular path: " + ", ".join(bad))
         return e, f, q
@@ -911,7 +907,7 @@ class CUDAGraphCache:
             reference = self._reference(data, forces)
             entry = self._engines[key]
             e, f, q = entry.runner.result()
-            checked = self._compare(e, f, q, reference, forces, B, N)
+            checked = self._compare(e, f, q, reference, forces, B, N, data["numbers"])
         except Exception as exc:
             failure = _failure(exc)
         else:

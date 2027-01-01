@@ -8,7 +8,7 @@ import torch
 from torch import nn
 from torch.nn.modules import module as module_hooks
 
-from aimnet.calculators.cuda_graph.contracts import ModelContract
+from aimnet.calculators._model_contract import ModelContract
 from aimnet.models.aimnet2 import AIMNet2
 from aimnet.modules.core import AtomicShift, AtomicSum, Output
 from aimnet.modules.lr import DFTD3, LRCoulomb, SRCoulomb
@@ -46,6 +46,14 @@ def contract(_base_model):
 def test_stable_hashable_snapshot(contract):
     a, b = contract.snapshot(), contract.snapshot()
     assert a is not None and a == b and hash(a) == hash(b)
+
+
+def test_copies_watch_their_own_modules(contract):
+    assert contract.snapshot() is not None
+    clone = copy.deepcopy(contract)
+    assert clone.snapshot() is not None and clone.model is not contract.model
+    clone.model.outputs["srcoulomb"].envelope = "cosine"
+    assert clone.snapshot() is None and contract.snapshot() is not None
 
 
 @pytest.mark.parametrize("name", ["a1", "a2", "s6", "s8", "smoothing_on", "smoothing_off"])
