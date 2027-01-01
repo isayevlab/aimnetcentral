@@ -6,93 +6,129 @@ on:
             - main
     pull_request:
         types: [opened, synchronize, reopened, ready_for_review]
+    schedule:
+        # Nightly full-matrix run (skipped automatically if main has no new commits).
+        - cron: "0 5 * * *"
     workflow_dispatch:
 
-# A newer push to a PR cancels its running CI. On main, a run in progress
-# finishes and only queued intermediate runs are replaced by the newest one.
+# Cancel superseded runs on both PRs and rapid back-to-back merges to main so
+# only the latest commit runs to completion; keep scheduled runs independent.
 concurrency:
-    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.event.pull_request.number || github.ref }}
+    cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
-# CI tiers. A PR runs the bracketing versions (Python 3.11 and 3.14, torch 2.10
-# and 2.15). Pushes to main, manual dispatches, and PRs labeled `ci:full` run
-# the full matrix. Docs-only PRs skip the test jobs, and draft PRs skip them
-# until marked ready. `ci-ok` is the only required status check, so jobs can be
-# skipped or renamed without touching branch protection.
+# CI tiers:
+# - PRs and pushes to main run the lean bracketing tier (Python 3.11 & 3.14 for
+#   tests-core, Python 3.14 for tests-extras, torch 2.15 for tests-torch since
+#   tests-wheel already exercises torch 2.10 and tests-core tests locked 2.14).
+# - Nightly schedule (only when main moved), manual dispatches, and PRs labeled
+#   `ci:full` run the full matrix (Python 3.11/3.12/3.13/3.14 and torch 2.10-2.15).
+# - `preflight` combines change detection, `make check`, and `mkdocs build -s`
+#   in one lightweight job (no PyTorch install) and gates the heavy test jobs.
+# - `ci-ok` is the only required status check, so jobs can be skipped or renamed
+#   without touching branch protection.
 jobs:
-    changes:
-        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    preflight:
         runs-on: ubuntu-latest
-        timeout-minutes: 5
+        timeout-minutes: 8
         permissions:
             contents: read
             pull-requests: read
         outputs:
             code: ${{ steps.filter.outputs.code }}
+            docs: ${{ steps.filter.outputs.docs }}
             full: ${{ steps.filter.outputs.full }}
+            active: ${{ steps.filter.outputs.active }}
         steps:
             - id: filter
               env:
                   GH_TOKEN: ${{ github.token }}
                   EVENT: ${{ github.event_name }}
                   PR: ${{ github.event.pull_request.number }}
+                  DRAFT: ${{ github.event.pull_request.draft }}
                   LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+                  BEFORE: ${{ github.event.before }}
+                  SHA: ${{ github.sha }}
               run: |
                   set -euo pipefail
+                  active=true
                   code=true
+                  docs=false
                   full=false
-                  if [ "$EVENT" != "pull_request" ] || [[ ",$LABELS," == *",ci:full,"* ]]; then
+
+                  if [ "$EVENT" = "schedule" ] || [ "$EVENT" = "workflow_dispatch" ] || [[ ",$LABELS," == *",ci:full,"* ]]; then
                     full=true
                   fi
-                  if [ "$EVENT" = "pull_request" ]; then
-                    files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename')
-                    # Skip the test jobs only when every changed file is documentation.
-                    if ! grep -qvE '^(docs/|README\.md$|CHANGELOG\.md$|CONTRIBUTING\.md$|LICENSE$|mkdocs\.yml$)' <<<"$files"; then
+
+                  if [ "$EVENT" = "schedule" ]; then
+                    since=$(date -u -d '25 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+                    recent=$(gh api "repos/$GITHUB_REPOSITORY/commits?sha=main&since=$since&per_page=1" --jq 'length' || echo "1")
+                    if [ "$recent" = "0" ]; then
+                      active=false
                       code=false
+                      echo "No commits on main since $since; skipping nightly full run."
+                    fi
+                  elif [ "$EVENT" = "pull_request" ]; then
+                    if [ "$DRAFT" = "true" ]; then
+                      code=false
+                    else
+                      files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename')
+                      # Skip test jobs when every changed file is docs or non-test repo metadata.
+                      if [ -n "$files" ] && ! grep -qvE '^(docs/|README\.md$|CHANGELOG\.md$|CONTRIBUTING\.md$|LICENSE$|mkdocs\.yml$|\.github/dependabot\.yml$|\.github/workflows/security\.yml$|\.github/workflows/on-release-main\.yml$|\.github/ISSUE_TEMPLATE/|\.github/PULL_REQUEST_TEMPLATE\.md$)' <<<"$files"; then
+                        code=false
+                      fi
+                    fi
+                  elif [ "$EVENT" = "push" ]; then
+                    docs=true
+                    if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+                      if files=$(gh api "repos/$GITHUB_REPOSITORY/compare/${BEFORE}...${SHA}" --jq '.files[].filename' 2>/dev/null) && [ -n "$files" ]; then
+                        if ! grep -qvE '^(docs/|README\.md$|CHANGELOG\.md$|CONTRIBUTING\.md$|LICENSE$|mkdocs\.yml$|\.github/dependabot\.yml$|\.github/workflows/security\.yml$|\.github/workflows/on-release-main\.yml$|\.github/ISSUE_TEMPLATE/|\.github/PULL_REQUEST_TEMPLATE\.md$)' <<<"$files"; then
+                          code=false
+                        fi
+                        # Rebuild/deploy docs only when docs files or package API docstrings changed.
+                        if ! grep -qE '^(docs/|mkdocs\.yml$|README\.md$|aimnet/.*\.py$)' <<<"$files"; then
+                          docs=false
+                        fi
+                      fi
                     fi
                   fi
-                  echo "code=$code full=$full"
-                  echo "code=$code" >> "$GITHUB_OUTPUT"
-                  echo "full=$full" >> "$GITHUB_OUTPUT"
 
-    quality:
-        runs-on: ubuntu-latest
-        timeout-minutes: 8
-        steps:
+                  echo "active=$active code=$code docs=$docs full=$full"
+                  {
+                    echo "active=$active"
+                    echo "code=$code"
+                    echo "docs=$docs"
+                    echo "full=$full"
+                  } >> "$GITHUB_OUTPUT"
+
             - name: Check out
+              if: steps.filter.outputs.active == 'true'
               uses: actions/checkout@v7
 
-            - uses: actions/cache@v6
+            - name: Cache pre-commit environments
+              if: steps.filter.outputs.active == 'true'
+              uses: actions/cache@v6
               with:
                   path: ~/.cache/pre-commit
                   key: pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
 
-            - name: Set up the environment
+            - name: Set up lightweight dev/docs environment (no PyTorch)
+              if: steps.filter.outputs.active == 'true'
               uses: ./.github/actions/setup-uv-env
               with:
                   groups: dev
+                  install-project: "false"
 
-            - name: Run checks
-              run: make check
-
-    check-docs:
-        runs-on: ubuntu-latest
-        timeout-minutes: 8
-        steps:
-            - name: Check out
-              uses: actions/checkout@v7
-
-            - name: Set up the environment
-              uses: ./.github/actions/setup-uv-env
-              with:
-                  groups: docs
-
-            - name: Check if documentation can be built
-              run: uv run mkdocs build -s
+            - name: Run lint, dependency, and docs build checks
+              if: steps.filter.outputs.active == 'true'
+              run: |
+                  set -euo pipefail
+                  make check
+                  uv run mkdocs build -s
 
     tests-wheel:
-        needs: changes
-        if: needs.changes.outputs.code == 'true'
+        needs: preflight
+        if: needs.preflight.outputs.code == 'true'
         runs-on: ubuntu-latest
         timeout-minutes: 8
         steps:
@@ -103,6 +139,8 @@ jobs:
               with:
                   python-version: "3.11"
             - uses: astral-sh/setup-uv@v10.4.0
+              with:
+                  enable-cache: false
             - name: Build distributable wheel from sdist
               run: uv build
             - name: Install wheel with the minimum supported Torch on CPU
@@ -112,6 +150,11 @@ jobs:
                       --index-url https://download.pytorch.org/whl/cpu
                   uv pip install --python .wheel-smoke/bin/python dist/*.whl
                   uv pip check --python .wheel-smoke/bin/python
+            - name: Restore model weights
+              uses: actions/cache/restore@v6
+              with:
+                  path: ~/.cache/aimnet
+                  key: aimnet-weights-${{ hashFiles('aimnet/calculators/model_registry.yaml') }}
             - name: Exercise installed package outside the source tree
               env:
                   CUDA_VISIBLE_DEVICES: ""
@@ -123,13 +166,13 @@ jobs:
                       "$GITHUB_WORKSPACE/scripts/wheel_smoke.py"
 
     tests-core:
-        needs: changes
-        if: needs.changes.outputs.code == 'true'
+        needs: preflight
+        if: needs.preflight.outputs.code == 'true'
         runs-on: ubuntu-latest
-        timeout-minutes: 12
+        timeout-minutes: 10
         strategy:
             matrix:
-                python-version: ${{ fromJSON(needs.changes.outputs.full == 'true' && '["3.11", "3.13", "3.14"]' || '["3.11", "3.14"]') }}
+                python-version: ${{ fromJSON(needs.preflight.outputs.full == 'true' && '["3.11", "3.13", "3.14"]' || '["3.11", "3.14"]') }}
             fail-fast: false
         defaults:
             run:
@@ -156,29 +199,31 @@ jobs:
               run: uv run aimnet download --all
 
             - name: Run tests
-              run: uv run pytest tests -m "not gpu and not network and not ase and not pysis and not train and not hf and not torch_sim and not slow"
+              env:
+                  CUDA_VISIBLE_DEVICES: ""
+                  OMP_NUM_THREADS: "1"
+              run: uv run pytest -n auto tests -m "not gpu and not network and not ase and not pysis and not train and not hf and not torch_sim and not slow"
 
     # Probes torch-core API + CPU-numerics drift across the supported range.
-    # NOT a dependency-graph test: torch is reinstalled on top of the locked
-    # warp-lang/nvalchemiops (which do not pin torch), and CI is CPU-only so the
-    # Warp execution kernels never run. The warp/nvalchemiops coupling is
-    # validated on GPU (see the GPU validation task).
+    # NOT a dependency-graph test: torch is installed from the PyTorch CPU index
+    # at the matrix version alongside the locked dependencies, and CI is CPU-only
+    # so Warp execution kernels never run. The warp/nvalchemiops coupling is
+    # validated on GPU (see scripts/gpu_validate.sh).
     #
-    # torch.compile/inductor is DISABLED here (TORCHDYNAMO_DISABLE=1): reinstalling
-    # torch alone leaves a mismatched triton, so the inductor path cannot be tested
-    # coherently via reinstall-on-top (it can break with a `triton_key` ImportError).
-    # The compile path's cross-version validation belongs in a
-    # resolver-coherent env, not this eager API/numerics probe.
+    # torch.compile/inductor is DISABLED here (TORCHDYNAMO_DISABLE=1): this lane
+    # is an eager API/numerics probe across torch versions.
     #
-    # The locked torch (2.14) is left out: tests-core already runs it.
+    # On PRs and main pushes, only 2.15.* runs here: tests-wheel already smokes
+    # torch 2.10.* and tests-core tests the locked 2.14.*. The full 2.10-2.15
+    # range runs nightly (when main changed) and on `ci:full` / manual dispatch.
     tests-torch:
-        needs: changes
-        if: needs.changes.outputs.code == 'true'
+        needs: preflight
+        if: needs.preflight.outputs.code == 'true'
         runs-on: ubuntu-latest
-        timeout-minutes: 12
+        timeout-minutes: 10
         strategy:
             matrix:
-                torch-version: ${{ fromJSON(needs.changes.outputs.full == 'true' && '["2.10.*", "2.11.*", "2.12.*", "2.13.*", "2.15.*"]' || '["2.10.*", "2.15.*"]') }}
+                torch-version: ${{ fromJSON(needs.preflight.outputs.full == 'true' && '["2.10.*", "2.11.*", "2.12.*", "2.13.*", "2.15.*"]' || '["2.15.*"]') }}
             fail-fast: false
         defaults:
             run:
@@ -192,17 +237,7 @@ jobs:
               with:
                   python-version: "3.11"
                   groups: dev
-
-            - name: Override torch (CPU wheel) — desyncs from uv.lock, intentional
-              env:
-                  TORCH_VERSION: ${{ matrix.torch-version }}
-                  UV_NO_SYNC: "1"
-              run: |
-                  set -e
-                  uv pip install --python .venv/bin/python --reinstall-package torch \
-                      "torch==${TORCH_VERSION}" \
-                      --index-url https://download.pytorch.org/whl/cpu
-                  uv run --no-sync python -c "import torch; print('torch', torch.__version__)"
+                  torch-version: ${{ matrix.torch-version }}
 
             - name: Cache model weights
               id: weights
@@ -211,31 +246,32 @@ jobs:
                   path: ~/.cache/aimnet
                   key: aimnet-weights-${{ hashFiles('aimnet/calculators/model_registry.yaml') }}
 
+            - name: Pre-fetch model weights (cache miss only)
+              if: steps.weights.outputs.cache-hit != 'true'
+              run: uv run aimnet download --all
+
             - name: Run core tests against torch ${{ matrix.torch-version }}
               env:
-                  UV_NO_SYNC: "1"
-                  # Eager only: see job comment — inductor/triton can't be tested via reinstall-on-top.
+                  CUDA_VISIBLE_DEVICES: ""
+                  OMP_NUM_THREADS: "1"
+                  # Eager only: see job comment.
                   TORCHDYNAMO_DISABLE: "1"
-                  WEIGHTS_CACHED: ${{ steps.weights.outputs.cache-hit }}
-              run: |
-                  if [ "$WEIGHTS_CACHED" != "true" ]; then uv run --no-sync aimnet download --all; fi
-                  uv run --no-sync pytest tests \
-                      -m "not gpu and not network and not ase and not pysis and not train and not hf and not torch_sim and not slow"
+              run: >-
+                  uv run pytest -n auto tests
+                  -m "not gpu and not network and not ase and not pysis and not train and not hf and not torch_sim and not slow"
 
-    # One environment with every extra. The marker expression is the union of
-    # the former per-extra jobs, minus the GPU-marked ASE tests (tests-pbc-cpu).
-    # The bare markers deliberately include slow-, gpu- and network-marked tests
-    # of each extra (TorchSim energy/stress smoke, HF loading); GPU-only tests
-    # skip themselves without CUDA. TorchSim needs Python 3.12+, so its tests
-    # skip on 3.11.
+    # One environment with every extra. On PRs and pushes to main, run on Python
+    # 3.14 (covers every extra including TorchSim, which requires 3.12+); Python
+    # version compatibility is already checked by tests-core, and the full
+    # 3.11/3.12/3.14 extras matrix runs nightly / on `ci:full`.
     tests-extras:
-        needs: changes
-        if: needs.changes.outputs.code == 'true'
+        needs: preflight
+        if: needs.preflight.outputs.code == 'true'
         runs-on: ubuntu-latest
-        timeout-minutes: 15
+        timeout-minutes: 12
         strategy:
             matrix:
-                python-version: ${{ fromJSON(needs.changes.outputs.full == 'true' && '["3.11", "3.12", "3.14"]' || '["3.11", "3.14"]') }}
+                python-version: ${{ fromJSON(needs.preflight.outputs.full == 'true' && '["3.11", "3.12", "3.14"]' || '["3.14"]') }}
             fail-fast: false
         defaults:
             run:
@@ -258,16 +294,19 @@ jobs:
                   key: aimnet-weights-${{ hashFiles('aimnet/calculators/model_registry.yaml') }}
 
             - name: Run extras tests
-              run: uv run pytest tests -m "(ase and not gpu and not slow) or train or pysis or sella or hf or torch_sim"
+              env:
+                  CUDA_VISIBLE_DEVICES: ""
+                  OMP_NUM_THREADS: "1"
+              run: uv run pytest -n auto tests -m "(ase and not gpu and not slow) or train or pysis or sella or hf or torch_sim"
 
     # GPU-marked periodic tests (PBC, Ewald, PME, DSF) run on CPU. This is CI's
     # only run of tests/test_pbc.py; it is the slowest test set, so it gets its
     # own job in parallel with the others.
     tests-pbc-cpu:
-        needs: changes
-        if: needs.changes.outputs.code == 'true'
+        needs: preflight
+        if: needs.preflight.outputs.code == 'true'
         runs-on: ubuntu-latest
-        timeout-minutes: 15
+        timeout-minutes: 12
         defaults:
             run:
                 shell: bash
@@ -291,17 +330,17 @@ jobs:
             - name: Run GPU-marked ASE tests on CPU
               env:
                   CUDA_VISIBLE_DEVICES: ""
-              run: uv run pytest tests -m "ase and gpu and not sella and not slow"
+                  OMP_NUM_THREADS: "1"
+              run: uv run pytest -n auto tests -m "ase and gpu and not sella and not slow"
 
     # The single required status check. Fails if any needed job failed or was
-    # cancelled; skipped jobs (docs-only or draft PRs) count as passing.
+    # cancelled; skipped jobs (docs-only, draft PRs, or idle nightly ticks) count
+    # as passing.
     ci-ok:
         if: always()
         needs:
             [
-                changes,
-                quality,
-                check-docs,
+                preflight,
                 tests-wheel,
                 tests-core,
                 tests-torch,
@@ -321,20 +360,21 @@ jobs:
                   esac
 
     deploy-docs:
-        needs: ci-ok
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.ci-ok.result == 'success'
+        needs: [preflight, ci-ok]
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.ci-ok.result == 'success' && needs.preflight.outputs.docs == 'true'
         runs-on: ubuntu-latest
         timeout-minutes: 10
         steps:
             - name: Check out
               uses: actions/checkout@v7
               with:
-                  fetch-depth: 0 # Fetch all history and tags for hatch-vcs
+                  fetch-depth: 0 # Fetch all history and tags for gh-pages deploy
 
-            - name: Set up the environment
+            - name: Set up docs environment (no PyTorch)
               uses: ./.github/actions/setup-uv-env
               with:
-                  groups: "dev,docs"
+                  groups: docs
+                  install-project: "false"
 
             - name: Deploy documentation
               run: uv run mkdocs gh-deploy --force
